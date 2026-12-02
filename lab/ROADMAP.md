@@ -5,6 +5,8 @@
 ## Tested
 - `[Done]` `01_99860d1` sensenova_loop + MTP + DFlash2
 - `[Kept]` SenseNova-9B: MTP (32.2 t/s) > DFlash2 (30.7/25.1)
+- `[Done]` `02_1713c3d` merge upstream `b12926` (`NV134` 2-warp `mmvq` +9% TG on `Qwen3.5-4B`)
+- `[Done]` `03_92eb985` `NV168` TU116 no-TC (+214..226% PP), `NV134` `Q8_0->F16` (0 HMUL2), `NV130` `no_dp4a` 2-acc (+4.8..6.7% TG)
 
 ## Queue
 - *(empty)*

@@ -20,3 +20,10 @@
 | Mix `IDP4A + FFMA` (1:1) | `117.66` | `294.14` | `15.33` | `-` | `-` | `1.738` | **SAME 128-wide pipe** (0% overlap vs solo `117.63`) |
 | Mix `IDP4A + XMAD` (1:1) | `117.76` | `294.39` | `15.32` | `-` | `-` | `1.734` | **SAME 128-wide pipe** (0% overlap vs solo `117.63`) |
 | Mix `IDP4A + LDS` (1:1) | `62.26` | `124.52` | `6.57` | `-` | `-` | `1.759` | **100% OVERLAP** (`31.13 LDS` = `97.2%` solo + `31.13 IDP4A` free) |
+
+## Open-Accumulator ILP Probe (`__dp4a`, `sm_61`)
+
+| Regime | Measured (`1-acc -> 2-acc`) | Verdict |
+| --- | --- | --- |
+| VRAM GEMV | `284.0 -> 284.8 GB/s` (`+0.2%`) | **SKIP in `mmvq`**: strictly GDDR5X-bound |
+| L1/L2 `2w/blk` | `+10..11.5%` | **CANDIDATE for `MMQ`**: compute/L1-bound inner loops benefit from 2-acc ILP |

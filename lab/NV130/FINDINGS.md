@@ -53,3 +53,11 @@
 | --- | --- | --- |
 | TMU HW `BC4` (4b) & `BC6H` (8b) Dequant | `BC4` `tex2D` (`8192x8192`): `130.9 GB/s` (`261.9 Gelem/s`); `BC6H`: `113.7 GB/s` (`341.2 Gfloat/s`); vs **Q4 `__ldg + no_int_hfma2`**: **`548.0 GB/s` (`1096.0 Gelem/s`)** | **DEAD-END (`4.19x` slower)**: capped by GP100's `4 TMU/SM/cyc` (`297.5 Gtexel/s` ceiling) |
 | TMU `tex1D` Linear LUT (`SiLU`) vs SFU | `tex1D_256`: `264.2 Gelem/s` (`3.15e-4` err); `tex1D_1024`: `124.7 Gelem/s`; vs **SFU `rcp.approx`**: **`581.6 Gelem/s` (`1.0e-6` err)** | **DEAD-END (`2.20x` slower, `313x` worse err)**: use SFU `ex2.approx + rcp.approx` |
+
+## Open-Accumulator ILP Probe (`no_dp4a` GEMV, `sm_60`)
+
+| Variant | `4w/blk` VRAM BW | `2w/blk` VRAM BW | Regs / Stack | Verdict |
+| --- | --- | --- | --- | --- |
+| `1-acc` (baseline) | `435.5 GB/s` | `458.3 GB/s` | `REG <= 32`, `STACK: 0` | Long dependent `VMAD` chain |
+| **`2-acc` (`sumi0`, `sumi1`)** | **`494.3 GB/s` (`+13.5%`)** | **`513.6 GB/s` (`+12.1%`)** | **`REG <= 32`, `STACK: 0`** | **SWEET SPOT**: halves `VMAD` dependency chain at `0` spill |
+| `4-acc` | `+7.2%` vs `1-acc` | `-3.6%` pure ALU | `REG: 37`, `STACK: 0` | **WORSE**: reg pressure + fold overhead regresses vs `2-acc` |

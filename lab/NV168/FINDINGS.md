@@ -8,3 +8,10 @@
 | L1-Pollution (64 MB W + 4x 16 KB y) | `W:__ldg 175.3` vs `W:.cs 178.2` (`+1.7%`) vs `W:.cg 178.4 GB/s` (`+1.8%`) | Unified L1 benefits from L1-bypass (`.cs`/`.cg`) on streaming weights while keeping `y` in L1 |
 | 16 KB `y` Broadcast (256 thr, 8 rows) | Coop SMEM `22.87 cyc` (`169.3 GB/s`), Warp0 SMEM `22.94` (`167.1`), SHFL `27.95` (`140.5`), `__ldg 27.65` (`139.4`) | Coop SMEM wins by `+21%` over `__ldg` and `+20%` over SHFL (MIO-limited) |
 | Multi-Block SMEM (128 thr, 1..8 blk/SM) | `agg`: `57.5 -> 75.3 -> 91.2 -> 105.5 B/cyc/SM`; `dep_lat`: `22.0 -> 22.0 -> 32.0 -> 55.9 cyc` | Aggregate SMEM scales cleanly with blocks/SM; dep latency flat to `2 blk/SM`, climbs at `4-8 blk/SM` |
+
+## Open-Accumulator ILP Probe (`__dp4a`, `sm_75`)
+
+| Regime | Measured (`1-acc -> 2-acc`) | Verdict |
+| --- | --- | --- |
+| VRAM GEMV | `175.3 -> 175.4 GB/s` (`+0.05%`) | **SKIP**: GDDR6-bound, zero gain |
+| Pure ALU | `-0.4..-1.4%` | **SKIP**: `IADD3` fold overhead regresses throughput |
