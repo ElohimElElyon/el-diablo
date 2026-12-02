@@ -1,0 +1,10 @@
+# NV168 Findings (`TU116`, `sm_75` non-TC)
+
+## Hardware Micro-Probe (`hw_probe`, GPU 2)
+
+| Experiment | Measured | Takeaway |
+| --- | --- | --- |
+| VRAM Read BW (128 MB, `float4`) | `__ldg 180.0`, `.ca 180.1`, `.cg 180.1`, `.cs 180.0 GB/s` | Cache hint has zero impact on pure streaming BW (~94% of 192 GB/s GDDR6) |
+| L1-Pollution (64 MB W + 4x 16 KB y) | `W:__ldg 175.3` vs `W:.cs 178.2` (`+1.7%`) vs `W:.cg 178.4 GB/s` (`+1.8%`) | Unified L1 benefits from L1-bypass (`.cs`/`.cg`) on streaming weights while keeping `y` in L1 |
+| 16 KB `y` Broadcast (256 thr, 8 rows) | Coop SMEM `22.87 cyc` (`169.3 GB/s`), Warp0 SMEM `22.94` (`167.1`), SHFL `27.95` (`140.5`), `__ldg 27.65` (`139.4`) | Coop SMEM wins by `+21%` over `__ldg` and `+20%` over SHFL (MIO-limited) |
+| Multi-Block SMEM (128 thr, 1..8 blk/SM) | `agg`: `57.5 -> 75.3 -> 91.2 -> 105.5 B/cyc/SM`; `dep_lat`: `22.0 -> 22.0 -> 32.0 -> 55.9 cyc` | Aggregate SMEM scales cleanly with blocks/SM; dep latency flat to `2 blk/SM`, climbs at `4-8 blk/SM` |

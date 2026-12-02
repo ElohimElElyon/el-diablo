@@ -1,1 +1,55 @@
 # NV130 Findings (`GP100`, `sm_60`)
+
+## Layer 0 Microbenchmarks (`no_dp4a` & On-Chip Staging)
+
+| Experiment | Measured | Takeaway |
+| --- | --- | --- |
+| `no_dp4a` operand staging | SMEM `38.6 cyc` vs L1 `42.1 cyc` vs SHFL `45.1 cyc` | SMEM beats L1 by `+9%` and SHFL by `+16%` |
+| `no_dp4a_gemm` (3:1) vs `no_dp4a_gemv` | `5.50 cyc/4B` vs `6.94 cyc/4B` (pre-unpacked) | `PRMT` shares the video/XLU pipe; `3:1 gemm` only beats `gemv` when both operands are pre-unpacked |
+
+## Hardware Micro-Probe (`hw_probe`, GPU 0)
+
+| Experiment | Measured | Takeaway |
+| --- | --- | --- |
+| VRAM Read BW (256 MB, `float4`) | `__ldg 595.8`, `.ca 595.9`, `.cg 595.8`, `.cs 595.9 GB/s` | Cache hint has zero impact on pure streaming BW (~81% of 732 GB/s HBM2) |
+| L1-Pollution (64 MB W + 4x 16 KB y) | `W:__ldg 450.0` vs `W:.cs 450.0` vs `W:.cg 450.1 GB/s` | 0% delta; 4 MB L2 absorbs hot `y` traffic cleanly |
+| 16 KB `y` Broadcast (256 thr, 8 rows) | Coop SMEM `26.97 cyc` (`334.6 GB/s`), Warp0 SMEM `27.75` (`326.8`), SHFL `27.64` (`326.1`), `__ldg 65.45` (`140.1`) | Coop SMEM beats `__ldg` by `2.39x`; SHFL matches within `-2.5%` at `0` SMEM |
+| Multi-Block SMEM (128 thr, 1..8 blk/SM) | `agg`: `92.9 -> 122.5 -> 122.1 -> 127.1 B/cyc/SM`; `dep_lat`: `28.3 -> 30.3 -> 32.3 -> 48.5 cyc` | No aggregate SMEM penalty; saturates `~128 B/cyc/SM` at `2 blk/SM`; dep latency rises at `8 blk/SM` |
+| Load Width (256 MB Read BW / Lat / Regs) | `32b`: `554 GB/s`, `89.5/506.6 cyc`, `26 R`; `64b`: `595 GB/s`, `92.6/509.9 cyc`, `26 R`; `128b`: `597 GB/s`, `99.5/514.3 cyc`, `32 R` | **`64-bit` is the GP100 sweet spot**: `+7.3%` BW over `32b` at `+0` regs; `128b` adds only `+0.4%` BW for `+6` regs and `+10 cyc` L1/L2 lat |
+| Cache Bypass Hint (`sm_60` SASS) | `ld.global.cs -> LDG.E` (`89.5 cyc` L1 hit); `ld.global.cg -> LDG.E.CG` (`261.3 cyc` L2) | Only `.cg` truly bypasses L1/TEX on GP100; `.cs` still hits L1/TEX |
+| Native `VMAD` (`cuobjdump -sass`) | `sm_60`: `4` native `VMAD.S8/S16` insns (`no_dp4a_vec`); `sm_75`: `0` `VMAD` (`16 PRMT + 15 IMAD`) | `VMAD` is a real 1-op hardware SASS instruction on Pascal `sm_60` (removed on Volta/Turing) |
+
+## Hardware Claims Verification (`claims_sm60`, GPU 0, `sm_60`)
+
+| Claim | SASS Proof & Measured (GPU 0, `STACK: 0`) | Verdict |
+| --- | --- | --- |
+| `atomicAdd(__half2*)` vs `atomicAdd(float*)` | Global emits native `RED.E.ADD.F16x2.RN` / `ATOM.E.ADD.F16x2.RN` (SMEM branch uses `ATOMS.CAS` + `HADD2`). `RED`: `1.00` vs `1.00 cyc/op` (uncontended, 256t), `3.03` vs `3.03` (contended, 32t). `ATOM` (32t): `10.13` vs `5.53` uncont., `11.81` vs `7.22` cont. | **WORKS (global `RED`/`ATOM`)**: native FP16x2 global atomics match `float` `RED` (`2x` element rate); SMEM is `ATOMS.CAS` dead-end |
+| `0x64006400` vs `no_int_hfma2.cuh` subnormal | Exact (`0` err, all 16 INT4 / 256 INT8, `--use_fast_math` keeps FP16 subnormals). INT4: `sub_raw` `12` vs `19` insns (`6.53` vs `9.94 SM-cyc/warp`, `2605` vs `1658 Gelem/s`, **`1.52x`**). INT8: `sub_raw` `8` vs `10` insns (`4.46` vs `5.48 SM-cyc/warp`, `2037` vs `1656 Gelem/s`, **`1.23x`**) | **`no_int_hfma2.cuh` WINS**: `0x64006400` is strictly slower on `sm_60` (`+LOP32I.OR + HADD2` overhead) |
+| `__hmax2` on `sm_60` | `0` `HMAX2`, `0` `HSET2`/`HSETP2`; lowers to **9 insns**: `4x HADD2.F32` + `2x FMNMX` + `2x F2F.F16.F32` + `1x XMAD.PSL.CLO` (`REG: 11`) | **MYTH / DEAD-END**: no native `HMAX2` on `sm_60`; silently emulates via FP32 unpack-`FMNMX`-repack |
+| `VMAD.S8.S8` vs `HFMA2` (56 SMs) | `HFMA2`: `128.74 MACs/cyc/SM` (`18.69 TFLOPS`, `1.30 GHz`); `VMAD.S8.S8`: `32.15 MACs/cyc/SM` (`4.72 TOPS`, `1.31 GHz`); ref `VMAD.S16.S16`: `63.43 MACs/cyc/SM` (`9.37 TOPS`) | **CONFIRMED**: `HFMA2` beats `VMAD.S8.S8` by **`4.00x`** (`2.03x` vs `VMAD.S16.S16`) |
+| `XMAD` (`int32` vs `uint16_t` vs `__mul24`) | `int32*int32`: `3 XMAD`; `uint16_t*uint16_t`: **`1 XMAD`** (`3x` fewer); `__mul24`/`__umul24`: `2 BFE/AND + 3 XMAD = 5` ops | **USE `uint16_t` (1 XMAD); NEVER `__mul24`** (`__mul24` is *worse* than `int32*int32` on `sm_60`) |
+| `__constant__` folding (`FFMA` vs `HFMA2`) | `FFMA` static idx: folds `c[0x3][imm]` directly (`0 LDC`); `HFMA2` static idx: **NO folding** (`2x LDC.U16 + XMAD.PSL.CLO` + reg-only `HFMA2`) | **FFMA ONLY**: `HFMA2` is reg-reg-reg only on `sm_60` and never folds constant bank operands |
+| Quarter-warp `LDS.128` bank conflicts | Same banks across 8-lane quarter-warps (`lane & 7`): `14.003 cyc` vs `14.004 cyc` (`0.00%` penalty); 2-way inside qw: `21.75 cyc` (`+55%`); 4-way: `38.00 cyc` (`+171%`) | **CONFIRMED**: `sm_60` checks `LDS.128` bank conflicts strictly per 8-lane quarter-warp |
+| Threadblock Swizzling (`GROUP_M=8`, 4 MB L2) | `M=4096, N=2048, K=4096` (`2 CTA/SM`, `24 KB` SMEM): Linear `1.382-1.387 ms` vs `GROUP_M=8` **`1.274 ms`** (`1686 GB/s` eff) | **CONFIRMED (`+8.5%..+8.9%`)**: free L2 hit-rate boost for `nv130-fp4` and `nv130-q-hfma2` GEMMs |
+| PCIe Topology & ACS (`nvidia-smi topo -m`) | `GPU 0 <-> GPU 1` = `PHB` (CPU root `00:01.0`/`00:01.1`, `Gen3 x8`), IOMMU off (`P2P` `6.06 GB/s` verified); `ACSCtl` requires root | **OK**: direct CPU-root P2P active (no CPU/RAM bounce) |
+
+## Pipeline & MAC-Throughput Comparison (`pipe_cmp_sm60`, GPU 0, 56 SMs, `STACK: 0`)
+
+| Kernel / SASS | MACs/cyc/SM | TOPS/TFLOPS | DepLat | EffGHz | Pipe / Takeaway |
+| --- | --- | --- | --- | --- | --- |
+| `HFMA2` (`FP16x2`) | `118.31` | `14.92` | `6.18c` | `1.126` | 2x64-wide FP16x2 pipe (power-throttled at 150W TDP) |
+| `XMAD.S16.S16` (`int16`) | `62.97` | `8.79` | `6.16c` | `1.247` | Full 64-wide FP32/INT16 core pipe |
+| `VMAD.S16.S16` | `58.99` | `8.29` | `6.29c` | `1.255` | 64-wide core pipe (`-6%` vs `XMAD`) |
+| `VMAD.S8.S8` | `32.28` | `4.58` | `6.30c` | `1.268` | 32-wide XLU/video pipe (`0.51x` of `XMAD`) |
+| Mix `XMAD + VMAD.S16` (1:1) | `59.17` | `8.29` | `-` | `1.251` | **SAME pipe** (0% dual-issue vs solo `58.99`) |
+| Mix `VMAD.S16 + VMAD.S8` (1:1) | `51.63` | `7.62` | `-` | `1.318` | **SEPARATE pipes** (`+24%` over 41.7 single-pipe harmonic cap) |
+| `no_dp4a_gemv (vec,vec)` | `42.83` | `6.15` | `-` | `1.283` | 1:1 `VMAD.S16:S8` (4B/call), XLU-limited |
+| `no_dp4a_gemv (int,int)` | `39.49` | `5.51` | `-` | `1.246` | Adds `2x PRMT` on XLU pipe (`-7.8%` vs `vec,vec`) |
+| `no_dp4a_gemm (vec 3:1)` | `57.51` | `7.93` | `-` | `1.231` | 3:1 `VMAD.S16:S8` (`+34.3%` vs `gemv`, `97.5%` of `VMAD.S16` ceiling) |
+
+## TMU Fixed-Function Dead-Ends (`tmu_probe_sm60`, GPU 1, `STACK: 0`)
+
+| Idea | Measured (`NV130`, 56 SMs) | Verdict |
+| --- | --- | --- |
+| TMU HW `BC4` (4b) & `BC6H` (8b) Dequant | `BC4` `tex2D` (`8192x8192`): `130.9 GB/s` (`261.9 Gelem/s`); `BC6H`: `113.7 GB/s` (`341.2 Gfloat/s`); vs **Q4 `__ldg + no_int_hfma2`**: **`548.0 GB/s` (`1096.0 Gelem/s`)** | **DEAD-END (`4.19x` slower)**: capped by GP100's `4 TMU/SM/cyc` (`297.5 Gtexel/s` ceiling) |
+| TMU `tex1D` Linear LUT (`SiLU`) vs SFU | `tex1D_256`: `264.2 Gelem/s` (`3.15e-4` err); `tex1D_1024`: `124.7 Gelem/s`; vs **SFU `rcp.approx`**: **`581.6 Gelem/s` (`1.0e-6` err)** | **DEAD-END (`2.20x` slower, `313x` worse err)**: use SFU `ex2.approx + rcp.approx` |
