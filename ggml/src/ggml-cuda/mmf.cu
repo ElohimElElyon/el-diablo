@@ -134,7 +134,7 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 }
 
 bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const int64_t * src0_ne,
-        const size_t * src0_nb, const int src1_ncols, bool mul_mat_id) {
+        const size_t * src0_nb, const int src1_ncols, bool mul_mat_id, bool has_tensor_cores) {
     if (ggml_is_quantized(type)) {
         return false;
     }
@@ -185,7 +185,7 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
         case GGML_TYPE_F32:
             return ampere_mma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_F16:
-            return volta_mma_available(cc) || turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
+            return volta_mma_available(cc) || turing_mma_available(cc, has_tensor_cores) || amd_wmma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_BF16:
             return ampere_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
         default:

@@ -8,21 +8,21 @@
 // NV134: P104-100   (GP104, sm_61) - native dp4a, 1:64 crippled FP16.
 // NV168: GTX 1650S  (TU116, sm_75) - Turing FP16 + dp4a, no Tensor Cores.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 600)
-#    define NV130_DEV 1
+#    define NV130 1
 #else
-#    define NV130_DEV 0
+#    define NV130 0
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-#    define NV134_DEV 1
+#    define NV134 1
 #else
-#    define NV134_DEV 0
+#    define NV134 0
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
-#    define NV168_DEV 1
+#    define NV168 1
 #else
-#    define NV168_DEV 0
+#    define NV168 0
 #endif
 
 // Host-side dynamic per-device helpers (never cache cc in static).

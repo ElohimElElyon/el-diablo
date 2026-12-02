@@ -299,7 +299,7 @@ void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t        stream = ctx.stream();
     const auto &        device = ggml_cuda_info().devices[ctx.device];
     const bool          use_mma =
-        turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+        turing_mma_available(device.cc, device.has_tensor_cores) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
     const bool pointwise =
         KW == 1 && KH == 1 && KD == 1 && p[0] == 1 && p[1] == 1 && p[2] == 1 && p[3] == 0 && p[4] == 0 && p[5] == 0;
     const bool    use_blas = pointwise && fast_fp16_hardware_available(device.cc);
