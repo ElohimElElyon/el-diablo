@@ -82,7 +82,13 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
         const half    d = *b0;
         const char2  qs = ((const char2 *) (b0 + 1))[threadIdx.x % (QK8_0/2)];
 
+#if NV134
+        // GP104 (sm_61) has 1:64 FP16 throughput; multiply in FP32 instead of __hmul2.
+        const float df = __half2float(d);
+        y2[iy/2 + threadIdx.x] = make_half2(qs.x * df, qs.y * df);
+#else
         y2[iy/2 + threadIdx.x] = __hmul2(make_half2(qs.x, qs.y), __half2half2(d));
+#endif // NV134
     }
 #else
     GGML_UNUSED_VARS(vx, y, k, rows, n_rows);
