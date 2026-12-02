@@ -118,6 +118,20 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
     const int * v, const int * u, const float & d4, const half2 & ds8) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
+        const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
+
+        sumi0 = no_dp4a_gemv(vi0, u[2*i+0], sumi0);
+        sumi1 = no_dp4a_gemv(vi1, u[2*i+1], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -129,6 +143,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
         sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi);
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
     }
+#endif // NV130
 
     const float2 ds8f = __half22float2(ds8);
 
@@ -142,6 +157,20 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
     const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        const int vi0 = (v[i] >> 0) & 0x0F0F0F0F;
+        const int vi1 = (v[i] >> 4) & 0x0F0F0F0F;
+
+        sumi0 = no_dp4a_gemv(vi0, u[2*i+0], sumi0);
+        sumi1 = no_dp4a_gemv(vi1, u[2*i+1], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -153,6 +182,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
         sumi = ggml_cuda_dp4a(vi0, u[2*i+0], sumi);
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi);
     }
+#endif // NV130
 
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(__hmul2(dm4, ds8));
@@ -175,6 +205,28 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
     const int * vl, const int * vh, const int * u, const float & d5, const half2 & ds8) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
+        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
+        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
+        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
+        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
+        sumi0 = no_dp4a_gemv(vi0, u[2*i+0], sumi0);
+
+        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
+        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
+        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
+        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
+        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
+        sumi1 = no_dp4a_gemv(vi1, u[2*i+1], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -193,6 +245,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
         vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
     }
+#endif // NV130
 
     const float2 ds8f = __half22float2(ds8);
 
@@ -206,6 +259,28 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
     const int * vl, const int * vh, const int * u, const half2 & dm5, const half2 & ds8) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; ++i) {
+        int vi0 = (vl[i] >>  0) & 0x0F0F0F0F; // lower 4 qs bits, still need qh as 5th bits
+        vi0    |= (vh[i] <<  4) & 0x00000010; // 0 ->  4
+        vi0    |= (vh[i] << 11) & 0x00001000; // 1 -> 12
+        vi0    |= (vh[i] << 18) & 0x00100000; // 2 -> 20
+        vi0    |= (vh[i] << 25) & 0x10000000; // 3 -> 28
+        sumi0 = no_dp4a_gemv(vi0, u[2*i+0], sumi0);
+
+        int vi1 = (vl[i] >>  4) & 0x0F0F0F0F; // upper 4 qs bits, still need qh as 5th bits
+        vi1    |= (vh[i] >> 12) & 0x00000010; // 16 ->  4
+        vi1    |= (vh[i] >>  5) & 0x00001000; // 17 -> 12
+        vi1    |= (vh[i] <<  2) & 0x00100000; // 18 -> 20
+        vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
+        sumi1 = no_dp4a_gemv(vi1, u[2*i+1], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -224,6 +299,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
         vi1    |= (vh[i] <<  9) & 0x10000000; // 19 -> 28
         sumi = ggml_cuda_dp4a(vi1, u[2*i+1], sumi); // SIMD dot product of quantized values
     }
+#endif // NV130
 
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(__hmul2(dm5, ds8));
@@ -246,6 +322,21 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
     const int * v, const int * u, const T & d8_0, const T & d8_1) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; i += 2) {
+        sumi0 = no_dp4a_gemv(v[i], u[i], sumi0);
+        if constexpr (vdr > 1) {
+            if (i + 1 < vdr) {
+                sumi1 = no_dp4a_gemv(v[i + 1], u[i + 1], sumi1);
+            }
+        }
+    }
+    const int sumi = (vdr > 1) ? (sumi0 + sumi1) : sumi0;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -253,6 +344,7 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
         // SIMD dot product of quantized values
         sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
     }
+#endif // NV130
 
     return d8_0*d8_1 * ((T) sumi);
 }
@@ -260,6 +352,21 @@ template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_
 template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_impl(
     const int * v, const int * u, const half2 & dm8, const half2 & ds8) {
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+
+#pragma unroll
+    for (int i = 0; i < vdr; i += 2) {
+        sumi0 = no_dp4a_gemv(v[i], u[i], sumi0);
+        if constexpr (vdr > 1) {
+            if (i + 1 < vdr) {
+                sumi1 = no_dp4a_gemv(v[i + 1], u[i + 1], sumi1);
+            }
+        }
+    }
+    const int sumi = (vdr > 1) ? (sumi0 + sumi1) : sumi0;
+#else
     int sumi = 0;
 
 #pragma unroll
@@ -267,6 +374,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_1_q8_1_imp
         // SIMD dot product of quantized values
         sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
     }
+#endif // NV130
 
 #ifdef FAST_FP16_AVAILABLE
     const float2 tmp = __half22float2(__hmul2(dm8, ds8));
@@ -290,6 +398,17 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 
 #pragma unroll
     for (int i0 = 0; i0 < vdr; i0 += QI8_0/2) {
+#if NV130
+        int sumi0 = 0;
+        int sumi1 = 0;
+
+#pragma unroll
+        for (int i = i0; i < i0 + QI8_0/2; i += 2) {
+            sumi0 = no_dp4a_gemv(v[i + 0], u[i + 0], sumi0);
+            sumi1 = no_dp4a_gemv(v[i + 1], u[i + 1], sumi1);
+        }
+        const int sumi = sumi0 + sumi1;
+#else
         int sumi = 0;
 
 #pragma unroll
@@ -297,6 +416,7 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
             // SIMD dot product of quantized values
             sumi = ggml_cuda_dp4a(v[i], u[i], sumi);
         }
+#endif // NV130
 
         sumf += d8_0[i0/(QI8_0/2)]*sumi;
     }
@@ -314,6 +434,19 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b1(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+
+        sumi0 = no_dp4a_gemv(v.x, q8[l + 0], sumi0);
+        sumi1 = no_dp4a_gemv(v.y, q8[l + 4], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
@@ -323,6 +456,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
+#endif // NV130
 
     const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
     return d * sumi;
@@ -349,10 +483,18 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         const block_q8_1 * bq8 = bq8_1 + (is >> 1);
         const int32_t i8 = ((is & 1) << 2);
 
+#if NV130
+        int sumi0 = no_dp4a_gemv(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
+        int sumi1 = no_dp4a_gemv(v0.y, get_int_b4(bq8->qs, i8 + 2), 0);
+        sumi0     = no_dp4a_gemv(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi0);
+        sumi1     = no_dp4a_gemv(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi1);
+        const int sumi = sumi0 + sumi1;
+#else
         int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
         sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
         sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
+#endif // NV130
 
         const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
         sum += d * float(sumi);
@@ -375,6 +517,16 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
     for (int i = 0; i < QR2_K; ++i) {
         const int sc = scales[i/2] >> (16*(i%2));
 
+#if NV130
+        const int v0 = (v[0] >> (2*i)) & 0x03030303;
+        const int v1 = (v[1] >> (2*i)) & 0x03030303;
+        const int u0 = u[VDR_Q2_K_Q8_1_MMVQ*i + 0];
+        const int u1 = u[VDR_Q2_K_Q8_1_MMVQ*i + 1];
+        const int sumi_d0 = no_dp4a_gemv(v0, u0, 0);
+        const int sumi_d1 = no_dp4a_gemv(v1, u1, 0);
+        const int sumi_d  = sumi_d0 + sumi_d1;
+        const int sumi_m  = no_dp4a_sum8_s8(u0, u1, 0);
+#else
         int sumi_d = 0;
         int sumi_m = 0;
 #pragma unroll
@@ -384,6 +536,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
             sumi_d = ggml_cuda_dp4a(vi,         u[VDR_Q2_K_Q8_1_MMVQ*i + j], sumi_d); // SIMD dot product
             sumi_m = ggml_cuda_dp4a(0x01010101, u[VDR_Q2_K_Q8_1_MMVQ*i + j], sumi_m); // sum of q8_1 values
         }
+#endif // NV130
 
         sumf_d += d8[i] * (sumi_d * (sc & 0xF));
         sumf_m += d8[i] * (sumi_m * ((sc >> 4) & 0xF)); // multiply constant q2_K part with sum of q8_1 values
@@ -405,9 +558,26 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
 #pragma unroll
     for (int i0 = 0; i0 < QR2_K*VDR_Q2_K_Q8_1_MMQ; i0 += QI8_1) {
         const float2 dm2f0 = __half22float2(dm2[i0/(QI8_1/2) + 0]);
-        int sumi_d0 = 0;
-
         const float2 dm2f1 = __half22float2(dm2[i0/(QI8_1/2) + 1]);
+
+#if NV130
+        int sumi_d0a = 0, sumi_d0b = 0;
+#pragma unroll
+        for (int i = i0; i < i0 + QI8_1/2; i += 2) {
+            sumi_d0a = no_dp4a_gemv(v[i + 0], u[i + 0], sumi_d0a);
+            sumi_d0b = no_dp4a_gemv(v[i + 1], u[i + 1], sumi_d0b);
+        }
+        sumf_d8 += dm2f0.x * (sumi_d0a + sumi_d0b);
+
+        int sumi_d1a = 0, sumi_d1b = 0;
+#pragma unroll
+        for (int i = i0 + QI8_1/2; i < i0 + QI8_1; i += 2) {
+            sumi_d1a = no_dp4a_gemv(v[i + 0], u[i + 0], sumi_d1a);
+            sumi_d1b = no_dp4a_gemv(v[i + 1], u[i + 1], sumi_d1b);
+        }
+        sumf_d8 += dm2f1.x * (sumi_d1a + sumi_d1b);
+#else
+        int sumi_d0 = 0;
         int sumi_d1 = 0;
 
 #pragma unroll
@@ -421,12 +591,20 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
             sumi_d1 = ggml_cuda_dp4a(v[i], u[i], sumi_d1);
         }
         sumf_d8 += dm2f1.x * sumi_d1;
+#endif // NV130
 
         if (i0/QI8_1 < ns8) {
             const float2 s8f = __half22float2(s8[i0/QI8_1]);
             sumf -= dm2f0.y*s8f.x;
             sumf -= dm2f1.y*s8f.y;
         } else {
+#if NV130
+            const int sumi_m0 = no_dp4a_sum16_s8(u[i0+0], u[i0+1], u[i0+2], u[i0+3], 0);
+            sumf_d8 -= dm2f0.y * sumi_m0;
+
+            const int sumi_m1 = no_dp4a_sum16_s8(u[i0+4], u[i0+5], u[i0+6], u[i0+7], 0);
+            sumf_d8 -= dm2f1.y * sumi_m1;
+#else
             int sumi_m0 = 0;
 #pragma unroll
             for (int i = i0; i < i0 + QI8_1/2; ++i) {
@@ -440,6 +618,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
                 sumi_m1 = ggml_cuda_dp4a(0x01010101, u[i], sumi_m1);
             }
             sumf_d8 -= dm2f1.y * sumi_m1;
+#endif // NV130
         }
     }
 
@@ -463,6 +642,15 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
         const int sc_high = (scales[2] >> (16*(i%2) + 2*(i/2))) & 0x03;
         const int sc = (sc_low | (sc_high << 4)) - 32;
 
+#if NV130
+        const int v0 = ((vl[0] >> (2*i)) & 0x03030303) | (((vh[0] >> i) << 2) & 0x04040404);
+        const int v1 = ((vl[1] >> (2*i)) & 0x03030303) | (((vh[1] >> i) << 2) & 0x04040404);
+        const int u0 = u[VDR_Q3_K_Q8_1_MMVQ*i + 0];
+        const int u1 = u[VDR_Q3_K_Q8_1_MMVQ*i + 1];
+        const int sumi0 = no_dp4a_gemv(v0, u0, 0);
+        const int sumi1 = no_dp4a_gemv(v1, u1, 0);
+        const int sumi  = (sumi0 + sumi1) - 4 * no_dp4a_sum8_s8(u0, u1, 0);
+#else
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < VDR_Q3_K_Q8_1_MMVQ; ++j) {
@@ -473,6 +661,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
         }
+#endif // NV130
 
         sumf += d8[i] * (sumi * sc);
     }
@@ -489,12 +678,24 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
 
 #pragma unroll
     for (int i0 = 0; i0 < QR3_K*VDR_Q3_K_Q8_1_MMQ; i0 += QI8_1/2) {
+#if NV130
+        int sumi_sc0 = 0;
+        int sumi_sc1 = 0;
+
+#pragma unroll
+        for (int i = i0; i < i0 + QI8_1/2; i += 2) {
+            sumi_sc0 = no_dp4a_gemv(v[i + 0], u[i + 0], sumi_sc0);
+            sumi_sc1 = no_dp4a_gemv(v[i + 1], u[i + 1], sumi_sc1);
+        }
+        const int sumi_sc = sumi_sc0 + sumi_sc1;
+#else
         int sumi_sc = 0;
 
 #pragma unroll
         for (int i = i0; i < i0 + QI8_1/2; ++i) {
             sumi_sc = ggml_cuda_dp4a(v[i], u[i], sumi_sc); // SIMD dot product
         }
+#endif // NV130
 
         sumi += sumi_sc * scales[i0 / (QI8_1/2)];
     }
@@ -518,8 +719,15 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int v0i = (v[0] >> (4*i)) & 0x0F0F0F0F;
         const int v1i = (v[1] >> (4*i)) & 0x0F0F0F0F;
 
+#if NV130
+        const int dot1_0 = no_dp4a_gemv(v0i, u[2*i+0], 0);
+        const int dot1_1 = no_dp4a_gemv(v1i, u[2*i+1], 0);
+        const int dot1   = dot1_0 + dot1_1;
+        const int dot2   = no_dp4a_sum8_s8(u[2*i+0], u[2*i+1], 0);
+#else
         const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
+#endif // NV130
 
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
@@ -540,12 +748,24 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 
 #pragma unroll
     for (int i = 0; i < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++i) {
+#if NV130
+        int sumi_d0 = 0;
+        int sumi_d1 = 0;
+
+#pragma unroll
+        for (int j = 0; j < QI8_1; j += 2) {
+            sumi_d0 = no_dp4a_gemv((v[j + 0] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j + 0], sumi_d0);
+            sumi_d1 = no_dp4a_gemv((v[j + 1] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j + 1], sumi_d1);
+        }
+        const int sumi_d = sumi_d0 + sumi_d1;
+#else
         int sumi_d = 0;
 
 #pragma unroll
         for (int j = 0; j < QI8_1; ++j) {
             sumi_d = ggml_cuda_dp4a((v[j] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
+#endif // NV130
 
         const float2 ds8f = __half22float2(ds8[i]);
 
@@ -580,8 +800,15 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
 
+#if NV130
+        const int dot1_0 = no_dp4a_gemv(v0i, u[2*i+0], 0);
+        const int dot1_1 = no_dp4a_gemv(v1i, u[2*i+1], 0);
+        const int dot1   = dot1_0 + dot1_1;
+        const int dot2   = no_dp4a_sum8_s8(u[2*i+0], u[2*i+1], 0);
+#else
         const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
+#endif // NV130
 
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
@@ -603,12 +830,24 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 
 #pragma unroll
     for (int i = 0; i < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++i) {
+#if NV130
+        int sumi_d0 = 0;
+        int sumi_d1 = 0;
+
+#pragma unroll
+        for (int j = 0; j < QI8_1; j += 2) {
+            sumi_d0 = no_dp4a_gemv(v[i*QI8_1 + j + 0], u[i*QI8_1 + j + 0], sumi_d0);
+            sumi_d1 = no_dp4a_gemv(v[i*QI8_1 + j + 1], u[i*QI8_1 + j + 1], sumi_d1);
+        }
+        const int sumi_d = sumi_d0 + sumi_d1;
+#else
         int sumi_d = 0;
 
 #pragma unroll
         for (int j = 0; j < QI8_1; ++j) {
             sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d); // SIMD dot product
         }
+#endif // NV130
 
         const float2 ds8f = __half22float2(ds8[i]);
 
@@ -635,6 +874,15 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     for (int i = 0; i < QR6_K; ++i) {
         const int sc = scales[4*i];
 
+#if NV130
+        const int v0 = ((vl[0] >> (4*i)) & 0x0F0F0F0F) | (((vh[0] >> (4*i)) << 4) & 0x30303030);
+        const int v1 = ((vl[1] >> (4*i)) & 0x0F0F0F0F) | (((vh[1] >> (4*i)) << 4) & 0x30303030);
+        const int u0 = u[VDR_Q6_K_Q8_1_MMVQ*i + 0];
+        const int u1 = u[VDR_Q6_K_Q8_1_MMVQ*i + 1];
+        const int sumi0 = no_dp4a_gemv(v0, u0, 0);
+        const int sumi1 = no_dp4a_gemv(v1, u1, 0);
+        const int sumi  = (sumi0 + sumi1) - 32 * no_dp4a_sum8_s8(u0, u1, 0);
+#else
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
@@ -645,6 +893,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             sumi = ggml_cuda_dp4a(vil | vih,  u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi); // SIMD dot product
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
         }
+#endif // NV130
 
         sumf += d8[i] * (sumi * sc);
     }
@@ -668,11 +917,18 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
 
 #pragma unroll
         for (int i = i0; i < i0 + 2; ++i) {
+#if NV130
+            sumi_d.x = no_dp4a_gemv(v[2*i+0], u[2*i+0], sumi_d.x);
+            sumi_d.y = no_dp4a_gemv(v[2*i+4], u[2*i+4], sumi_d.y);
+            sumi_d.x = no_dp4a_gemv(v[2*i+1], u[2*i+1], sumi_d.x);
+            sumi_d.y = no_dp4a_gemv(v[2*i+5], u[2*i+5], sumi_d.y);
+#else
             sumi_d.x = ggml_cuda_dp4a(v[2*i+0], u[2*i+0], sumi_d.x); // SIMD dot product
             sumi_d.x = ggml_cuda_dp4a(v[2*i+1], u[2*i+1], sumi_d.x); // SIMD dot product
 
             sumi_d.y = ggml_cuda_dp4a(v[2*i+4], u[2*i+4], sumi_d.y); // SIMD dot product
             sumi_d.y = ggml_cuda_dp4a(v[2*i+5], u[2*i+5], sumi_d.y); // SIMD dot product
+#endif // NV130
         }
 
         sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
@@ -697,6 +953,10 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
     int sumi = 0;
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+#endif // NV130
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int q  = qs[j];
@@ -740,11 +1000,21 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
         const int v3 = __byte_perm(s2, s3, 0x7632);
 #endif // defined(GGML_USE_HIP)
 
+#if NV130
+        sumi0 = no_dp4a_gemv(v0, u0, sumi0);
+        sumi1 = no_dp4a_gemv(v1, u1, sumi1);
+        sumi0 = no_dp4a_gemv(v2, u2, sumi0);
+        sumi1 = no_dp4a_gemv(v3, u3, sumi1);
+#else
         sumi = ggml_cuda_dp4a(v0, u0, sumi);
         sumi = ggml_cuda_dp4a(v1, u1, sumi);
         sumi = ggml_cuda_dp4a(v2, u2, sumi);
         sumi = ggml_cuda_dp4a(v3, u3, sumi);
+#endif // NV130
     }
+#if NV130
+    sumi = sumi0 + sumi1;
+#endif // NV130
 
     // Apply Q1_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
@@ -767,6 +1037,10 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
 
     int sumi = 0;
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+#endif // NV130
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int q  = qs[j];
@@ -788,9 +1062,17 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
         const int qy = __byte_perm(qe, qo, 0x7362);
 #endif // defined(GGML_USE_HIP)
 
+#if NV130
+        sumi0 = no_dp4a_gemv(u, qx, sumi0);
+        sumi1 = no_dp4a_gemv(v, qy, sumi1);
+#else
         sumi = ggml_cuda_dp4a(u, qx, sumi);
         sumi = ggml_cuda_dp4a(v, qy, sumi);
+#endif // NV130
     }
+#if NV130
+    sumi = sumi0 + sumi1;
+#endif // NV130
 
     // Apply Q2_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
@@ -1372,9 +1654,13 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
         sumi[l0/4] = ggml_cuda_dp4a(grid1, u1, sumi[l0/4]);
 
         const float delta = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f*IQ1M_DELTA/0x08);
+#if NV130
+        const int sumy = no_dp4a_sum8_s8(u0, u1, 0);
+#else
         int sumy = 0;
         sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
         sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+#endif // NV130
         sumf[l0/4] += delta*sumy;
     }
 
@@ -1400,6 +1686,19 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+
+        sumi0 = no_dp4a_gemv(v.x, q8[l + 0], sumi0);
+        sumi1 = no_dp4a_gemv(v.y, q8[l + 4], sumi1);
+    }
+    const int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_Q4_0_Q8_1_MMVQ; ++l) {
@@ -1409,6 +1708,7 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
+#endif // NV130
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
     return d * sumi;
@@ -1422,6 +1722,22 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 
     const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq + kbx;
 
+#if NV130
+    int sumi0 = 0;
+    int sumi1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+
+        const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);
+        const int u1 = get_int_b4(bq8_1[iqs/4].qs, j + 4);
+
+        sumi0 = no_dp4a_gemv(v.x, u0, sumi0);
+        sumi1 = no_dp4a_gemv(v.y, u1, sumi1);
+    }
+    int sumi = sumi0 + sumi1;
+#else
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1434,6 +1750,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
         sumi = ggml_cuda_dp4a(v.x, u0, sumi);
         sumi = ggml_cuda_dp4a(v.y, u1, sumi);
     }
+#endif // NV130
 
     const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
     sumi *= ls - 32;

@@ -3,9 +3,13 @@
 //
 // 8-bit dot-product primitives via PTX vmad + prmt for GP100 (sm_60)
 // without native dp4a hardware:
-//   no_dp4a_gemv : 1 PRMT/word (2x VMAD.S8 + 2x VMAD.S16) for GEMV / decode
-//   no_dp4a_gemm : 3:1 pipe-balanced (6x VMAD.S16 + 2x VMAD.S8) for pre-unpacked GEMM
-//   no_dp4a_sum* : 1-instruction VABSDIFF4 horizontal byte sum
+//   no_dp4a_unpack      : pre-unpack int8x4 into no_dp4a_vec (unused lanes DCE)
+//   no_dp4a_gemv        : 1 PRMT/word (2x VMAD.S8 + 2x VMAD.S16) for GEMV / decode
+//   no_dp4a_gemm        : 3:1 pipe-balanced (6x VMAD.S16 + 2x VMAD.S8) for GEMM
+//   no_dp4a_sum4_u8     : 1-instruction VABSDIFF4 unsigned 4-byte sum
+//   no_dp4a_sum4_s8_acc : biased signed 4-byte accumulate (+512 bias per word)
+//   no_dp4a_sum8_s8     : signed 8-byte horizontal sum (2x VABSDIFF4 - 1024)
+//   no_dp4a_sum16_s8    : signed 16-byte horizontal sum (4x VABSDIFF4 - 2048)
 
 #pragma once
 
@@ -113,7 +117,7 @@ __device__ __forceinline__ int no_dp4a_gemm(int a0, int b0, int a1, int b1, int 
 }
 
 // ----------------------------------------------------------------------------
-// 1-instruction horizontal byte sums (VABSDIFF4.U8.U8.ACC)
+// Horizontal byte sums via VABSDIFF4 (u8 4-byte, biased s8 acc, s8 8/16-byte)
 // ----------------------------------------------------------------------------
 
 __device__ __forceinline__ unsigned int no_dp4a_sum4_u8(unsigned int a, unsigned int c = 0) {

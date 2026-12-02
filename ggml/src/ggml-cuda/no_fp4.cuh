@@ -25,7 +25,7 @@ __device__ __forceinline__ half2 scale16384_h2() {
 } // namespace no_fp4_detail
 
 // ----------------------------------------------------------------------------
-// FP4 E2M1 (1-2-1, bias 1) -> half2 * 2^-14 (100% bit-exact, zero PRMT, zero LUT)
+// FP4 E2M1 (1-2-1, bias 1) -> half2 * 2^-14 (100% bit-exact, zero LUT, zero branches)
 //
 // E2M1 nibble [s:e1:e0:m0] placed at FP16 [bit15 : bits11..9] produces:
 //   - e=0, m=0 -> +-0.0
@@ -83,7 +83,7 @@ __device__ __forceinline__ void no_fp4_e2m1x8_to_half2x4(
 
 // ----------------------------------------------------------------------------
 // Block Scales for true E2M1:
-//   NVFP4 UE4M3: 0x7F/0xFF -> 0.0f, else (1 + m/8) * 2^(e - 7)
+//   NVFP4 UE4M3: 0x7F/0xFF -> 0.0f, else unsigned E4M3 (bias 7, subnormals exact)
 //   MXFP4 E8M0 : e == 0 -> 2^-127, else 2^(e - 127)
 // ----------------------------------------------------------------------------
 

@@ -123,6 +123,67 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        // GP100 (sm_60) has no hardware dp4a: pre-unpack reused operands and use 3:1 no_dp4a_gemm when both x and y are reused.
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+            int sumi_a[nj][ni] = {};
+#pragma unroll
+            for (int l = 0; l < VDR_Q8_0_Q8_1_MMQ; l += 2) {
+                no_dp4a_vec ux0[ni], ux1[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0];
+                    ux0[i0/warp_size] = no_dp4a_unpack(x_q[l]);
+                    ux1[i0/warp_size] = no_dp4a_unpack(x_q[l + 1]);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k0 % MMQ_TILE_NE_K];
+                    const no_dp4a_vec uy0 = no_dp4a_unpack(y_q[l]);
+                    const no_dp4a_vec uy1 = no_dp4a_unpack(y_q[l + 1]);
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sumi_a[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_a[j0/nwarps][i0/warp_size]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                const float y_d = y_df[j*MMQ_TILE_Y_K + (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1)];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    sum[j0/nwarps*ni + i0/warp_size] += x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0] * y_d * ((float) sumi_a[j0/nwarps][i0/warp_size]);
+                }
+            }
+        } else {
+            const int j = threadIdx.y;
+            const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k0 % MMQ_TILE_NE_K];
+            const float y_d = y_df[j*MMQ_TILE_Y_K + (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1)];
+            int sumi_a[ni] = {};
+#pragma unroll
+            for (int l = 0; l < VDR_Q8_0_Q8_1_MMQ; l += 2) {
+                const no_dp4a_vec uy0 = no_dp4a_unpack(y_q[l]);
+                const no_dp4a_vec uy1 = no_dp4a_unpack(y_q[l + 1]);
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0];
+                    sumi_a[i0/warp_size] = no_dp4a_gemv(x_q[l], uy0, x_q[l + 1], uy1, sumi_a[i0/warp_size]);
+                }
+            }
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += warp_size) {
+                const int i = i0 + threadIdx.x;
+                sum[i0/warp_size] += x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0] * y_d * ((float) sumi_a[i0/warp_size]);
+            }
+        }
+#else
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -136,6 +197,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                      x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + k0/QI8_0], y_df[j*MMQ_TILE_Y_K + (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1)]);
             }
         }
+#endif // NV130
     }
 }
 
