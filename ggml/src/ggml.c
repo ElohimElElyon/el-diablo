@@ -6679,8 +6679,11 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
         float                 eps,
         int32_t               n_iter) {
     GGML_ASSERT(mixes->type == GGML_TYPE_F32);
-    GGML_ASSERT(scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(base->type == GGML_TYPE_F32);
+    GGML_ASSERT((scale == NULL) == (base == NULL));
+    if (scale != NULL) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32);
+        GGML_ASSERT(base->type == GGML_TYPE_F32);
+    }
     GGML_ASSERT(n_iter > 0);
 
     const int64_t hc_mix_dim = mixes->ne[0];
@@ -6694,18 +6697,19 @@ struct ggml_tensor * ggml_dsv4_hc_comb(
         }
     }
 
-    GGML_ASSERT(hc > 0);
-    GGML_ASSERT(hc == 4);
+    GGML_ASSERT(hc == 2 || hc == 4);
     GGML_ASSERT(mixes->ne[2] == 1);
     GGML_ASSERT(mixes->ne[3] == 1);
-    GGML_ASSERT(scale->ne[0] >= 3);
-    GGML_ASSERT(scale->ne[1] == 1);
-    GGML_ASSERT(scale->ne[2] == 1);
-    GGML_ASSERT(scale->ne[3] == 1);
-    GGML_ASSERT(base->ne[0] == hc_mix_dim);
-    GGML_ASSERT(base->ne[1] == 1);
-    GGML_ASSERT(base->ne[2] == 1);
-    GGML_ASSERT(base->ne[3] == 1);
+    if (scale != NULL) {
+        GGML_ASSERT(scale->ne[0] >= 3);
+        GGML_ASSERT(scale->ne[1] == 1);
+        GGML_ASSERT(scale->ne[2] == 1);
+        GGML_ASSERT(scale->ne[3] == 1);
+        GGML_ASSERT(base->ne[0] == hc_mix_dim);
+        GGML_ASSERT(base->ne[1] == 1);
+        GGML_ASSERT(base->ne[2] == 1);
+        GGML_ASSERT(base->ne[3] == 1);
+    }
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, n_tokens);
 

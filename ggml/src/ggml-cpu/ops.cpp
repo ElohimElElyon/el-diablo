@@ -11533,9 +11533,8 @@ void ggml_compute_forward_gated_delta_net(
 
 // ggml_compute_forward_dsv4_hc_comb
 
+template <int64_t hc>
 static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
-    constexpr int64_t hc = 4;
-
     for (int64_t idst = 0; idst < hc; ++idst) {
         float sum = eps;
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
@@ -11549,9 +11548,8 @@ static void ggml_dsv4_hc_comb_norm_cols(float * comb, float eps) {
     }
 }
 
+template <int64_t hc>
 static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
-    constexpr int64_t hc = 4;
-
     for (int64_t isrc = 0; isrc < hc; ++isrc) {
         float sum = eps;
         for (int64_t idst = 0; idst < hc; ++idst) {
@@ -11565,7 +11563,8 @@ static void ggml_dsv4_hc_comb_norm_rows(float * comb, float eps) {
     }
 }
 
-static void ggml_compute_forward_dsv4_hc_comb_f32(
+template <int64_t hc>
+static void ggml_compute_forward_dsv4_hc_comb_f32_impl(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * mixes = dst->src[0];
@@ -11573,11 +11572,13 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     const ggml_tensor * base  = dst->src[2];
 
     GGML_ASSERT(mixes->type == GGML_TYPE_F32);
-    GGML_ASSERT(scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(base->type == GGML_TYPE_F32);
+    GGML_ASSERT((scale == nullptr) == (base == nullptr));
+    if (scale != nullptr) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32);
+        GGML_ASSERT(base->type == GGML_TYPE_F32);
+    }
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
-    constexpr int64_t hc = 4;
     constexpr int64_t comb_offset = 2*hc;
     constexpr int64_t hc_mix_dim = (2 + hc)*hc;
 
@@ -11587,12 +11588,14 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     GGML_ASSERT(dst->ne[0] == hc);
     GGML_ASSERT(dst->ne[1] == hc);
     GGML_ASSERT(dst->ne[2] == n_tokens);
-    GGML_ASSERT(scale->ne[0] >= 3);
-    GGML_ASSERT(base->ne[0] == hc_mix_dim);
+    if (scale != nullptr) {
+        GGML_ASSERT(scale->ne[0] >= 3);
+        GGML_ASSERT(base->ne[0] == hc_mix_dim);
+    }
 
     GGML_TENSOR_LOCALS(size_t, nbm, mixes, nb);
-    GGML_TENSOR_LOCALS(size_t, nbs, scale, nb);
-    GGML_TENSOR_LOCALS(size_t, nbb, base,  nb);
+    const size_t nbs0 = scale ? scale->nb[0] : 0;
+    const size_t nbb0 = base  ? base->nb[0]  : 0;
     GGML_TENSOR_LOCALS(size_t, nbd, dst,   nb);
 
     const float eps = ggml_get_op_params_f32(dst, 0);
@@ -11606,17 +11609,52 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
     const int64_t it0 = dr * ith;
     const int64_t it1 = MIN(it0 + dr, n_tokens);
 
-    const float scale_comb = *(const float *) ((const char *) scale->data + 2*nbs0);
+    const float scale_comb = scale ? *(const float *) ((const char *) scale->data + 2*nbs0) : 1.0f;
 
     for (int64_t it = it0; it < it1; ++it) {
         float comb[hc*hc];
+
+        if constexpr (hc == 2) {
+            if (eps == 0.0f) {
+                for (int64_t isrc = 0; isrc < 2; ++isrc) {
+                    for (int64_t idst = 0; idst < 2; ++idst) {
+                        const int64_t idx = idst + 2*isrc;
+                        const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + idx)*nbm0 + it*nbm1);
+                        const float bv = base ? *(const float *) ((const char *) base->data + (comb_offset + idx)*nbb0) : 0.0f;
+                        comb[idx] = xv * scale_comb + bv;
+                    }
+                }
+                for (int32_t iter = 0; iter < n_iter; ++iter) {
+                    for (int isrc = 0; isrc < 2; ++isrc) {
+                        const float a = comb[0 + 2*isrc], b = comb[1 + 2*isrc];
+                        const float m = MAX(a, b);
+                        const float lse = m + logf(expf(a - m) + expf(b - m));
+                        comb[0 + 2*isrc] = a - lse;
+                        comb[1 + 2*isrc] = b - lse;
+                    }
+                    for (int idst = 0; idst < 2; ++idst) {
+                        const float a = comb[idst + 0], b = comb[idst + 2];
+                        const float m = MAX(a, b);
+                        const float lse = m + logf(expf(a - m) + expf(b - m));
+                        comb[idst + 0] = a - lse;
+                        comb[idst + 2] = b - lse;
+                    }
+                }
+                for (int64_t isrc = 0; isrc < 2; ++isrc) {
+                    for (int64_t idst = 0; idst < 2; ++idst) {
+                        *(float *) ((char *) dst->data + idst*nbd0 + isrc*nbd1 + it*nbd2) = expf(comb[idst + 2*isrc]);
+                    }
+                }
+                continue;
+            }
+        }
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             float max = -INFINITY;
             for (int64_t idst = 0; idst < hc; ++idst) {
                 const int64_t idx = idst + hc*isrc;
                 const float xv = *(const float *) ((const char *) mixes->data + (comb_offset + idx)*nbm0 + it*nbm1);
-                const float bv = *(const float *) ((const char *) base->data  + (comb_offset + idx)*nbb0);
+                const float bv = base ? *(const float *) ((const char *) base->data  + (comb_offset + idx)*nbb0) : 0.0f;
                 const float v = xv * scale_comb + bv;
                 comb[idx] = v;
                 max = MAX(max, v);
@@ -11637,10 +11675,10 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
             }
         }
 
-        ggml_dsv4_hc_comb_norm_cols(comb, eps);
+        ggml_dsv4_hc_comb_norm_cols<hc>(comb, eps);
         for (int32_t i = 1; i < n_iter; ++i) {
-            ggml_dsv4_hc_comb_norm_rows(comb, eps);
-            ggml_dsv4_hc_comb_norm_cols(comb, eps);
+            ggml_dsv4_hc_comb_norm_rows<hc>(comb, eps);
+            ggml_dsv4_hc_comb_norm_cols<hc>(comb, eps);
         }
 
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
@@ -11649,6 +11687,16 @@ static void ggml_compute_forward_dsv4_hc_comb_f32(
                 *(float *) ((char *) dst->data + idst*nbd0 + isrc*nbd1 + it*nbd2) = comb[idx];
             }
         }
+    }
+}
+
+static void ggml_compute_forward_dsv4_hc_comb_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (dst->ne[0] == 2) {
+        ggml_compute_forward_dsv4_hc_comb_f32_impl<2>(params, dst);
+    } else {
+        ggml_compute_forward_dsv4_hc_comb_f32_impl<4>(params, dst);
     }
 }
 

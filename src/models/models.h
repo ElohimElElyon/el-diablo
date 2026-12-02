@@ -2924,7 +2924,9 @@ struct llama_model_qwen3next : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
-    private:
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -2967,7 +2969,9 @@ struct llama_model_qwen35 : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
-    private:
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -3001,6 +3005,29 @@ struct llama_model_qwen35 : public llama_model_base {
 
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+struct llama_model_sensenova_loop : public llama_model_qwen35 {
+    llama_model_sensenova_loop(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 64; }
+
+    uint32_t loop_start   = 0;
+    uint32_t loop_end     = 0;
+    uint32_t loop_count   = 1;
+    uint32_t hc_start     = 0;
+    uint32_t hc_end       = 0;
+    float    hc_pre_scale = 1.0f;
+    bool     hc_fixed_id  = false;
+
+    int layer_phys(int il) const;
+
+    struct graph : public llama_model_qwen35::graph {
+        graph(const llm_graph_params & params);
+    };
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
@@ -3223,7 +3250,9 @@ struct llama_model_qwen35moe : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
-    private:
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
         ggml_tensor * build_layer_attn(
         llm_graph_input_attn_kv * inp_attn,
                     ggml_tensor * cur,
@@ -3266,7 +3295,9 @@ struct llama_model_clover_moe : public llama_model_base {
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
-    private:
+    protected:
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
         ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * inp_attn, ggml_tensor * cur, ggml_tensor * inp_pos, int il);
         ggml_tensor * build_layer_attn_linear(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
         ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
