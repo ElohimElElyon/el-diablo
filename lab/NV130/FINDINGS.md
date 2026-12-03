@@ -61,3 +61,11 @@
 | `1-acc` (baseline) | `435.5 GB/s` | `458.3 GB/s` | `REG <= 32`, `STACK: 0` | Long dependent `VMAD` chain |
 | **`2-acc` (`sumi0`, `sumi1`)** | **`494.3 GB/s` (`+13.5%`)** | **`513.6 GB/s` (`+12.1%`)** | **`REG <= 32`, `STACK: 0`** | **SWEET SPOT**: halves `VMAD` dependency chain at `0` spill |
 | `4-acc` | `+7.2%` vs `1-acc` | `-3.6%` pure ALU | `REG: 37`, `STACK: 0` | **WORSE**: reg pressure + fold overhead regresses vs `2-acc` |
+
+## cuBLAS FP16 Roofline Sweep (`GPU 0`, `M/K = 1024..12288`)
+
+| Regime | Measured (`CUBLAS_COMPUTE_16F`) | % Roofline | Verdict |
+| --- | --- | ---: | --- |
+| `N = 8..32` | `1.1-4.9 TF` (`83-156 GB/s`) | `14-26%` | **WEAK**: slower than `F32` (`0.67-0.91x`); prime target for custom `64x32 HFMA2` |
+| `N = 48..128` | `3.9-11.2 TF` (`67-156 GB/s`) | `21-59%` | **MODERATE**: `2-3x` below roofline; `MoE (1024x4096)` only `10-33%` |
+| `N >= 512` | `13.0-15.5 TF` | `68-81%` | **STRONG**: `2.0-2.2x` faster than `F32` (`6.6-7.0 TF`); keep cuBLAS |

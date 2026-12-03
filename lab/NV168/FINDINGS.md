@@ -15,3 +15,10 @@
 | --- | --- | --- |
 | VRAM GEMV | `175.3 -> 175.4 GB/s` (`+0.05%`) | **SKIP**: GDDR6-bound, zero gain |
 | Pure ALU | `-0.4..-1.4%` | **SKIP**: `IADD3` fold overhead regresses throughput |
+
+## cuBLAS FP16 Emulated-TC Bug (`CUDA 12.9`, `sm_75` TU116)
+
+| Mode (`4096x4096`, `N=2048`) | Throughput | % of `10.75 TF` Peak | Verdict |
+| --- | ---: | ---: | --- |
+| `CUBLAS_COMPUTE_16F` + `DEFAULT_TENSOR_OP` (stock) | `0.56 TF` | `5%` | **BUG**: cuBLAS dispatches SW-emulated TC kernels on non-TC `sm_75` |
+| `CUBLAS_COMPUTE_16F_PEDANTIC` + `DEFAULT` | `8.16-8.48 TF` | `76-79%` | **+15.1x FIX**: native Turing `HFMA2`; skinny `N=8..64` still only `16-33%` roof |
