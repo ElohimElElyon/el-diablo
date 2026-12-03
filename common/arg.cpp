@@ -292,6 +292,9 @@ const std::vector<ggml_type> kv_cache_types = {
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {
+    if (s == "fp8" || s == "f8") {
+        return GGML_TYPE_F8_E4M3;
+    }
     for (const auto & type : kv_cache_types) {
         if (ggml_type_name(type) == s) {
             return type;
