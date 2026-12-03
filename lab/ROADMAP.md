@@ -22,6 +22,7 @@
 - `[Done]` `16_a080a31` `NV130` `q-hfma2` `N=9..128` crossover (`pp16` `1.7x-3.0x`, `Q4_K` `pp128` `+13.0%`), `FP8` `scale_fold` fix, final `pp4k` + `PPL` sweep across all 3 chips (`2xP100 27B NVFP4` `40.3 t/s` `+83.8% TG`, `1xP100 4B Q4_0` `96.0 t/s` `+46.6% TG`)
 - `[Done]` `17_089ae42` `NV130` wire `fp4_pair` fusion + `add_alloc_deps` + `ggml_backend_meta_graph_optimize` (`2xP100 27B NVFP4` warm ABBA: `pp256` `+0.66%`, `pp1024` `+0.49%`, `tg128` `+0.25%`)
 - `[Done]` `18_acf1657` `NV130`/`NV168` load-time inplace `BF16->F16` weight conversion (`NV130 4B BF16` `pp32` `+26.6%` / `pp256` `+13.0%`; `NV168 0.8B BF16` `pp32` `+33.7%` / `pp1k` `+10.0%`; `NV134` untouched)
+- `[Done]` `19_1ebb99a` `NV130` `F16 mr4` GEMV (`4B BF16->F16` `tg128` `38.0 -> 53.1 t/s`, `+39.8%`) + `Qwen3.5` `graph_mtp kv_only` prefill fast path
 
 ## Queue
 - *(empty)*
