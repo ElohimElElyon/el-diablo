@@ -167,6 +167,8 @@ static __global__ void ggml_cuda_ar_kernel(
             __builtin_amdgcn_s_sleep(4);
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
             __nanosleep(100);
+#elif NV130
+            __threadfence_system();
 #else
             NO_DEVICE_CODE;
 #endif // GGML_USE_HIP
@@ -218,6 +220,63 @@ static __global__ void ggml_cuda_ar_add_kernel(
         const T_src d_low = ggml_cuda_cast<T_src>(dst[i]);
         dst[i] = ggml_cuda_cast<T_dst>(
             ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(src[i]));
+    }
+}
+
+static __device__ __forceinline__ float ggml_cuda_ar_clamp_f16(float x) {
+    return fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
+static __global__ void ggml_cuda_ar_p2p_push_f32_to_f16(
+        const float * __restrict__ src,
+        half        * __restrict__ peer_dst,
+        int count) {
+    const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nt     = gridDim.x * blockDim.x;
+    const int count4 = count >> 2;
+    const float4 * src4 = reinterpret_cast<const float4 *>(src);
+    uint2        * dst4 = reinterpret_cast<uint2 *>(peer_dst);
+    for (int i = tid; i < count4; i += nt) {
+        const float4 v = src4[i];
+        const half2 h0 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(v.x), ggml_cuda_ar_clamp_f16(v.y)));
+        const half2 h1 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(v.z), ggml_cuda_ar_clamp_f16(v.w)));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t *>(&h0);
+        u.y = *reinterpret_cast<const uint32_t *>(&h1);
+        dst4[i] = u;
+    }
+    const int tail = count4 << 2;
+    for (int i = tail + tid; i < count; i += nt) {
+        peer_dst[i] = __float2half_rn(ggml_cuda_ar_clamp_f16(src[i]));
+    }
+}
+
+static __global__ void ggml_cuda_ar_p2p_add_f16_to_f32(
+        float      * __restrict__ dst,
+        const half * __restrict__ local_peer_buf,
+        int count) {
+    const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nt     = gridDim.x * blockDim.x;
+    const int count4 = count >> 2;
+    float4      * dst4  = reinterpret_cast<float4 *>(dst);
+    const uint2 * peer4 = reinterpret_cast<const uint2 *>(local_peer_buf);
+    for (int i = tid; i < count4; i += nt) {
+        const uint2  u  = peer4[i];
+        const half2  p0 = *reinterpret_cast<const half2 *>(&u.x);
+        const half2  p1 = *reinterpret_cast<const half2 *>(&u.y);
+        const float4 d  = dst4[i];
+        const half2  d0 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(d.x), ggml_cuda_ar_clamp_f16(d.y)));
+        const half2  d1 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(d.z), ggml_cuda_ar_clamp_f16(d.w)));
+        const float2 f0 = __half22float2(d0);
+        const float2 f1 = __half22float2(d1);
+        const float2 q0 = __half22float2(p0);
+        const float2 q1 = __half22float2(p1);
+        dst4[i] = make_float4(f0.x + q0.x, f0.y + q0.y, f1.x + q1.x, f1.y + q1.y);
+    }
+    const int tail = count4 << 2;
+    for (int i = tail + tid; i < count; i += nt) {
+        const float d_low = __half2float(__float2half_rn(ggml_cuda_ar_clamp_f16(dst[i])));
+        dst[i] = d_low + __half2float(local_peer_buf[i]);
     }
 }
 
@@ -309,6 +368,10 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     uint64_t call_count;
+    bool     use_fp16_wire;
+    bool     p2p_ok;
+    int      ar_mode;        // 1 = 2-kernel direct P2P FP16, 2 = upstream chunked/copy
+    bool     last_used_copy_engine;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -406,10 +469,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 
     // The chunked kernel uses __nanosleep (NVIDIA, sm70+) or
-    // __builtin_amdgcn_s_sleep (AMD).
+    // __builtin_amdgcn_s_sleep (AMD); NV130 (sm_60) uses __threadfence_system().
+    bool all_nv130 = true;
     for (size_t i = 0; i < n_devices; ++i) {
         const int cc = ggml_cuda_info().devices[devices[i]].cc;
-        if (cc < GGML_CUDA_CC_VOLTA) {
+        if (!nv_is_130(cc)) {
+            all_nv130 = false;
+        }
+        if (cc < GGML_CUDA_CC_VOLTA && !(nv_opt_ar() && nv_is_130(cc))) {
             GGML_LOG_DEBUG("%s: internal AllReduce requires compute capability >= %d "
                            "(device %d has cc=%d); falling back\n",
                            __func__, GGML_CUDA_CC_VOLTA, devices[i], cc);
@@ -433,6 +500,36 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    p->use_fp16_wire    = nv_opt_ar() && all_nv130;
+    p->p2p_ok           = false;
+    p->ar_mode          = 1;
+    p->last_used_copy_engine = false;
+    if (p->use_fp16_wire) {
+        const char * wire_env = getenv("GGML_CUDA_AR_WIRE");
+        if (wire_env && strcmp(wire_env, "bf16") == 0) {
+            p->use_fp16_wire = false;
+        }
+        const char * mode_env = getenv("GGML_CUDA_AR_MODE");
+        if (mode_env && strcmp(mode_env, "membar") == 0) {
+            p->ar_mode = 2;
+        }
+        int can01 = 0, can10 = 0;
+        if (cudaDeviceCanAccessPeer(&can01, devices[0], devices[1]) == cudaSuccess &&
+                cudaDeviceCanAccessPeer(&can10, devices[1], devices[0]) == cudaSuccess &&
+                can01 && can10) {
+            bool en_ok = true;
+            for (int d = 0; d < 2; ++d) {
+                ggml_cuda_set_device(devices[d]);
+                cudaError_t err = cudaDeviceEnablePeerAccess(devices[1 - d], 0);
+                if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+                    en_ok = false;
+                } else if (err == cudaErrorPeerAccessAlreadyEnabled) {
+                    cudaGetLastError();
+                }
+            }
+            p->p2p_ok = en_ok;
+        }
+    }
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -706,7 +803,8 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
     }
     p->host_large_read_done_valid = true;
-    p->dev_tmp_kernel_done_valid = true;
+    p->dev_tmp_kernel_done_valid  = true;
+    p->last_used_copy_engine      = true;
 
     return true;
 }
@@ -771,15 +869,60 @@ bool ggml_cuda_ar_allreduce(
         p->bf16_threshold > 0 &&
         input_nbytes >= p->bf16_threshold;
 
-    const ggml_type kernel_type = use_bf16 ? GGML_TYPE_BF16 : input_type;
-    const size_t    type_size   = ggml_type_size(kernel_type);
-    GGML_ASSERT(p->buf_bytes >= type_size);
-    const size_t    nbytes      = (size_t) ne * type_size;
-
     bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
     for (int i = 0; i < n; ++i) {
         compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     }
+
+    // NV130 (2x P100) direct 2-kernel P2P FP16 wire fast path (halves PCIe traffic).
+    if (input_type == GGML_TYPE_F32 && use_bf16 && p->use_fp16_wire && p->p2p_ok &&
+            p->ar_mode == 1 && (size_t) ne * sizeof(half) <= p->copy_bytes / 2) {
+        const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+        const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
+        const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((ne + 3) / 4 + 255) / 256)));
+        const bool wait_copy = p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
+        for (int i = 0; i < n; ++i) {
+            const int peer = 1 - i;
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+            cudaStream_t stream = cuda_ctx->stream();
+            ggml_cuda_set_device(p->devices[i]);
+            if (wait_copy) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->dev_tmp_kernel_done[peer], 0));
+            }
+            half * peer_buf = reinterpret_cast<half *>(p->dev_tmp[peer] + slot_off);
+            if (compute_flag[i]) {
+                ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
+                    static_cast<const float *>(tensors[i]->data), peer_buf, (int) ne);
+                CUDA_CHECK(cudaGetLastError());
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, (size_t) ne * sizeof(float), stream));
+                CUDA_CHECK(cudaMemsetAsync(peer_buf, 0, (size_t) ne * sizeof(half), stream));
+            }
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].app, stream));
+        }
+        p->last_used_copy_engine = false;
+        for (int i = 0; i < n; ++i) {
+            const int peer = 1 - i;
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            cudaStream_t stream = cuda_ctx->stream();
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[peer][slot].app, 0));
+            const half * local_buf = reinterpret_cast<const half *>(p->dev_tmp[i] + slot_off);
+            ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
+                static_cast<float *>(tensors[i]->data), local_buf, (int) ne);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+        }
+        p->dev_tmp_kernel_done_valid = true;
+        return true;
+    }
+
+    const ggml_type kernel_type = use_bf16 ? (p->use_fp16_wire ? GGML_TYPE_F16 : GGML_TYPE_BF16) : input_type;
+    const size_t    type_size   = ggml_type_size(kernel_type);
+    GGML_ASSERT(p->buf_bytes >= type_size);
+    const size_t    nbytes      = (size_t) ne * type_size;
 
     // Decide between copy-engine and chunked kernel paths based on the working
     // type's actual byte count.  No upper bound: copy_outer slices reductions
@@ -810,20 +953,38 @@ bool ggml_cuda_ar_allreduce(
     void * copy_src_ptr[GGML_CUDA_MAX_DEVICES] = {};
 
     if (use_copy_engine && use_bf16) {
-        to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
-        for (int i = 0; i < n; ++i) {
-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
-            bf16_tmp[i].pool = &cuda_ctx->pool();
-            bf16_tmp[i].alloc(ne);
-            ggml_cuda_set_device(p->devices[i]);
-            if (compute_flag[i]) {
-                to_bf16(tensors[i]->data, bf16_tmp[i].get(), ne, cuda_ctx->stream());
-                CUDA_CHECK(cudaGetLastError());
-            } else {
-                CUDA_CHECK(cudaMemsetAsync(bf16_tmp[i].get(), 0, nbytes, cuda_ctx->stream()));
+        if (p->use_fp16_wire) {
+            to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+            for (int i = 0; i < n; ++i) {
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                bf16_tmp[i].pool = &cuda_ctx->pool();
+                bf16_tmp[i].alloc(ne);
+                ggml_cuda_set_device(p->devices[i]);
+                if (compute_flag[i]) {
+                    to_fp16(tensors[i]->data, reinterpret_cast<half *>(bf16_tmp[i].get()), ne, cuda_ctx->stream());
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(bf16_tmp[i].get(), 0, nbytes, cuda_ctx->stream()));
+                }
+                copy_src_ptr[i] = bf16_tmp[i].get();
             }
-            copy_src_ptr[i] = bf16_tmp[i].get();
+        } else {
+            to_bf16_cuda_t to_bf16 = ggml_get_to_bf16_cuda(GGML_TYPE_F32);
+            for (int i = 0; i < n; ++i) {
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                bf16_tmp[i].pool = &cuda_ctx->pool();
+                bf16_tmp[i].alloc(ne);
+                ggml_cuda_set_device(p->devices[i]);
+                if (compute_flag[i]) {
+                    to_bf16(tensors[i]->data, bf16_tmp[i].get(), ne, cuda_ctx->stream());
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(bf16_tmp[i].get(), 0, nbytes, cuda_ctx->stream()));
+                }
+                copy_src_ptr[i] = bf16_tmp[i].get();
+            }
         }
     }
 
@@ -843,15 +1004,27 @@ bool ggml_cuda_ar_allreduce(
         // through BF16 for bit-equivalence and writes F32 directly, so no
         // post-conversion is needed.  Otherwise src == dst (same native type).
         if (use_bf16) {
-            GGML_ASSERT(kernel_type == GGML_TYPE_BF16);
-            nv_bfloat16 * src[GGML_CUDA_MAX_DEVICES] = {};
-            float       * dst[GGML_CUDA_MAX_DEVICES] = {};
-            for (int i = 0; i < n; ++i) {
-                src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
-                dst[i] = static_cast<float *>(tensors[i]->data);
+            if (p->use_fp16_wire) {
+                GGML_ASSERT(kernel_type == GGML_TYPE_F16);
+                half  * src[GGML_CUDA_MAX_DEVICES] = {};
+                float * dst[GGML_CUDA_MAX_DEVICES] = {};
+                for (int i = 0; i < n; ++i) {
+                    src[i] = static_cast<half *>(copy_src_ptr[i]);
+                    dst[i] = static_cast<float *>(tensors[i]->data);
+                }
+                ok = ggml_cuda_ar_allreduce_copy_outer<half, float>(
+                    p, backends, src, dst, inner_compute, ne);
+            } else {
+                GGML_ASSERT(kernel_type == GGML_TYPE_BF16);
+                nv_bfloat16 * src[GGML_CUDA_MAX_DEVICES] = {};
+                float       * dst[GGML_CUDA_MAX_DEVICES] = {};
+                for (int i = 0; i < n; ++i) {
+                    src[i] = static_cast<nv_bfloat16 *>(copy_src_ptr[i]);
+                    dst[i] = static_cast<float *>(tensors[i]->data);
+                }
+                ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
+                    p, backends, src, dst, inner_compute, ne);
             }
-            ok = ggml_cuda_ar_allreduce_copy_outer<nv_bfloat16, float>(
-                p, backends, src, dst, inner_compute, ne);
         } else {
             switch (kernel_type) {
                 case GGML_TYPE_F32: {
@@ -934,7 +1107,11 @@ bool ggml_cuda_ar_allreduce(
 
                 if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
-                    LAUNCH_AR_KERNEL(float, nv_bfloat16);
+                    if (p->use_fp16_wire) {
+                        LAUNCH_AR_KERNEL(float, half);
+                    } else {
+                        LAUNCH_AR_KERNEL(float, nv_bfloat16);
+                    }
                 } else {
                     switch (input_type) {
                         case GGML_TYPE_F32:  LAUNCH_AR_KERNEL(float,       float);       break;
