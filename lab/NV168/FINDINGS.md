@@ -22,3 +22,11 @@
 | --- | ---: | ---: | --- |
 | `CUBLAS_COMPUTE_16F` + `DEFAULT_TENSOR_OP` (stock) | `0.56 TF` | `5%` | **BUG**: cuBLAS dispatches SW-emulated TC kernels on non-TC `sm_75` |
 | `CUBLAS_COMPUTE_16F_PEDANTIC` + `DEFAULT` | `8.16-8.48 TF` | `76-79%` | **+15.1x FIX**: native Turing `HFMA2`; skinny `N=8..64` still only `16-33%` roof |
+
+## Live `ncu` Profile & `stream_k` Dead-End (`GPU 2`, `Qwen3.5-2B Q4_K_M`)
+
+| Kernel / Experiment | Live `ncu` / Measured | Verdict |
+| --- | --- | --- |
+| `mmvq` (`tg`, `Q4_K/Q5_K/Q6_K`) | `89-92%` achieved occ, `85-89%` DRAM BW, `84-90%` L1 hit, `38-57%` long_scoreboard | Near GDDR6 ceiling; little headroom left |
+| `mmq` (`pp256`, `Q4_K`, `115R`, `19.5 KB`) | `48.8%` achieved occ, `65.6%` SM, `12.6%` DRAM, `16.6%` math_pipe_throttle, `5.8%` long_scoreboard | Compute/ALU-bound (`IDP4A` shares INT/FP32 pipe) |
+| `stream_k = true` in `mmq-config-pascal-dp4a.cuh` | `pp256..2048`: `-0.8..-1.5%` on `Q4_K_M`, `Q5_K_M`, `Q8_0` | **DEAD-END (reverted)**: fixup overhead outweighs tail-wave savings on 20 SMs |

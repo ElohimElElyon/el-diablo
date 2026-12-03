@@ -27,3 +27,7 @@
 | --- | --- | --- |
 | VRAM GEMV | `284.0 -> 284.8 GB/s` (`+0.2%`) | **SKIP in `mmvq`**: strictly GDDR5X-bound |
 | L1/L2 `2w/blk` | `+10..11.5%` | **CANDIDATE for `MMQ`**: compute/L1-bound inner loops benefit from 2-acc ILP |
+
+## `stream_k` Dead-End (`GPU 3`, `mmq-config-pascal-dp4a.cuh`)
+
+- Enabling `stream_k = true` regressed `NV134` (15 SMs) across all `pp32..2048`: `Q4_K_M` `-0.5..-2.8%`, `Q5_K_M` `-0.5..-1.1%`, `Q8_0` `-1.0..-7.5%` (fixup overhead outweighs tail-wave savings). **Reverted**.
