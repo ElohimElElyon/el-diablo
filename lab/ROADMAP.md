@@ -10,6 +10,7 @@
 - `[Done]` `04_12ca7c6` `NV168` cuBLAS `PEDANTIC` (+15.1x FP16, +70% BF16 PP), `BF16->F16/F32` (+29..110% PP), wire `no_fp8`/`no_fp4`/`no_bf16`
 - `[Done]` `05_cbac88c` `NV130` GP100 `MMVQ` 4-row/`small_k` (+22.8..26.0% TG; +34..37% vs b12886) + Pascal `MMQ` `occ=3`/`stream_k`
 - `[Done]` `06_e431fa8` `NV130` `nv130-fp4` `HFMA2` GEMV/MTP/prefill + `GROUP_M=8` swizzle (`+38..74%` PP / `+31%` TG on 27B NVFP4)
+- `[Done]` `07_ff920c6` `NV130` `nv130-q-hfma2` subnormal `HFMA2` + `GROUP_M=8` (`+94..174%` pp32, `+21..70%` pp64 on Q4/Q6/Q8)
 
 ## Queue
 - *(empty)*
