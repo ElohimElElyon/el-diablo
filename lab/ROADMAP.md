@@ -18,6 +18,7 @@
 - `[Done]` `12_1dcb5d6` `NV130`/`NV168` native `HFMA2` `F8_E4M3` GEMV/GEMM (`2.19x`..`5.66x` on `4096x14336`) + `NV168` `PEDANTIC` HGEMM
 - `[Done]` `13_8da26fb` SASS-upgraded `no-fp8`/`no-fp4`/`no-bf16`/`no-dp4a` (`1.33x-5.25x` `prim4_bench`, `0 HMUL2` on `sm_61`, `-2..-18` REG in `nv130-fp4`)
 - `[Done]` `14_19149c4` `NV130` lazy in-place GPU `super4` repack (`NVFP4`/`MXFP4`, 0% VRAM): `2xP100 27B NVFP4` `39.0 t/s` (`-sm tensor`, `+12.7%`) / `25.3 t/s` (`-sm layer`, `+13.6%`)
+- `[Done]` `15_0451395` `NV130`/`NV134`/`NV168` lazy in-place GPU `super4` repack (`Q4_0`/`Q8_0`/`Q6_K`, 0% VRAM): `2xP100 27B Q4_0` `40.4 t/s` (`+15.2%`), `27B Q6_K` `26.1 t/s` (`+11.6%`), `1xP100 9B Q8_0` `27.9 t/s` (`+21.3%`), `NV134` `+2.0..5.9%`, `NV168` `+0.4..1.6%`
 
 ## Queue
 - *(empty)*
