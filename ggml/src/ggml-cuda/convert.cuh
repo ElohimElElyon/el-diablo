@@ -44,7 +44,15 @@ template<typename dst_t, typename src_t>
     } else if constexpr (std::is_same_v<dst_t, ggml_fp8_e4m3_t>) {
         return { ggml_cuda_fp32_to_f8_e4m3(ggml_cuda_cast<float>(x)) };
     } else if constexpr (std::is_same_v<src_t, ggml_fp8_e4m3_t>) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if NV130 || NV168
+        if constexpr (std::is_same_v<dst_t, half>) {
+            return __low2half(no_fp8_e4m3x2_to_half2((uint32_t) x.bits));
+        }
+#elif NV134
+        if constexpr (std::is_same_v<dst_t, half>) {
+            return __float2half(no_fp8_e4m3_to_float(x.bits));
+        }
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if CUDART_VERSION >= 13040
         if constexpr (std::is_same_v<dst_t, nv_bfloat16>) {
             return static_cast<nv_bfloat16>(__nv_cvt_fp8_to_bf16raw(x.bits, __NV_E4M3));
@@ -65,7 +73,9 @@ template<typename dst_t, typename src_t>
             ggml_cuda_cast<nv_bfloat16>(ggml_cuda_f8_e4m3_to_fp32(x.__x >> 8)));
 #endif
     } else if constexpr (std::is_same_v<src_t, __nv_fp8x2_e4m3> && std::is_same_v<dst_t, float2>) {
-#if CUDART_VERSION >= 13040
+#if NV130 || NV134 || NV168
+        return no_fp8_e4m3x2_to_float2((uint32_t) x.__x);
+#elif CUDART_VERSION >= 13040
         return ggml_cuda_cast<float2>(ggml_cuda_cast<nv_bfloat162>(x));
 #else
         return __half22float2(static_cast<half2>(__nv_cvt_fp8x2_to_halfraw2(x.__x, __NV_E4M3)));
@@ -74,11 +84,22 @@ template<typename dst_t, typename src_t>
     } else if constexpr(std::is_same_v<dst_t, nv_bfloat16>) {
         return __float2bfloat16(float(x));
     } else if constexpr(std::is_same_v<src_t, nv_bfloat16>) {
+#if NV130 || NV134 || NV168
+        const uint16_t u16 = *reinterpret_cast<const uint16_t *>(&x);
+        if constexpr (std::is_same_v<dst_t, half>) {
+            return __low2half(no_bf16x2_to_half2_safe((uint32_t) u16));
+        } else {
+            return static_cast<dst_t>(__uint_as_float((uint32_t) u16 << 16));
+        }
+#else
         return __bfloat162float(x);
+#endif
     } else if constexpr(std::is_same_v<src_t, float2> && std::is_same_v<dst_t, half2>) {
         return __float22half2_rn(x);
     } else if constexpr(std::is_same_v<src_t, nv_bfloat162> && std::is_same_v<dst_t, float2>) {
-#ifdef GGML_USE_HIP
+#if NV130 || NV134 || NV168
+        return no_bf16x2_to_float2(*reinterpret_cast<const uint32_t *>(&x));
+#elif defined(GGML_USE_HIP)
         return make_float2(__bfloat162float(__low2bfloat16(x)), __bfloat162float(__high2bfloat16(x)));
 #else
 #if !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= 800

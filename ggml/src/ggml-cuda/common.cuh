@@ -41,6 +41,9 @@
 #include "ggml-common.h"
 #include "nv-chip.cuh"
 #include "no_dp4a.cuh"
+#include "no_fp8.cuh"
+#include "no_fp4.cuh"
+#include "no_bf16.cuh"
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)
@@ -937,7 +940,9 @@ static __device__ __forceinline__ void ggml_cuda_memcpy_1(void * GGML_CUDA_RESTR
 }
 
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
-#if CUDART_VERSION >= 12080
+#if NV130 || NV134 || NV168
+    return no_fp4_e8m0_to_float(x);
+#elif CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);
     return (float) e;
 #else
@@ -955,7 +960,9 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 }
 
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
-#if defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
+#if NV130 || NV134 || NV168
+    return no_fp8_ue4m3_to_float(x);
+#elif defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
     // ROCm does not support fp8 in software on devices with fp8 hardware,
     // but CDNA3 supports only e4m3_fnuz (no inf).
     const uint32_t bits = x * (x != 0x7F && x != 0xFF); // Convert NaN to 0.0f to match CPU implementation.
@@ -984,7 +991,9 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if NV130 || NV134 || NV168
+    return no_fp8_e4m3_to_float(x);
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;
     xf.__x = x;
     return static_cast<float>(xf);
@@ -1007,7 +1016,9 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
 }
 
 static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float x) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if NV130 || NV134 || NV168
+    return no_fp8_fp32_to_e4m3(x);
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
 #elif !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
     // ggml_cuda_cast also runs on the host, where __float2int_rn is not available.

@@ -6,7 +6,9 @@
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
-#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if NV130 || NV134 || NV168
+    return no_fp8_e4m3x2_to_float2(*reinterpret_cast<const uint16_t *>(x + 2*col2));
+#elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
 #else
     return make_float2(ggml_cuda_cast<float>(x[2*col2]), ggml_cuda_cast<float>(x[2*col2 + 1]));
@@ -307,6 +309,26 @@ static __global__ void mul_mat_vec_f(
             }
         }
         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+#if NV130 || NV134 || NV168
+            const float2 tmpx = no_bf16x2_to_float2(*reinterpret_cast<const uint32_t *>(&x2[col2]));
+            float2 tmpx_gate = {};
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    tmpx_gate = no_bf16x2_to_float2(*reinterpret_cast<const uint32_t *>(&gate_x2[col2]));
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                const float2 tmpy = ggml_cuda_cast<float2>(y2[j*stride_col_y2 + col2]);
+                ggml_cuda_mad(sumf[j], tmpx, tmpy);
+
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        ggml_cuda_mad(sumf_gate[j], tmpx_gate, tmpy);
+                    }
+                }
+            }
+#else
             const nv_bfloat162 tmpx = x2[col2];
             [[maybe_unused]] nv_bfloat162 tmpx_gate;
             if constexpr (has_fusion) {
@@ -327,6 +349,7 @@ static __global__ void mul_mat_vec_f(
                     }
                 }
             }
+#endif
         }
 #endif
     } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {

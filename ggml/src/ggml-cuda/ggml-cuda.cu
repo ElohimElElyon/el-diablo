@@ -2044,6 +2044,18 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
+    // TU116 (NV168) is sm_75 without Tensor Cores; cuBLAS defaults to slow
+    // software-emulated TC kernels (~0.56 TF) unless pedantic + DEFAULT algo are set (~8.5 TF).
+    cublasGemmAlgo_t cu_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    if (nv_is_168(cc) && !ggml_cuda_info().devices[ctx.device].has_tensor_cores) {
+        cu_algo = CUBLAS_GEMM_DEFAULT;
+        if (cu_compute_type == CUBLAS_COMPUTE_16F) {
+            cu_compute_type = CUBLAS_COMPUTE_16F_PEDANTIC;
+        } else if (cu_compute_type == CUBLAS_COMPUTE_32F) {
+            cu_compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
+        }
+    }
+
     // broadcast factors
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
@@ -2066,7 +2078,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
                     cu_compute_type,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                    cu_algo));
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;
@@ -2082,7 +2094,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 beta,   dst_ptr, cu_data_type,   ldc, ne1*ldc, // strideC
                 ne12*ne13,
                 cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                cu_algo));
     } else {
         // use cublasGemmBatchedEx
         const int64_t ne23 = ne12*ne13;
@@ -2120,7 +2132,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 beta,  (      void **) (ptrs_dst.get() + 0*ne23), cu_data_type,   ldc,
                 ne23,
                 cu_compute_type,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                cu_algo));
     }
 
     // Convert output back to F32 if needed
@@ -2142,11 +2154,20 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
+        // Upstream leaves small/medium batches (<=128 on Pascal, <=8 on Turing) in CUDA_R_16BF
+        // on pre-Ampere GPUs that have no BF16 HW, and drops larger batches to F32 (half rate)
+        // even on native-FP16 chips. Route fast-FP16 chips (NV130/NV168) to F16, NV134 to F32.
+        if (nv_opt_bf16() && nv_has_fast_fp16(cc)) {
+            compute_type = GGML_TYPE_F16;
+        } else if (nv_opt_bf16() && nv_is_134(cc)) {
             compute_type = GGML_TYPE_F32;
-        }
-        if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
-            compute_type = GGML_TYPE_F32;
+        } else {
+            if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {
+                compute_type = GGML_TYPE_F32;
+            }
+            if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
+                compute_type = GGML_TYPE_F32;
+            }
         }
     }
     // F16 is the only compute type that can not satisfy a request for BF16
