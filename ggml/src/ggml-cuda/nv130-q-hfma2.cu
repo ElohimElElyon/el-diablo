@@ -1136,11 +1136,10 @@ bool ggml_cuda_mul_mat_q_hfma2(
         const char * e = getenv("GGML_Q_HFMA2_TILED_MAX_N");
         return (e && e[0]) ? std::max<int64_t>(0, atol(e)) : -1;
     }();
-    const int64_t default_min_n = 17;
-    int64_t default_max_n = 96;
-    if (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) {
-        default_max_n = 128;
-    }
+    const int64_t default_min_n = nv_thresh::q_hfma2_min_batch;
+    const int64_t default_max_n = (src0->type == GGML_TYPE_Q6_K)
+        ? nv_thresh::q_hfma2_q6k_max
+        : nv_thresh::q_hfma2_max_batch;
     const int64_t min_n = (env_min_n >= 0) ? env_min_n : default_min_n;
     const int64_t max_tiled_n = (env_max_n >= 0) ? env_max_n : default_max_n;
     if (ne11 < min_n || ne11 > max_tiled_n) {

@@ -59,6 +59,9 @@ inline bool nv_opt_pad()  { static const bool v = nv_opt_global() && nv_env_enab
 namespace nv_thresh {
 inline constexpr int fp4_mmvq_max_batch = 8;
 inline constexpr int q_mmvq_max_batch   = 8;
+inline constexpr int q_hfma2_min_batch  = 9;
+inline constexpr int q_hfma2_max_batch  = 128; // Q4_0, Q8_0, Q4_K, Q5_K
+inline constexpr int q_hfma2_q6k_max    = 96;  // Q6_K crosses over to cuBLAS HGEMM earlier
 inline constexpr int fa_min_seq_len     = 1;
 inline constexpr int ar_p2p_max_bytes   = 1 << 20;
 } // namespace nv_thresh

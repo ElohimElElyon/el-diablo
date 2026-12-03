@@ -2417,7 +2417,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         }
     }
     if (nv_opt_fp8() && nv_is_130(cc) && src0->type == GGML_TYPE_F8_E4M3 && ne11 >= 2 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
-        const ggml_tensor * w_scale      = scale_fold ? ggml_get_src_scale(dst, 0) : nullptr;
+        const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = (w_scale && ggml_nelements(w_scale) == 1) ? w_scale : nullptr;
         if (ggml_cuda_mul_mat_fp8_nv(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
