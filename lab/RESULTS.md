@@ -31,6 +31,7 @@
 | `11_fb4d18d` | `NV130` fused `RMSNorm+Mul+NVFP4` activation pack (`2xP100` `27B NVFP4` `tg128` `34.28 t/s`, `-26.7%` pack launches) |
 | `12_1dcb5d6` | `NV130`/`NV168` native `HFMA2` `F8_E4M3` GEMV/GEMM (`2.19x` N=1, `3.49x` N=4, `5.66x` N=8) + `NV168` `PEDANTIC` HGEMM |
 | `13_8da26fb` | SASS-upgraded `no-fp8`/`no-fp4`/`no-bf16`/`no-dp4a` (`1.33x-5.25x` `prim4_bench`, `0 HMUL2` on `sm_61`, `-2..-18` REG in `nv130-fp4`) |
+| `14_19149c4` | `NV130` lazy in-place GPU `super4` repack (`NVFP4`/`MXFP4`, 0% VRAM): `2xP100 27B NVFP4` **`39.0 t/s`** (`-sm tensor`, `+12.7%`) / **`25.3 t/s`** (`-sm layer`, `+13.6%`) |
 
 ## Long-Context `F8_E4M3` KV FlashAttention (`09_01d2635`, `-fa 1 -ctk f8_e4m3 -ctv f8_e4m3`, `NV_OPT_FA=0 -> 1`)
 | Chip | Model | pp2k | pp8k | pp16k | pp32k | tg128 @ d0 | tg128 @ d4k | tg128 @ d16k | tg128 @ d32k |
@@ -61,8 +62,8 @@
 
 | Quant / Mode | Ver | PPL (v) | Max PP | pp32 | pp256 | pp1k | pp2k | pp4k | Max TG | tg64 | tg128 | vs b12886 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| NVFP4-QAD (tensor) | `11_fb4d18d` | 5.5659 | 689 | 185.8 | 316.9 | 308.2 | 306.0 | - | 62 | 34.1 | 34.3 | +59.5% PP / +56.6% TG |
-| NVFP4-QAD (layer) | `11_fb4d18d` | 5.5632 | 345 | 123.9 | 177.3 | 191.0 | 200.3 | - | 31 | 21.9 | 21.9 | +17.7% PP / +65.9% TG |
+| NVFP4-QAD (tensor) | `14_19149c4` | 5.5659 | 689 | 185.6 | 315.2 | 306.6 | 304.8 | - | 62 | 38.8 | 39.0 | +58.8% PP / +78.2% TG |
+| NVFP4-QAD (layer) | `14_19149c4` | 5.5632 | 345 | 121.8 | 176.7 | 190.2 | 199.8 | - | 31 | 25.2 | 25.3 | +17.4% PP / +91.3% TG |
 
 <details><summary>Patch History (per quant)</summary>
 
@@ -76,6 +77,7 @@
 | `06_e431fa8` | `nv130-fp4` `HFMA2` + `GROUP_M=8` (`NV130`) | 5.5659 | 129.6 | 268.0 | 266.0 | 263.9 | - | - | 28.6 | +37.5% PP / +30.7% TG |
 | `08_085a90c` | 2-GPU P2P `FP16` AllReduce (`NV130`) | 5.5659 | 184.9 | 316.7 | 307.7 | 304.9 | - | - | 34.0 | +58.9% PP / +55.1% TG |
 | `11_fb4d18d` | Fused `RMSNorm+Mul+NVFP4` pack (`NV130`) | 5.5659 | 185.8 | 316.9 | 308.2 | 306.0 | - | 34.1 | 34.3 | +59.5% PP / +56.6% TG |
+| `14_19149c4` | Lazy in-place `super_nvfp4_x4` (`nv-pad`, 0% VRAM) | 5.5659 | 185.6 | 315.2 | 306.6 | 304.8 | - | 38.8 | 39.0 | +58.8% PP / +78.2% TG |
 
 #### NVFP4-QAD (layer)
 
@@ -83,6 +85,7 @@
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | `00_0bdfeab` | Baseline `b12886` | 5.5632 | 46.1 | 109.6 | 147.1 | 170.2 | 183.0 | 13.2 | 13.2 | base |
 | `11_fb4d18d` | `nv130-fp4` + fused `RMSNorm+Mul+NVFP4` pack (`NV130`) | 5.5632 | 123.9 | 177.3 | 191.0 | 200.3 | - | 21.9 | 21.9 | +17.7% PP / +65.9% TG |
+| `14_19149c4` | Lazy in-place `super_nvfp4_x4` (`nv-pad`, 0% VRAM) | 5.5632 | 121.8 | 176.7 | 190.2 | 199.8 | - | 25.2 | 25.3 | +17.4% PP / +91.3% TG |
 
 </details>
 

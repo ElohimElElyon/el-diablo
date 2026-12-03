@@ -30,3 +30,7 @@
 | `mmvq` (`tg`, `Q4_K/Q5_K/Q6_K`) | `89-92%` achieved occ, `85-89%` DRAM BW, `84-90%` L1 hit, `38-57%` long_scoreboard | Near GDDR6 ceiling; little headroom left |
 | `mmq` (`pp256`, `Q4_K`, `115R`, `19.5 KB`) | `48.8%` achieved occ, `65.6%` SM, `12.6%` DRAM, `16.6%` math_pipe_throttle, `5.8%` long_scoreboard | Compute/ALU-bound (`IDP4A` shares INT/FP32 pipe) |
 | `stream_k = true` in `mmq-config-pascal-dp4a.cuh` | `pp256..2048`: `-0.8..-1.5%` on `Q4_K_M`, `Q5_K_M`, `Q8_0` | **DEAD-END (reverted)**: fixup overhead outweighs tail-wave savings on 20 SMs |
+
+
+## FP8 MMVF Dead-End (`12_1dcb5d6`)
+- **`mmvf.cu` `type_acc = half` for `F8_E4M3` on `NV168` (DEAD-END, restricted to `NV130`)**: `N=4` regressed **2x** (`1146 us -> 2343 us`) on `TU116` due to inner-loop `__float22half2_rn` + register pressure; keeping `can_vec4` F32 in `mmvf` + `CUBLAS_COMPUTE_16F_PEDANTIC` for scaled `N > 128` preserves full `NV168` throughput.

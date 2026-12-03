@@ -81,3 +81,10 @@
 | `HFMA2` (`int8 x int8` unpack) | `40R` | `1.18-2.79 TF` | `3.93 TF` | `4.05 TF` | Loses `-20%` when `Y` is also `int8`; `HFMA2` needs `Y` pre-stored in `half2` |
 
 - **End-of-porting crossover sweep (TODO after L2 kernels land)**: benchmark all candidates per `pp` bucket (`N=1..8`, `N=9..32`, `N=33..256`, `N>=512`) separately from `tg` (BW-bound) to pick exact dispatch thresholds in `nv-chip.cuh`.
+
+
+## SASS & Occupancy Dead-Ends (`11_fb4d18d` .. `14_19149c4`)
+- **`vabsdiff4.s32` (signed) in `no_dp4a_sum4_s8_acc` (DEAD-END, reverted)**: `sm_60` hardware only supports unsigned `VABSDIFF4.U8.U8.ACC`; signed `vabsdiff4.s32.s32.s32.add` is emulated by `ptxas` into **40 instructions + 10 PRMTs** (causing `-0.5%` regression on `4B Q4_K_M`). Keeping `XOR 0x80808080 + vabsdiff4.u32` compiles to **2 native instructions**.
+- **`__byte_perm(..., 0xBB99u)` in `no_bf16x2_to_half2_safe` (BUG caught & fixed)**: CUDA `__byte_perm` strips bit 3 (`0x8`) of selectors, disabling sign-extension; inline PTX `asm("prmt.b32 %0, %1, 0, 0xBB99;")` is required for `sm_60`/`sm_61` (verified 65,536/65,536 exact).
+- **`fp4_gemm_pair_smem_y_sm60<BN=8>` occupancy**: block size is `128` threads (4 warps) and SMEM is `18 KiB` (`4x sY` + `sYd` for 2 sub-blocks x 8 tokens), capping occupancy at **3 blocks/SM (12 warps)** regardless of registers (`104R -> 86R` has zero occupancy impact because SMEM is the limiter). Kernel only runs for MTP `N=5..8`.
+- **Lazy in-place GPU `super4` repack (`14_19149c4`)**: eliminates unaligned 36B `block_nvfp4` loads via 128-bit `uint4` loads on `super_nvfp4_x4` (144B, 0% extra VRAM). Automatically works for `-sm tensor` (`ggml-backend-meta` `set_tensor_2d`), `-sm layer`, and pinned loading -> `+12.7%` TG (`34.6 -> 39.0 t/s` on `2xP100 27B NVFP4 -sm tensor`, `+13.6%` on `-sm layer`).

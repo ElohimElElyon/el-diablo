@@ -17,6 +17,7 @@
 - `[Done]` `11_fb4d18d` `NV130` fused `RMSNorm+Mul+NVFP4` activation pack (`2xP100` `27B NVFP4` `tg128` `34.28 t/s`, `-26.7%` pack launches)
 - `[Done]` `12_1dcb5d6` `NV130`/`NV168` native `HFMA2` `F8_E4M3` GEMV/GEMM (`2.19x`..`5.66x` on `4096x14336`) + `NV168` `PEDANTIC` HGEMM
 - `[Done]` `13_8da26fb` SASS-upgraded `no-fp8`/`no-fp4`/`no-bf16`/`no-dp4a` (`1.33x-5.25x` `prim4_bench`, `0 HMUL2` on `sm_61`, `-2..-18` REG in `nv130-fp4`)
+- `[Done]` `14_19149c4` `NV130` lazy in-place GPU `super4` repack (`NVFP4`/`MXFP4`, 0% VRAM): `2xP100 27B NVFP4` `39.0 t/s` (`-sm tensor`, `+12.7%`) / `25.3 t/s` (`-sm layer`, `+13.6%`)
 
 ## Queue
 - *(empty)*
