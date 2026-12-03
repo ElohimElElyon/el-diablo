@@ -28,6 +28,7 @@
 | `08_085a90c` | `NV130` 2-GPU P2P `FP16` wire AllReduce (`+12..26%` PP, `+18%` TG on `2xP100` `-sm tensor`) |
 | `09_01d2635` | `NV130`/`NV168` native `F8_E4M3` KV `HFMA2` FlashAttention (`+16.6..41.1%` TG @ 32k) + `-ctk/-ctv fp8/f8` aliases |
 | `10_21ca3e5` | `NV130`/`NV168` `64x` F8 `q_scale` PPL fix (`+0.13%` delta) + `NV134` native `F8->FP32` TILE FA (`+17.6%` TG @ 32k, `0 HMUL2`) |
+| `11_fb4d18d` | `NV130` fused `RMSNorm+Mul+NVFP4` activation pack (`2xP100` `27B NVFP4` `tg128` `34.28 t/s`, `-26.7%` pack launches) |
 
 ## Long-Context `F8_E4M3` KV FlashAttention (`09_01d2635`, `-fa 1 -ctk f8_e4m3 -ctv f8_e4m3`, `NV_OPT_FA=0 -> 1`)
 | Chip | Model | pp2k | pp8k | pp16k | pp32k | tg128 @ d0 | tg128 @ d4k | tg128 @ d16k | tg128 @ d32k |
@@ -58,8 +59,8 @@
 
 | Quant / Mode | Ver | PPL (v) | Max PP | pp32 | pp256 | pp1k | pp2k | pp4k | Max TG | tg64 | tg128 | vs b12886 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| NVFP4-QAD (tensor) | `08_085a90c` | 5.5659 | 689 | 184.9 | 316.7 | 307.7 | 304.9 | - | 62 | - | 34.0 | +58.9% PP / +55.1% TG |
-| NVFP4-QAD (layer) | `00_0bdfeab` | 5.5632 | 345 | 46.1 | 109.6 | 147.1 | 170.2 | 183.0 | 31 | 13.2 | 13.2 | base |
+| NVFP4-QAD (tensor) | `11_fb4d18d` | 5.5659 | 689 | 185.8 | 316.9 | 308.2 | 306.0 | - | 62 | 34.1 | 34.3 | +59.5% PP / +56.6% TG |
+| NVFP4-QAD (layer) | `11_fb4d18d` | 5.5632 | 345 | 123.9 | 177.3 | 191.0 | 200.3 | - | 31 | 21.9 | 21.9 | +17.7% PP / +65.9% TG |
 
 <details><summary>Patch History (per quant)</summary>
 
@@ -72,12 +73,14 @@
 | `03_92eb985` | `no_dp4a` 2-acc ILP (`NV130`) | 5.5659 | 74.4 | 191.1 | 190.7 | 189.6 | - | 22.7 | 22.8 | -1.2% PP / +4.0% TG |
 | `06_e431fa8` | `nv130-fp4` `HFMA2` + `GROUP_M=8` (`NV130`) | 5.5659 | 129.6 | 268.0 | 266.0 | 263.9 | - | - | 28.6 | +37.5% PP / +30.7% TG |
 | `08_085a90c` | 2-GPU P2P `FP16` AllReduce (`NV130`) | 5.5659 | 184.9 | 316.7 | 307.7 | 304.9 | - | - | 34.0 | +58.9% PP / +55.1% TG |
+| `11_fb4d18d` | Fused `RMSNorm+Mul+NVFP4` pack (`NV130`) | 5.5659 | 185.8 | 316.9 | 308.2 | 306.0 | - | 34.1 | 34.3 | +59.5% PP / +56.6% TG |
 
 #### NVFP4-QAD (layer)
 
 | Ver | Notes | PPL (v) | pp32 | pp256 | pp1k | pp2k | pp4k | tg64 | tg128 | vs b12886 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | `00_0bdfeab` | Baseline `b12886` | 5.5632 | 46.1 | 109.6 | 147.1 | 170.2 | 183.0 | 13.2 | 13.2 | base |
+| `11_fb4d18d` | `nv130-fp4` + fused `RMSNorm+Mul+NVFP4` pack (`NV130`) | 5.5632 | 123.9 | 177.3 | 191.0 | 200.3 | - | 21.9 | 21.9 | +17.7% PP / +65.9% TG |
 
 </details>
 
