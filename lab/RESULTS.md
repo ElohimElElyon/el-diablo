@@ -22,6 +22,7 @@
 | `03_92eb985` | `NV168` TU116 no-TC (`+214..226%` PP), `NV134` `Q8_0->F16` (`0 HMUL2`), `NV130` `no_dp4a` 2-acc (`+4.8..6.7%` TG) |
 | `04_12ca7c6` | `NV168` cuBLAS `PEDANTIC` (+15.1x FP16), `BF16->F16/F32`, wire `no_fp8`/`no_fp4`/`no_bf16` |
 | `05_cbac88c` | `NV130` GP100 `MMVQ` 4-row/`small_k` (+22.8..26.0% TG) + Pascal `MMQ` `occ=3`/`stream_k` |
+| `06_e431fa8` | `NV130` `nv130-fp4` `HFMA2` GEMV/MTP/prefill + `GROUP_M=8` swizzle (`+38..74%` PP / `+31%` TG on 27B NVFP4) |
 
 ## CLI Commands
 - **1x GPU (`llama-bench`)**: `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<id> taskset -c 0-7 llama-bench -m <model> -p 32,256,1024,2048,4096 -n 64,128 -r 3 -fa on -ngl 99 -t 8 -o json`
@@ -42,7 +43,7 @@
 
 | Quant / Mode | Ver | PPL (v) | Max PP | pp32 | pp256 | pp1k | pp2k | pp4k | Max TG | tg64 | tg128 | vs b12886 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| NVFP4-QAD (tensor) | `03_92eb985` | 5.5659 | 689 | 74.4 | 191.1 | 190.7 | 189.6 | - | 62 | 22.7 | 22.8 | -1.2% PP / +4.0% TG |
+| NVFP4-QAD (tensor) | `06_e431fa8` | 5.5659 | 689 | 129.6 | 268.0 | 266.0 | 263.9 | - | 62 | - | 28.6 | +37.5% PP / +30.7% TG |
 | NVFP4-QAD (layer) | `00_0bdfeab` | 5.5632 | 345 | 46.1 | 109.6 | 147.1 | 170.2 | 183.0 | 31 | 13.2 | 13.2 | base |
 
 <details><summary>Patch History (per quant)</summary>
@@ -54,6 +55,7 @@
 | `00_0bdfeab` | Baseline `b12886` | 5.5659 | 74.4 | 193.2 | 193.4 | 191.9 | 188.9 | 21.6 | 21.9 | base |
 | `02_1713c3d` | Upstream `b12926` | 5.5659 | 74.4 | 188.0 | 189.1 | 188.4 | - | 21.3 | 21.3 | -1.8% PP / -2.5% TG |
 | `03_92eb985` | `no_dp4a` 2-acc ILP (`NV130`) | 5.5659 | 74.4 | 191.1 | 190.7 | 189.6 | - | 22.7 | 22.8 | -1.2% PP / +4.0% TG |
+| `06_e431fa8` | `nv130-fp4` `HFMA2` + `GROUP_M=8` (`NV130`) | 5.5659 | 129.6 | 268.0 | 266.0 | 263.9 | - | - | 28.6 | +37.5% PP / +30.7% TG |
 
 #### NVFP4-QAD (layer)
 
