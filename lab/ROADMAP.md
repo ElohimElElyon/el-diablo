@@ -13,6 +13,7 @@
 - `[Done]` `07_ff920c6` `NV130` `nv130-q-hfma2` subnormal `HFMA2` + `GROUP_M=8` (`+94..174%` pp32, `+21..70%` pp64 on Q4/Q6/Q8)
 - `[Done]` `08_085a90c` `NV130` 2-GPU P2P `FP16` wire AllReduce (`27B NVFP4` `+59%` PP / `+55%` TG vs b12886; `34.0-34.6 t/s`)
 - `[Done]` `09_01d2635` `NV130`/`NV168` native `F8_E4M3` KV `HFMA2` FlashAttention (`+16.6..41.1%` TG @ 32k) + `-ctk/-ctv fp8/f8` aliases
+- `[Done]` `10_21ca3e5` `NV130`/`NV168` `64x` F8 `q_scale` PPL fix + `NV134` native `F8->FP32` TILE FA (`+17.6%` TG @ 32k, `0 HMUL2`, zero `f16_extra` VRAM)
 
 ## Queue
 - *(empty)*
