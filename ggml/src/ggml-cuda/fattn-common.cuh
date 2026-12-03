@@ -237,7 +237,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
             }
         }
         const half2 s = __hadd2(acc0, acc1);
-        return (__low2float(s) + __high2float(s)) * 16.0f;
+        return (__low2float(s) + __high2float(s)) * 4.0f;
     }
 #endif
 
@@ -348,7 +348,7 @@ static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2(
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
         const half2 s = __hadd2(acc0[j], acc1[j]);
-        sums[j] = (__low2float(s) + __high2float(s)) * 16.0f;
+        sums[j] = (__low2float(s) + __high2float(s)) * 4.0f;
     }
 #else
     GGML_UNUSED_VARS(K_c, Q_reg, sums);

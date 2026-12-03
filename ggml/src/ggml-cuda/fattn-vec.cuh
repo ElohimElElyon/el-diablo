@@ -765,7 +765,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
         __syncthreads();
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
-        const float q_scale = fast_f8_kv ? (scale * 16.0f) : scale;
+        const float q_scale = fast_f8_kv ? (scale * 64.0f) : scale;
         if constexpr (fast_f8_kv && (D % (nthreads_KQ * 16) == 0)) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {

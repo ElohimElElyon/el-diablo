@@ -1445,7 +1445,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
-            KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= (kv_f8 ? 64.0f : 4.0f);
+            KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] *= 4.0f;
             if (use_logit_softcap) {
                 KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = logit_softcap * tanhf(KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0]);
             }
@@ -1682,7 +1682,7 @@ static __global__ void flash_attn_tile_hfma2(
                     (tmp_f, &Q_f[c*(nb02/sizeof(float)) + fastmodulo(col_Q_0 + j, ne01)*(nb01/sizeof(float))
                                  + i0 + (threadIdx.y % np)*(warp_size*cpy_ne_D) + threadIdx.x*cpy_ne_D]);
 
-                const float q_scale = kv_f8 ? (scale * 4.0f) : (scale * 0.25f);
+                const float q_scale = kv_f8 ? (scale * 64.0f) : (scale * 0.25f);
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
                     tmp_f[i1] *= q_scale;
