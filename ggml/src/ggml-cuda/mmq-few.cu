@@ -1,4 +1,5 @@
 #include "mmq-few.cuh"
+#include "nv-pad.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
@@ -1392,6 +1393,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     GGML_ASSERT(nb10 == ggml_type_size(src1->type));
     GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(ne00 % QK_K == 0);
+    ggml_cuda_ensure_unpadded(src0, ctx.stream());
 
     if (mmq_few_use_wmma(ggml_cuda_info().devices[ctx.device].cc)) {
         GGML_ASSERT(!ids && !fusion);

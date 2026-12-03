@@ -1139,7 +1139,7 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
     }
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
-    if (!nv_is_130(cc)) {
+    if (!nv_is_130(cc) && !nv_is_134(cc) && !nv_is_168(cc)) {
         return t->data;
     }
     // Verify view offset aligns to 4-block supergroup boundary.
@@ -1179,7 +1179,7 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
 }
 
 void ggml_cuda_ensure_unpadded(const ggml_tensor * t, cudaStream_t stream) {
-    if (t == nullptr) {
+    if (t == nullptr || !nv_opt_pad() || !ggml_cuda_is_super4_type(t->type)) {
         return;
     }
     const ggml_tensor * base = t->view_src ? t->view_src : t;
@@ -2280,6 +2280,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
 }
 
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    ggml_cuda_ensure_unpadded(src0, ctx.stream());
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -2409,9 +2410,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, scale_fold ? ggml_get_src_scale(dst, 0) : nullptr)) {
             return scale_fold;
         }
-    }
-    if (ggml_cuda_is_super4_type(src0->type)) {
-        ggml_cuda_ensure_unpadded(src0, ctx.stream());
     }
     if (nv_opt_q() && nv_is_130(cc) && ggml_cuda_is_q_hfma2_type(src0->type)) {
         if (ggml_cuda_mul_mat_q_hfma2(ctx, src0, src1, dst)) {

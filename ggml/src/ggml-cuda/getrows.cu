@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "nv-pad.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 
@@ -446,6 +447,7 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src1 = dst->src[1];
 
     cudaStream_t stream = ctx.stream();
+    ggml_cuda_ensure_unpadded(src0, stream);
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -471,6 +473,7 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     float         * dst_d  = (float         *) dst->data;
 
     cudaStream_t stream = ctx.stream();
+    ggml_cuda_ensure_unpadded(src0, stream);
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
     GGML_ASSERT(src1->type == GGML_TYPE_I32);

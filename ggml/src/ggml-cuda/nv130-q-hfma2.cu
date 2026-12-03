@@ -1,18 +1,10 @@
 #include "nv130-q-hfma2.cuh"
+#include "nv-pad.cuh"
 #include "no_int_hfma2.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-
-// Step 2.1 (nv-pad) not yet ported: X_PADDED is always false here.
-struct super_q4_0_x4 { ggml_half d[4]; uint8_t qs[64]; };
-struct super_q8_0_x4 { ggml_half d[4]; int8_t qs[128]; };
-struct alignas(8) super_q6_K_x4 { ggml_half d[4]; int8_t scales[4][16]; uint8_t ql[4][128]; uint8_t qh[4][64]; };
-static inline const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t, bool * is_padded) {
-    if (is_padded) *is_padded = false;
-    return t->data;
-}
 
 static __device__ __forceinline__ float q_hfma2_apply_glu(float val, float gate_val, ggml_glu_op op, float limit) {
     switch (op) {

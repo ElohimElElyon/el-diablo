@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "nv-pad.cuh"
 
 #include <cstdint>
 
@@ -1097,6 +1098,35 @@ static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
     return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, bq4_0->d, bq8_1->ds);
 }
 
+static __device__ __forceinline__ float vec_dot_q4_0_q8_1_padded(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const super_q4_0_x4 * sup = (const super_q4_0_x4 *) vbq + (kbx >> 2);
+    const int sub = kbx & 3;
+    const uint8_t * qs = sup->qs + sub * 16;
+
+    int v[VDR_Q4_0_Q8_1_MMVQ];
+    int u[2*VDR_Q4_0_Q8_1_MMVQ];
+
+    if constexpr (VDR_Q4_0_Q8_1_MMVQ == 2) {
+        const uint2 v2 = __ldg(reinterpret_cast<const uint2 *>(qs + iqs * 4));
+        v[0] = static_cast<int>(v2.x);
+        v[1] = static_cast<int>(v2.y);
+    } else {
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
+            v[i] = get_int_b4(qs, iqs + i);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_0_Q8_1_MMVQ; ++i) {
+        u[2*i+0] = get_int_b4(bq8_1->qs, iqs + i);
+        u[2*i+1] = get_int_b4(bq8_1->qs, iqs + i + QI4_0);
+    }
+
+    return vec_dot_q4_0_q8_1_impl<VDR_Q4_0_Q8_1_MMVQ>(v, u, __ldg(&sup->d[sub]), bq8_1->ds);
+}
+
 
 static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1171,6 +1201,34 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     }
 
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
+}
+
+static __device__ __forceinline__ float vec_dot_q8_0_q8_1_padded(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const super_q8_0_x4 * sup = (const super_q8_0_x4 *) vbq + (kbx >> 2);
+    const int sub = kbx & 3;
+    const int8_t * qs = sup->qs + sub * 32;
+
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+    int u[VDR_Q8_0_Q8_1_MMVQ];
+
+    if constexpr (VDR_Q8_0_Q8_1_MMVQ == 2) {
+        const uint2 v2 = __ldg(reinterpret_cast<const uint2 *>(qs + iqs * 4));
+        v[0] = static_cast<int>(v2.x);
+        v[1] = static_cast<int>(v2.y);
+    } else {
+#pragma unroll
+        for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+            v[i] = get_int_b4(qs, iqs + i);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        u[i] = get_int_b4(bq8_1->qs, iqs + i);
+    }
+
+    return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, __ldg(&sup->d[sub]), __low2half(bq8_1->ds));
 }
 
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
@@ -1385,6 +1443,41 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     }
 
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+}
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_padded(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const super_q6_K_x4 * sup = (const super_q6_K_x4 *) vbq + (kbx >> 2);
+    const int sub = kbx & 3;
+
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
+    int vl[VDR_Q6_K_Q8_1_MMVQ];
+    int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b4(sup->ql[sub], iqs + j);
+        vh[j] = get_int_b4(sup->qh[sub], (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+    }
+
+    const int8_t * scales = sup->scales[sub] + scale_offset;
+
+    int    u[VDR_Q6_K_Q8_1_MMVQ*QR6_K];
+    float d8[QR6_K];
+
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            u[VDR_Q6_K_Q8_1_MMVQ*i + j] = get_int_b4(bq8_1[bq8_offset + 2*i].qs, iqs % QI8_1 + j);
+        }
+        d8[i] = __low2float(bq8_1[bq8_offset + 2*i].ds);
+    }
+
+    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, __ldg(&sup->d[sub]), d8);
 }
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2

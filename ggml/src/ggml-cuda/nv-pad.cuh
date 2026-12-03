@@ -22,13 +22,13 @@ struct alignas(4) super_mxfp4_x4 {
 };
 static_assert(sizeof(super_mxfp4_x4) == 4 * sizeof(block_mxfp4), "super_mxfp4_x4 size mismatch");
 
-struct super_q4_0_x4 {
+struct alignas(8) super_q4_0_x4 {
     ggml_half d[4];
     uint8_t   qs[64];
 };
 static_assert(sizeof(super_q4_0_x4) == 4 * sizeof(block_q4_0), "super_q4_0_x4 size mismatch");
 
-struct super_q8_0_x4 {
+struct alignas(8) super_q8_0_x4 {
     ggml_half d[4];
     int8_t    qs[128];
 };
@@ -43,7 +43,9 @@ struct alignas(8) super_q6_K_x4 {
 static_assert(sizeof(super_q6_K_x4) == 4 * sizeof(block_q6_K), "super_q6_K_x4 size mismatch");
 
 inline bool ggml_cuda_is_super4_type(ggml_type type) {
-    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4;
+    return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4
+        || type == GGML_TYPE_Q4_0  || type == GGML_TYPE_Q8_0
+        || type == GGML_TYPE_Q6_K;
 }
 
 inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {

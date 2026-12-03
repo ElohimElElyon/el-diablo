@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "nv-pad.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -201,6 +202,10 @@ void ggml_cuda_mul_mat_q(
     GGML_TENSOR_BINARY_OP_LOCALS;
 
     cudaStream_t stream = ctx.stream();
+    ggml_cuda_ensure_unpadded(src0, stream);
+    if (gate) {
+        ggml_cuda_ensure_unpadded(gate, stream);
+    }
 
     const int    id     = ggml_cuda_get_device();
     const int    cc     = ggml_cuda_info().devices[id].cc;
