@@ -4,14 +4,15 @@
 - **Upstream Base**: `llama.cpp b12886` (`db503b89fd11` / `1f1e6cb26`, `2026-12-01`)
 - **OS / CUDA**: `Ubuntu 24.04.5 LTS (Linux 7.0.0-44-generic)`, `Driver 580.178.04`, `CUDA 12.9`
 - **Host**: `EVGA Z690 CLASSIFIED`, `Intel Core i9-14900K` (8 P-cores `0-7` @ `5.5 GHz`), `64 GB DDR5`
+- **Power Caps (all runs)**: `NV130` `150 W / 250 W` stock, `NV134` `150 W / 180 W` stock, `NV168` `75 W / 100 W` stock (clocks unlocked, no `-ac`).
 - **Metrics**: `PPL (v)` = lower is better (`wikitext-2`, `--chunks 32`); `pp/tg` = `tok/s` (higher is better); `Max PP / Max TG` = practical roofline from **measured Read-Only VRAM BW** and exact active GGUF tensor bytes/FLOPs.
 
 ## Hardware & Measured Bandwidth
-| Chip | GPU | Arch | TDP | PCIe Bus | Spec BW | Read BW | R+W Copy BW | FP64 | FP32 | FP16 | INT8 (dp4a) |
+| Chip | GPU | Arch | TDP (Cap / Stock) | PCIe Bus | Spec BW | Read BW | R+W Copy BW | FP64 | FP32 | FP16 | INT8 (dp4a) |
 | :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `NV130` | Tesla P100-PCIE-16GB | `sm_60` | 150 W | Gen3 x8 CPU Root (P2P 6.06 GB/s) | 732 GB/s | 595.57 GB/s | 521.03 GB/s | 4.76 TF | 9.52 TF | 19.04 TF | none (7.93 TOPS via no_dp4a) |
-| `NV134` | NVIDIA P104-100 8GB | `sm_61` | 150 W | Gen1 x4 PCH | 320 GB/s | 298.70 GB/s | 287.23 GB/s | 0.23 TF | 7.34 TF | 0.11 TF (1:64) | 29.35 TOPS |
-| `NV168` | GeForce GTX 1650 SUPER 4GB | `sm_75` | 75 W | Gen3 x4 PCH | 192 GB/s | 180.47 GB/s | 164.71 GB/s | 0.17 TF | 5.38 TF | 10.75 TF | 21.50 TOPS |
+| `NV130` | Tesla P100-PCIE-16GB | `sm_60` | 150 / 250 W | Gen3 x8 CPU Root (P2P 6.06 GB/s) | 732 GB/s | 595.57 GB/s | 521.03 GB/s | 4.76 TF | 9.52 TF | 19.04 TF | none (7.93 TOPS via no_dp4a) |
+| `NV134` | NVIDIA P104-100 8GB | `sm_61` | 150 / 180 W | Gen1 x4 PCH | 320 GB/s | 298.70 GB/s | 287.23 GB/s | 0.23 TF | 7.34 TF | 0.11 TF (1:64) | 29.35 TOPS |
+| `NV168` | GeForce GTX 1650 SUPER 4GB | `sm_75` | 75 / 100 W | Gen3 x4 PCH | 192 GB/s | 180.47 GB/s | 164.71 GB/s | 0.17 TF | 5.38 TF | 10.75 TF | 21.50 TOPS |
 
 ## Commits (`bins/`)
 | Snapshot | Notes |
@@ -24,6 +25,7 @@
 | `05_cbac88c` | `NV130` GP100 `MMVQ` 4-row/`small_k` (+22.8..26.0% TG) + Pascal `MMQ` `occ=3`/`stream_k` |
 | `06_e431fa8` | `NV130` `nv130-fp4` `HFMA2` GEMV/MTP/prefill + `GROUP_M=8` swizzle (`+38..74%` PP / `+31%` TG on 27B NVFP4) |
 | `07_ff920c6` | `NV130` `nv130-q-hfma2` subnormal `HFMA2` + `GROUP_M=8` (`+94..174%` pp32, `+21..70%` pp64 on Q4/Q6/Q8) |
+| `08_085a90c` | `NV130` 2-GPU P2P `FP16` wire AllReduce (`+12..26%` PP, `+18%` TG on `2xP100` `-sm tensor`) |
 
 ## CLI Commands
 - **1x GPU (`llama-bench`)**: `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<id> taskset -c 0-7 llama-bench -m <model> -p 32,256,1024,2048,4096 -n 64,128 -r 3 -fa on -ngl 99 -t 8 -o json`
@@ -44,7 +46,7 @@
 
 | Quant / Mode | Ver | PPL (v) | Max PP | pp32 | pp256 | pp1k | pp2k | pp4k | Max TG | tg64 | tg128 | vs b12886 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| NVFP4-QAD (tensor) | `06_e431fa8` | 5.5659 | 689 | 129.6 | 268.0 | 266.0 | 263.9 | - | 62 | - | 28.6 | +37.5% PP / +30.7% TG |
+| NVFP4-QAD (tensor) | `08_085a90c` | 5.5659 | 689 | 184.9 | 316.7 | 307.7 | 304.9 | - | 62 | - | 34.0 | +58.9% PP / +55.1% TG |
 | NVFP4-QAD (layer) | `00_0bdfeab` | 5.5632 | 345 | 46.1 | 109.6 | 147.1 | 170.2 | 183.0 | 31 | 13.2 | 13.2 | base |
 
 <details><summary>Patch History (per quant)</summary>
@@ -57,6 +59,7 @@
 | `02_1713c3d` | Upstream `b12926` | 5.5659 | 74.4 | 188.0 | 189.1 | 188.4 | - | 21.3 | 21.3 | -1.8% PP / -2.5% TG |
 | `03_92eb985` | `no_dp4a` 2-acc ILP (`NV130`) | 5.5659 | 74.4 | 191.1 | 190.7 | 189.6 | - | 22.7 | 22.8 | -1.2% PP / +4.0% TG |
 | `06_e431fa8` | `nv130-fp4` `HFMA2` + `GROUP_M=8` (`NV130`) | 5.5659 | 129.6 | 268.0 | 266.0 | 263.9 | - | - | 28.6 | +37.5% PP / +30.7% TG |
+| `08_085a90c` | 2-GPU P2P `FP16` AllReduce (`NV130`) | 5.5659 | 184.9 | 316.7 | 307.7 | 304.9 | - | - | 34.0 | +58.9% PP / +55.1% TG |
 
 #### NVFP4-QAD (layer)
 
@@ -73,7 +76,7 @@
 | UD-Q6_K (tensor) | `00_0bdfeab` | 5.6144 | 688 | 66.8 | 260.1 | 216.6 | 218.4 | 206.4 | 54 | 18.5 | 18.7 | base |
 | UD-Q5_K_M (tensor) | `00_0bdfeab` | 5.6267 | 689 | 64.5 | 253.8 | 205.0 | 206.6 | 214.4 | 60 | 19.2 | 19.4 | base |
 | UD-Q4_K_XL (tensor) | `03_92eb985` | 5.6098 | 690 | 62.9 | 251.8 | 214.1 | 213.4 | - | 67 | 22.0 | 22.1 | +0.2% PP / +6.1% TG |
-| Q4_0 (tensor) | `03_92eb985` | 5.7301 | 691 | 64.9 | 257.1 | 212.4 | 216.4 | - | 74 | 25.8 | 26.0 | +0.2% PP / +4.6% TG |
+| Q4_0 (tensor) | `08_085a90c` | 5.7301 | 691 | 191.0 | 285.8 | 244.8 | 240.6 | - | 74 | - | 34.6 | +11.4% PP (+194% pp32) / +39.5% TG |
 
 <details><summary>Patch History (per quant)</summary>
 
@@ -104,6 +107,7 @@
 | `00_0bdfeab` | Baseline `b12886` | 5.7301 | 64.9 | 254.0 | 212.2 | 215.9 | 209.4 | 24.2 | 24.8 | base |
 | `02_1713c3d` | Upstream `b12926` | 5.7301 | 64.9 | 256.9 | 212.5 | 216.4 | - | 24.7 | 24.8 | +0.2% PP / -0.1% TG |
 | `03_92eb985` | `no_dp4a` 2-acc ILP (`NV130`) | 5.7301 | 64.9 | 257.1 | 212.4 | 216.4 | - | 25.8 | 26.0 | +0.2% PP / +4.6% TG |
+| `08_085a90c` | `MMVQ` + `q-hfma2` + P2P `FP16` AR (`NV130`) | 5.7301 | 191.0 | 285.8 | 244.8 | 240.6 | - | - | 34.6 | +11.4% PP (+194% pp32) / +39.5% TG |
 
 </details>
 
