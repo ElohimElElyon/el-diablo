@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "nv130-fp4.cuh"
+#include "nv130-q-hfma2.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
@@ -2303,6 +2304,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 const bool handled = ids
                     ? ggml_cuda_mul_mat_id_fp4(*cuda_ctx, src0, src1, ids, glu, up_s, gate->src[0], gate_s, glu_op, glu_limit)
                     : ggml_cuda_mul_mat_fp4   (*cuda_ctx, src0, src1,      glu, up_s, gate->src[0], gate_s, glu_op, glu_limit);
+                if (handled) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
+
+            if (nv_opt_q() && nv_is_130(cc_fp4) &&
+                    ggml_cuda_is_q_hfma2_type(src0->type) &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+                const float glu_limit    = ggml_get_op_params_f32(glu, 3);
+                const bool handled = ids
+                    ? ggml_cuda_mul_mat_id_q_hfma2(*cuda_ctx, src0, src1, ids, glu, gate->src[0], glu_op, glu_limit)
+                    : ggml_cuda_mul_mat_q_hfma2   (*cuda_ctx, src0, src1,      glu, gate->src[0], glu_op, glu_limit);
                 if (handled) {
                     fused_mul_mat_vec = true;
                     fused_node_count  = 3;
