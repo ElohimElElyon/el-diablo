@@ -1412,7 +1412,14 @@ bool ggml_cuda_mul_mat_fp4(
     ggml_cuda_pool_alloc<float> y_d_buf(ctx.pool());
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
-    {
+    const bool use_fused_pack = !is_mxfp4 && ctx.curr_stream_no == 0 &&
+                                ctx.fp4_yq_scratch != nullptr &&
+                                ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
+                                (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    if (use_fused_pack) {
+        y_q_ptr = ctx.fp4_yq_scratch;
+        y_d_ptr = ctx.fp4_yd_scratch;
+    } else {
         y_q_buf.alloc((size_t) total_sub * 2);
         y_d_buf.alloc((size_t) total_sub);
         if (is_mxfp4) {
@@ -2213,7 +2220,14 @@ bool ggml_cuda_mul_mat_fp4_pair(
     ggml_cuda_pool_alloc<float> y_d_buf(ctx.pool());
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
-    {
+    const bool use_fused_pack = ctx.curr_stream_no == 0 &&
+                                ctx.fp4_yq_scratch != nullptr &&
+                                ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
+                                (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    if (use_fused_pack) {
+        y_q_ptr = ctx.fp4_yq_scratch;
+        y_d_ptr = ctx.fp4_yd_scratch;
+    } else {
         y_q_buf.alloc((size_t) total_sub * 2);
         y_d_buf.alloc((size_t) total_sub);
         fp4_pack_y_eo_sm60<false><<<(unsigned int) ((total_sub + 127) / 128), 128, 0, stream>>>(

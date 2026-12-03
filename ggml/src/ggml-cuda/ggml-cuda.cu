@@ -876,6 +876,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     device(device),
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {
+    if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_norm() && nv_opt_fp4()) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&fp4_yq_scratch, FP4_SCRATCH_MAX_SUB * 2 * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&fp4_yd_scratch, FP4_SCRATCH_MAX_SUB * sizeof(float)));
+    }
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1003,6 +1008,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr) {
+        ggml_cuda_set_device(device);
+        if (fp4_yq_scratch != nullptr) {
+            CUDA_CHECK(cudaFree(fp4_yq_scratch));
+        }
+        if (fp4_yd_scratch != nullptr) {
+            CUDA_CHECK(cudaFree(fp4_yd_scratch));
+        }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -3336,6 +3350,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #endif // USE_CUDA_GRAPH
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    cuda_ctx->fp4_packed_node = nullptr;
+    cuda_ctx->fp4_packed_data = nullptr;
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu

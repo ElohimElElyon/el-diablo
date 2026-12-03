@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "nv130-fp4.cuh"
+#include "nv130-norm-fp4.cuh"
 #include "nv130-q-hfma2.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
@@ -2466,7 +2467,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_try_rms_norm_fused_fp4_pack(*cuda_ctx, cgraph, i)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 

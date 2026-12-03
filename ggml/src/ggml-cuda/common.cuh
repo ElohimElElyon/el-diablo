@@ -1472,6 +1472,13 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // NV130 fused RMSNorm+Mul+NVFP4 activation pack scratch (up to N=8, K=32768).
+    static constexpr size_t FP4_SCRATCH_MAX_SUB = 8 * 2048;
+    uint4 * fp4_yq_scratch = nullptr;
+    float * fp4_yd_scratch = nullptr;
+    const ggml_tensor * fp4_packed_node = nullptr;
+    const void        * fp4_packed_data = nullptr;
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
