@@ -69,3 +69,15 @@
 | `N = 8..32` | `1.1-4.9 TF` (`83-156 GB/s`) | `14-26%` | **WEAK**: slower than `F32` (`0.67-0.91x`); prime target for custom `64x32 HFMA2` |
 | `N = 48..128` | `3.9-11.2 TF` (`67-156 GB/s`) | `21-59%` | **MODERATE**: `2-3x` below roofline; `MoE (1024x4096)` only `10-33%` |
 | `N >= 512` | `13.0-15.5 TF` | `68-81%` | **STRONG**: `2.0-2.2x` faster than `F32` (`6.6-7.0 TF`); keep cuBLAS |
+
+## INT8 MMQ-Tile Mode Sweep (`GPU 0`, `4096x4096`, `no_dp4a` vs `HFMA2`)
+
+| Mode | Regs | `N=8..32` (`NJ=2`) | `N=64` (`NJ=4`) | `N=256` (`NJ=4`) | Note |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `0:4` pure `VMAD.S8` | `48R` | `1.26-3.00 TF` | `3.51 TF` | `3.67 TF` | Slowest (`-13..-25%`, 32-wide XLU cap) |
+| `4:0` pure `VMAD.S16` | `48R` | `1.38-3.46 TF` | `4.41 TF` | `4.60 TF` | Loses to mixed (`-4..-7%`, XLU idle) |
+| `2:2` `no_dp4a_gemv` | `48R` | `1.43-3.73 TF` | `4.55 TF` | `4.86 TF` | **Best at `N<=32` & `N=256`** (`-8R`, `-1 PRMT` vs `3:1`) |
+| `3:1` `no_dp4a_gemm` | `56R` | `1.42-3.71 TF` | `4.76 TF` | `4.81 TF` | **Best at `N=64` (`NJ=4`)** |
+| `HFMA2` (`int8 x int8` unpack) | `40R` | `1.18-2.79 TF` | `3.93 TF` | `4.05 TF` | Loses `-20%` when `Y` is also `int8`; `HFMA2` needs `Y` pre-stored in `half2` |
+
+- **End-of-porting crossover sweep (TODO after L2 kernels land)**: benchmark all candidates per `pp` bucket (`N=1..8`, `N=9..32`, `N=33..256`, `N>=512`) separately from `tg` (BW-bound) to pick exact dispatch thresholds in `nv-chip.cuh`.

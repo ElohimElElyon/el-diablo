@@ -8,6 +8,7 @@
 - `[Done]` `02_1713c3d` merge upstream `b12926` (`NV134` 2-warp `mmvq` +9% TG on `Qwen3.5-4B`)
 - `[Done]` `03_92eb985` `NV168` TU116 no-TC (+214..226% PP), `NV134` `Q8_0->F16` (0 HMUL2), `NV130` `no_dp4a` 2-acc (+4.8..6.7% TG)
 - `[Done]` `04_12ca7c6` `NV168` cuBLAS `PEDANTIC` (+15.1x FP16, +70% BF16 PP), `BF16->F16/F32` (+29..110% PP), wire `no_fp8`/`no_fp4`/`no_bf16`
+- `[Done]` `05_cbac88c` `NV130` GP100 `MMVQ` 4-row/`small_k` (+22.8..26.0% TG; +34..37% vs b12886) + Pascal `MMQ` `occ=3`/`stream_k`
 
 ## Queue
 - *(empty)*
