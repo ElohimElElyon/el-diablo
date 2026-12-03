@@ -28,6 +28,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
+#include "ggml-cuda/nv130-fp4.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -2268,6 +2269,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int  warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const bool has_tc    = ggml_cuda_info().devices[ctx.device].has_tensor_cores;
 
+    if (nv_opt_fp4() && nv_is_130(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4)) {
+        if (ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, scale_fold ? ggml_get_src_scale(dst, 0) : nullptr)) {
+            return scale_fold;
+        }
+    }
+
     if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, has_tc)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -2341,6 +2348,11 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         }
     }
 
+    if (nv_opt_fp4() && nv_is_130(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
         return false;
     }
@@ -2383,6 +2395,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+        if (nv_opt_fp4() && nv_is_130(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4)) {
+            if (ggml_cuda_mul_mat_id_fp4(ctx, src0, src1, ids, dst, scale_fold ? ggml_get_src_scale(dst, 0) : nullptr)) {
+                return scale_fold;
+            }
+        }
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 

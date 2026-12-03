@@ -3,6 +3,7 @@
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
+#include "nv130-fp4.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
@@ -2290,6 +2291,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
+
+            const int cc_fp4 = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            if (nv_opt_fp4() && nv_is_130(cc_fp4) &&
+                    (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4) &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                const ggml_tensor * up_s   = ggml_get_src_scale(up, 0);
+                const ggml_tensor * gate_s = ggml_get_src_scale(gate, 0);
+                const ggml_glu_op glu_op   = ggml_get_glu_op(glu);
+                const float glu_limit      = ggml_get_op_params_f32(glu, 3);
+                const bool handled = ids
+                    ? ggml_cuda_mul_mat_id_fp4(*cuda_ctx, src0, src1, ids, glu, up_s, gate->src[0], gate_s, glu_op, glu_limit)
+                    : ggml_cuda_mul_mat_fp4   (*cuda_ctx, src0, src1,      glu, up_s, gate->src[0], gate_s, glu_op, glu_limit);
+                if (handled) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
 
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
