@@ -29,6 +29,7 @@
 | `09_01d2635` | `NV130`/`NV168` native `F8_E4M3` KV `HFMA2` FlashAttention (`+16.6..41.1%` TG @ 32k) + `-ctk/-ctv fp8/f8` aliases |
 | `10_21ca3e5` | `NV130`/`NV168` `64x` F8 `q_scale` PPL fix (`+0.13%` delta) + `NV134` native `F8->FP32` TILE FA (`+17.6%` TG @ 32k, `0 HMUL2`) |
 | `11_fb4d18d` | `NV130` fused `RMSNorm+Mul+NVFP4` activation pack (`2xP100` `27B NVFP4` `tg128` `34.28 t/s`, `-26.7%` pack launches) |
+| `12_1dcb5d6` | `NV130`/`NV168` native `HFMA2` `F8_E4M3` GEMV/GEMM (`2.19x` N=1, `3.49x` N=4, `5.66x` N=8) + `NV168` `PEDANTIC` HGEMM |
 
 ## Long-Context `F8_E4M3` KV FlashAttention (`09_01d2635`, `-fa 1 -ctk f8_e4m3 -ctv f8_e4m3`, `NV_OPT_FA=0 -> 1`)
 | Chip | Model | pp2k | pp8k | pp16k | pp32k | tg128 @ d0 | tg128 @ d4k | tg128 @ d16k | tg128 @ d32k |
