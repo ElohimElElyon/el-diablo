@@ -34,6 +34,7 @@
 | `14_19149c4` | `NV130` lazy in-place GPU `super4` repack (`NVFP4`/`MXFP4`, 0% VRAM): `2xP100 27B NVFP4` **`39.0 t/s`** (`-sm tensor`, `+12.7%`) / **`25.3 t/s`** (`-sm layer`, `+13.6%`) |
 | `15_0451395` | `NV130`/`NV134`/`NV168` lazy in-place GPU `super4` repack (`Q4_0`/`Q8_0`/`Q6_K`, 0% VRAM): `2xP100 27B Q4_0` **`40.4 t/s`** (`+15.2%`), `27B Q6_K` **`26.1 t/s`** (`+11.6%`), `1xP100 9B Q8_0` **`27.9 t/s`** (`+21.3%`) |
 | `16_a080a31` | `NV130` `q-hfma2` `N=9..128` crossover (`pp16` `1.7x-3.0x`, `Q4_K` `pp128` `+13.0%`), `FP8` `scale_fold` fix, final `pp4k` + `PPL` sweep across all 3 chips |
+| `17_089ae42` | `NV130` wire `fp4_pair` fusion + `add_alloc_deps` / `ggml_backend_meta_graph_optimize` (`2xP100 27B NVFP4` warm ABBA: `pp256` `+0.66%`, `pp1024` `+0.49%`, `tg128` `+0.25%`) |
 
 ## Long-Context `F8_E4M3` KV FlashAttention (`09_01d2635`, `-fa 1 -ctk f8_e4m3 -ctv f8_e4m3`, `NV_OPT_FA=0 -> 1`)
 | Chip | Model | pp2k | pp8k | pp16k | pp32k | tg128 @ d0 | tg128 @ d4k | tg128 @ d16k | tg128 @ d32k |
