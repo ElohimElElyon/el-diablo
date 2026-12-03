@@ -131,20 +131,21 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             int sumi_a[nj][ni] = {};
 #pragma unroll
             for (int l = 0; l < VDR_Q8_0_Q8_1_MMQ; l += 2) {
-                no_dp4a_vec ux0[ni], ux1[ni];
+                no_dp4a_even ux0[ni];
+                no_dp4a_odd  ux1[ni];
 #pragma unroll
                 for (int i0 = 0; i0 < I; i0 += warp_size) {
                     const int i = i0 + threadIdx.x;
                     const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0];
-                    ux0[i0/warp_size] = no_dp4a_unpack(x_q[l]);
-                    ux1[i0/warp_size] = no_dp4a_unpack(x_q[l + 1]);
+                    ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                    ux1[i0/warp_size] = no_dp4a_unpack_odd(x_q[l + 1]);
                 }
 #pragma unroll
                 for (int j0 = 0; j0 < J; j0 += nwarps) {
                     const int j = j0 + threadIdx.y;
                     const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k0 % MMQ_TILE_NE_K];
-                    const no_dp4a_vec uy0 = no_dp4a_unpack(y_q[l]);
-                    const no_dp4a_vec uy1 = no_dp4a_unpack(y_q[l + 1]);
+                    const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                    const no_dp4a_odd  uy1 = no_dp4a_unpack_odd(y_q[l + 1]);
 #pragma unroll
                     for (int i0 = 0; i0 < I; i0 += warp_size) {
                         sumi_a[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_a[j0/nwarps][i0/warp_size]);

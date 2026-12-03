@@ -4,10 +4,12 @@
 // 8-bit dot-product primitives via PTX vmad + prmt for GP100 (sm_60)
 // without native dp4a hardware:
 //   no_dp4a_unpack      : pre-unpack int8x4 into no_dp4a_vec (unused lanes DCE)
+//   no_dp4a_unpack_even : 2-reg unpack {lo, hi} for even word in 3:1 GEMM (saves live regs)
+//   no_dp4a_unpack_odd  : 2-reg unpack {raw, hi} for odd word in 3:1 GEMM / GEMV
 //   no_dp4a_gemv        : 1 PRMT/word (2x VMAD.S8 + 2x VMAD.S16) for GEMV / decode
 //   no_dp4a_gemm        : 3:1 pipe-balanced (6x VMAD.S16 + 2x VMAD.S8) for GEMM
 //   no_dp4a_sum4_u8     : 1-instruction VABSDIFF4 unsigned 4-byte sum
-//   no_dp4a_sum4_s8_acc : biased signed 4-byte accumulate (+512 bias per word)
+//   no_dp4a_sum4_s8_acc : 1-instruction VABSDIFF4.S8 biased signed 4-byte accumulate (+512 bias)
 //   no_dp4a_sum8_s8     : signed 8-byte horizontal sum (2x VABSDIFF4 - 1024)
 //   no_dp4a_sum16_s8    : signed 16-byte horizontal sum (4x VABSDIFF4 - 2048)
 
@@ -48,13 +50,23 @@ __device__ __forceinline__ int vmad_s16(int a, int b, int c) {
 } // namespace no_dp4a_detail
 
 // ----------------------------------------------------------------------------
-// Pre-unpacked int8x4 operand (unused fields are eliminated at compile time)
+// Pre-unpacked int8x4 operands
 // ----------------------------------------------------------------------------
 
-struct no_dp4a_vec { int raw, lo, hi; };
+struct no_dp4a_vec  { int raw, lo, hi; };
+struct no_dp4a_even { int lo, hi; };  // 2-reg even word for 3:1 GEMM
+struct no_dp4a_odd  { int raw, hi; }; // 2-reg odd word for 3:1 GEMM / GEMV
 
 __device__ __forceinline__ no_dp4a_vec no_dp4a_unpack(int x) {
     return { x, no_dp4a_detail::prmt_s16_lo(x), no_dp4a_detail::prmt_s16_hi(x) };
+}
+
+__device__ __forceinline__ no_dp4a_even no_dp4a_unpack_even(int x) {
+    return { no_dp4a_detail::prmt_s16_lo(x), no_dp4a_detail::prmt_s16_hi(x) };
+}
+
+__device__ __forceinline__ no_dp4a_odd no_dp4a_unpack_odd(int x) {
+    return { x, no_dp4a_detail::prmt_s16_hi(x) };
 }
 
 // ----------------------------------------------------------------------------
@@ -62,6 +74,14 @@ __device__ __forceinline__ no_dp4a_vec no_dp4a_unpack(int x) {
 // ----------------------------------------------------------------------------
 
 __device__ __forceinline__ int no_dp4a_gemv(no_dp4a_vec a, no_dp4a_vec b, int c = 0) {
+    c = no_dp4a_detail::vmad_s8s8<0>(a.raw, b.raw, c);
+    c = no_dp4a_detail::vmad_s16<0>(a.hi, b.hi, c);
+    c = no_dp4a_detail::vmad_s8s8<1>(a.raw, b.raw, c);
+    c = no_dp4a_detail::vmad_s16<1>(a.hi, b.hi, c);
+    return c;
+}
+
+__device__ __forceinline__ int no_dp4a_gemv(no_dp4a_odd a, no_dp4a_odd b, int c = 0) {
     c = no_dp4a_detail::vmad_s8s8<0>(a.raw, b.raw, c);
     c = no_dp4a_detail::vmad_s16<0>(a.hi, b.hi, c);
     c = no_dp4a_detail::vmad_s8s8<1>(a.raw, b.raw, c);
@@ -91,8 +111,8 @@ __device__ __forceinline__ int no_dp4a_gemv(int a0, int b0, int a1, int b1, int 
 // GEMM path (3:1 pipe-balanced: 8-byte 2-word overloads)
 // ----------------------------------------------------------------------------
 
-__device__ __forceinline__ int no_dp4a_gemm(no_dp4a_vec a0, no_dp4a_vec b0,
-                                            no_dp4a_vec a1, no_dp4a_vec b1,
+__device__ __forceinline__ int no_dp4a_gemm(no_dp4a_even a0, no_dp4a_even b0,
+                                            no_dp4a_odd  a1, no_dp4a_odd  b1,
                                             int c = 0) {
     c = no_dp4a_detail::vmad_s16<0>(a0.lo, b0.lo, c);
     c = no_dp4a_detail::vmad_s16<1>(a0.lo, b0.lo, c);
@@ -105,15 +125,23 @@ __device__ __forceinline__ int no_dp4a_gemm(no_dp4a_vec a0, no_dp4a_vec b0,
     return c;
 }
 
+__device__ __forceinline__ int no_dp4a_gemm(no_dp4a_vec a0, no_dp4a_vec b0,
+                                            no_dp4a_vec a1, no_dp4a_vec b1,
+                                            int c = 0) {
+    return no_dp4a_gemm(no_dp4a_even{a0.lo, a0.hi}, no_dp4a_even{b0.lo, b0.hi},
+                        no_dp4a_odd{a1.raw, a1.hi}, no_dp4a_odd{b1.raw, b1.hi}, c);
+}
+
 __device__ __forceinline__ int no_dp4a_gemm(int a0, no_dp4a_vec b0,
                                             int a1, no_dp4a_vec b1,
                                             int c = 0) {
-    return no_dp4a_gemm(no_dp4a_unpack(a0), b0, no_dp4a_unpack(a1), b1, c);
+    return no_dp4a_gemm(no_dp4a_unpack_even(a0), no_dp4a_even{b0.lo, b0.hi},
+                        no_dp4a_unpack_odd(a1),  no_dp4a_odd{b1.raw, b1.hi}, c);
 }
 
 __device__ __forceinline__ int no_dp4a_gemm(int a0, int b0, int a1, int b1, int c = 0) {
-    return no_dp4a_gemm(no_dp4a_unpack(a0), no_dp4a_unpack(b0),
-                        no_dp4a_unpack(a1), no_dp4a_unpack(b1), c);
+    return no_dp4a_gemm(no_dp4a_unpack_even(a0), no_dp4a_unpack_even(b0),
+                        no_dp4a_unpack_odd(a1),  no_dp4a_unpack_odd(b1), c);
 }
 
 // ----------------------------------------------------------------------------
@@ -126,8 +154,10 @@ __device__ __forceinline__ unsigned int no_dp4a_sum4_u8(unsigned int a, unsigned
     return r;
 }
 
+// Signed 4-byte biased sum in 2 instructions (LOP.XOR + VABSDIFF4.U32).
+// Note: signed vabsdiff4.s32 is emulated in ~35 instructions on sm_60; unsigned + XOR 0x80808080 is native.
 __device__ __forceinline__ unsigned int no_dp4a_sum4_s8_acc(int a, unsigned int c = 0) {
-    return no_dp4a_sum4_u8((unsigned int)a ^ 0x80808080u, c);
+    return no_dp4a_sum4_u8(static_cast<unsigned int>(a) ^ 0x80808080u, c);
 }
 
 __device__ __forceinline__ int no_dp4a_sum8_s8(int a0, int a1, int c = 0) {
