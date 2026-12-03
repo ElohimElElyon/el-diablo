@@ -176,7 +176,7 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_bf16(
     return sum;
 }
 
-template <int D, int nthreads>
+template <int D, int nthreads, bool fast_fp16_hfma2 = false>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
 
@@ -184,10 +184,93 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
     GGML_UNUSED(Q_q8);
     GGML_UNUSED(Q_ds_v);
 
+#if (NV130 || NV168) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (fast_fp16_hfma2) {
+        half2 acc0 = make_half2(0.0f, 0.0f);
+        half2 acc1 = make_half2(0.0f, 0.0f);
+        const half2 * qh2 = (const half2 *) Q_v;
+        if constexpr (D % (nthreads * 16) == 0) {
+#pragma unroll
+            for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 16) {
+                uint4 u4;
+                ggml_cuda_memcpy_1<sizeof(uint4)>(&u4, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 16);
+                half2 e0, o0, e1, o1, e2, o2, e3, o3;
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.x, e0, o0);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.y, e1, o1);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.z, e2, o2);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.w, e3, o3);
+                const int q_off = k_KQ_0 / (2 * nthreads);
+                acc0 = __hfma2(e0, qh2[q_off + 0], acc0);
+                acc1 = __hfma2(o0, qh2[q_off + 1], acc1);
+                acc0 = __hfma2(e1, qh2[q_off + 2], acc0);
+                acc1 = __hfma2(o1, qh2[q_off + 3], acc1);
+                acc0 = __hfma2(e2, qh2[q_off + 4], acc0);
+                acc1 = __hfma2(o2, qh2[q_off + 5], acc1);
+                acc0 = __hfma2(e3, qh2[q_off + 6], acc0);
+                acc1 = __hfma2(o3, qh2[q_off + 7], acc1);
+            }
+        } else if constexpr (D % (nthreads * 8) == 0) {
+#pragma unroll
+            for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 8) {
+                uint2 u2;
+                ggml_cuda_memcpy_1<sizeof(uint2)>(&u2, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 8);
+                half2 h0, h1, h2, h3;
+                no_fp8_e4m3x4_to_half2x2_raw(u2.x, h0, h1);
+                no_fp8_e4m3x4_to_half2x2_raw(u2.y, h2, h3);
+                const int q_off = k_KQ_0 / (2 * nthreads);
+                acc0 = __hfma2(h0, qh2[q_off + 0], acc0);
+                acc1 = __hfma2(h1, qh2[q_off + 1], acc1);
+                acc0 = __hfma2(h2, qh2[q_off + 2], acc0);
+                acc1 = __hfma2(h3, qh2[q_off + 3], acc1);
+            }
+        } else {
+            static_assert(D % (nthreads * 4) == 0, "bad D");
+#pragma unroll
+            for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 4) {
+                uint32_t u;
+                ggml_cuda_memcpy_1<sizeof(uint32_t)>(&u, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 4);
+                half2 h0, h1;
+                no_fp8_e4m3x4_to_half2x2_raw(u, h0, h1);
+                const int q_off = k_KQ_0 / (2 * nthreads);
+                acc0 = __hfma2(h0, qh2[q_off + 0], acc0);
+                acc1 = __hfma2(h1, qh2[q_off + 1], acc1);
+            }
+        }
+        const half2 s = __hadd2(acc0, acc1);
+        return (__low2float(s) + __high2float(s)) * 16.0f;
+    }
+#endif
+
     float sum = 0.0f;
 
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
+#if (NV130 || NV168) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        uint32_t u;
+        ggml_cuda_memcpy_1<sizeof(u)>(&u, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
+        half2 h0, h1;
+        no_fp8_e4m3x4_to_half2x2(u, h0, h1);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+#ifdef V_DOT2_F32_F16_AVAILABLE
+        const half * qh = (const half *) Q_v + k_KQ_0/nthreads;
+        sum += f0.x * __half2float(qh[0]) + f0.y * __half2float(qh[1])
+             + f1.x * __half2float(qh[2]) + f1.y * __half2float(qh[3]);
+#else
+        const float * qf = (const float *) Q_v + k_KQ_0/nthreads;
+        sum += f0.x * qf[0] + f0.y * qf[1] + f1.x * qf[2] + f1.y * qf[3];
+#endif // V_DOT2_F32_F16_AVAILABLE
+#elif NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // NV134 (sm_61) has 1:64 crippled FP16: use raw unpack + F32 multiply (zero __hmul2).
+        uint32_t u;
+        ggml_cuda_memcpy_1<sizeof(u)>(&u, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
+        half2 h0, h1;
+        no_fp8_e4m3x4_to_half2x2_raw(u, h0, h1);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        const float * qf = (const float *) Q_v + k_KQ_0/nthreads;
+        sum += f0.x * qf[0] + f0.y * qf[1] + f1.x * qf[2] + f1.y * qf[3];
+#else
         uint8_t tmp[4];
         ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
 #pragma unroll
@@ -199,9 +282,77 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
             sum += k * ((const float *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
 #endif // V_DOT2_F32_F16_AVAILABLE
         }
+#endif
     }
 
+#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return sum * 256.0f;
+#else
     return sum;
+#endif
+}
+
+template <int D, int nthreads, int ncols>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2(
+    const char * GGML_CUDA_RESTRICT K_c, const half2 (&Q_reg)[ncols][(D/2)/nthreads], float (&sums)[ncols]) {
+#if (NV130 || NV168) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint8_t * K_f8 = (const uint8_t *) K_c;
+    half2 acc0[ncols], acc1[ncols];
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        acc0[j] = make_half2(0.0f, 0.0f);
+        acc1[j] = make_half2(0.0f, 0.0f);
+    }
+    if constexpr (D % (nthreads * 16) == 0) {
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 16) {
+            uint4 u4;
+            ggml_cuda_memcpy_1<sizeof(uint4)>(&u4, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 16);
+            half2 e0, o0, e1, o1, e2, o2, e3, o3;
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.x, e0, o0);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.y, e1, o1);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.z, e2, o2);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.w, e3, o3);
+            const int q_off = k_KQ_0 / (2 * nthreads);
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                acc0[j] = __hfma2(e0, Q_reg[j][q_off + 0], acc0[j]);
+                acc1[j] = __hfma2(o0, Q_reg[j][q_off + 1], acc1[j]);
+                acc0[j] = __hfma2(e1, Q_reg[j][q_off + 2], acc0[j]);
+                acc1[j] = __hfma2(o1, Q_reg[j][q_off + 3], acc1[j]);
+                acc0[j] = __hfma2(e2, Q_reg[j][q_off + 4], acc0[j]);
+                acc1[j] = __hfma2(o2, Q_reg[j][q_off + 5], acc1[j]);
+                acc0[j] = __hfma2(e3, Q_reg[j][q_off + 6], acc0[j]);
+                acc1[j] = __hfma2(o3, Q_reg[j][q_off + 7], acc1[j]);
+            }
+        }
+    } else {
+        static_assert(D % (nthreads * 8) == 0, "bad D");
+#pragma unroll
+        for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 8) {
+            uint2 u2;
+            ggml_cuda_memcpy_1<sizeof(uint2)>(&u2, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 8);
+            half2 h0, h1, h2, h3;
+            no_fp8_e4m3x4_to_half2x2_raw(u2.x, h0, h1);
+            no_fp8_e4m3x4_to_half2x2_raw(u2.y, h2, h3);
+            const int q_off = k_KQ_0 / (2 * nthreads);
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                acc0[j] = __hfma2(h0, Q_reg[j][q_off + 0], acc0[j]);
+                acc1[j] = __hfma2(h1, Q_reg[j][q_off + 1], acc1[j]);
+                acc0[j] = __hfma2(h2, Q_reg[j][q_off + 2], acc0[j]);
+                acc1[j] = __hfma2(h3, Q_reg[j][q_off + 3], acc1[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        const half2 s = __hadd2(acc0[j], acc1[j]);
+        sums[j] = (__low2float(s) + __high2float(s)) * 16.0f;
+    }
+#else
+    GGML_UNUSED_VARS(K_c, Q_reg, sums);
+#endif
 }
 
 template<int D, int nthreads>
@@ -466,8 +617,94 @@ static __device__ __forceinline__ void dequantize_V_bf16(const void * GGML_CUDA_
 
 template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    static_assert(ne == 2 || ne == 4, "bad ne");
+    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
     static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>, "unsupported type");
+#if (NV130 || NV168) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (ne == 2) {
+        uint16_t u16;
+        ggml_cuda_memcpy_1<sizeof(u16)>(&u16, (const ggml_fp8_e4m3_t *) vx + i0);
+        const half2 h = no_fp8_e4m3x2_to_half2(u16);
+        if constexpr (std::is_same_v<T, half>) {
+            ((half2 *) dst)[0] = h;
+        } else {
+            ((float2 *) dst)[0] = __half22float2(h);
+        }
+        return;
+    } else if constexpr (ne == 4) {
+        uint32_t u32;
+        ggml_cuda_memcpy_1<sizeof(u32)>(&u32, (const ggml_fp8_e4m3_t *) vx + i0);
+        half2 h0, h1;
+        no_fp8_e4m3x4_to_half2x2(u32, h0, h1);
+        if constexpr (std::is_same_v<T, half>) {
+            ((half2 *) dst)[0] = h0;
+            ((half2 *) dst)[1] = h1;
+        } else {
+            ((float2 *) dst)[0] = __half22float2(h0);
+            ((float2 *) dst)[1] = __half22float2(h1);
+        }
+        return;
+    } else {
+        uint2 u2;
+        ggml_cuda_memcpy_1<sizeof(uint2)>(&u2, (const ggml_fp8_e4m3_t *) vx + i0);
+        half2 h0, h1, h2, h3;
+        no_fp8_e4m3x4_to_half2x2(u2.x, h0, h1);
+        no_fp8_e4m3x4_to_half2x2(u2.y, h2, h3);
+        if constexpr (std::is_same_v<T, half>) {
+            ((half2 *) dst)[0] = h0;
+            ((half2 *) dst)[1] = h1;
+            ((half2 *) dst)[2] = h2;
+            ((half2 *) dst)[3] = h3;
+        } else {
+            ((float2 *) dst)[0] = __half22float2(h0);
+            ((float2 *) dst)[1] = __half22float2(h1);
+            ((float2 *) dst)[2] = __half22float2(h2);
+            ((float2 *) dst)[3] = __half22float2(h3);
+        }
+        return;
+    }
+#elif NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // NV134 (sm_61) has 1:64 crippled FP16: raw unpack + F32 scale (zero __hmul2).
+    if constexpr (std::is_same_v<T, float>) {
+        if constexpr (ne == 2) {
+            uint16_t u16;
+            ggml_cuda_memcpy_1<sizeof(u16)>(&u16, (const ggml_fp8_e4m3_t *) vx + i0);
+            const float2 f = __half22float2(no_fp8_e4m3x2_to_half2_raw(u16));
+            ((float2 *) dst)[0] = make_float2(f.x * 256.0f, f.y * 256.0f);
+            return;
+        } else if constexpr (ne == 4) {
+            uint32_t u32;
+            ggml_cuda_memcpy_1<sizeof(u32)>(&u32, (const ggml_fp8_e4m3_t *) vx + i0);
+            half2 h0, h1;
+            no_fp8_e4m3x4_to_half2x2_raw(u32, h0, h1);
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            ((float2 *) dst)[0] = make_float2(f0.x * 256.0f, f0.y * 256.0f);
+            ((float2 *) dst)[1] = make_float2(f1.x * 256.0f, f1.y * 256.0f);
+            return;
+        } else {
+            uint2 u2;
+            ggml_cuda_memcpy_1<sizeof(uint2)>(&u2, (const ggml_fp8_e4m3_t *) vx + i0);
+            half2 h0, h1, h2, h3;
+            no_fp8_e4m3x4_to_half2x2_raw(u2.x, h0, h1);
+            no_fp8_e4m3x4_to_half2x2_raw(u2.y, h2, h3);
+            const float2 f0 = __half22float2(h0);
+            const float2 f1 = __half22float2(h1);
+            const float2 f2 = __half22float2(h2);
+            const float2 f3 = __half22float2(h3);
+            ((float2 *) dst)[0] = make_float2(f0.x * 256.0f, f0.y * 256.0f);
+            ((float2 *) dst)[1] = make_float2(f1.x * 256.0f, f1.y * 256.0f);
+            ((float2 *) dst)[2] = make_float2(f2.x * 256.0f, f2.y * 256.0f);
+            ((float2 *) dst)[3] = make_float2(f3.x * 256.0f, f3.y * 256.0f);
+            return;
+        }
+    }
+    ggml_fp8_e4m3_t tmp[ne];
+    ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, (const ggml_fp8_e4m3_t *) vx + i0);
+#pragma unroll
+    for (int l = 0; l < ne; ++l) {
+        ((T *) dst)[l] = ggml_cuda_cast<T>(tmp[l]);
+    }
+#else
     ggml_fp8_e4m3_t tmp[ne];
     ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, (const ggml_fp8_e4m3_t *) vx + i0);
 
@@ -475,6 +712,7 @@ static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CU
     for (int l = 0; l < ne; ++l) {
         ((T *) dst)[l] = ggml_cuda_cast<T>(tmp[l]);
     }
+#endif
 }
 
 template <typename T, int ne>
@@ -963,7 +1201,7 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
-        return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+        return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads, false>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -1303,6 +1541,48 @@ static __global__ void flash_attn_combine_results(
     }
 
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+}
+
+static inline bool ggml_cuda_fattn_tile_f8_aligned(const ggml_tensor * K, const ggml_tensor * V) {
+    const uintptr_t k_mask = reinterpret_cast<uintptr_t>(K->data) | K->nb[1] | K->nb[2] | K->nb[3];
+    const uintptr_t v_mask = reinterpret_cast<uintptr_t>(V->data) | V->nb[1] | V->nb[2] | V->nb[3];
+    const uintptr_t k_req  = (K->ne[0] % 16 == 0) ? 15u : 7u;
+    const uintptr_t v_req  = (V->ne[0] % 16 == 0) ? 15u : 7u;
+    return (k_mask & k_req) == 0 && (v_mask & v_req) == 0;
+}
+
+static inline bool ggml_cuda_fattn_tile_use_native_f8(int cc, bool has_tc, const ggml_tensor * dst) {
+    if (!nv_opt_fa() || !nv_has_fast_fp16(cc) || turing_mma_available(cc, has_tc)) {
+        return false;
+    }
+    if (ggml_flash_attn_ext_bias_is_indexed(dst) || dst->src[5] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (K->type != GGML_TYPE_F8_E4M3 || V->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    if (!ggml_cuda_fattn_tile_f8_aligned(K, V)) {
+        return false;
+    }
+    const int64_t DKQ = K->ne[0];
+    const int64_t DV  = V->ne[0];
+    if (DKQ > 512 || DKQ == 192 || DKQ == 320 || DKQ == 576) {
+        return false;
+    }
+    if (DV > 256) {
+        float max_bias = 0.0f;
+        memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+        const int gqa_ratio = Q->ne[2] / K->ne[2];
+        const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0;
+        if (!use_gqa_opt || gqa_ratio % 2 != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>

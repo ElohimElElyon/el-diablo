@@ -671,6 +671,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const int  cc     = ggml_cuda_info().devices[device].cc;
+    const bool has_tc = ggml_cuda_info().devices[device].has_tensor_cores;
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
@@ -679,16 +682,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
         }
+        const size_t align = (nv_opt_fa() && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
-            if (t->nb[i] % 16 != 0) {
+            if (t->nb[i] % align != 0) {
                 gqa_opt_applies = false;
                 break;
             }
         }
     }
-
-    const int  cc     = ggml_cuda_info().devices[device].cc;
-    const bool has_tc = ggml_cuda_info().devices[device].has_tensor_cores;
 
     switch (K->ne[0]) {
         case  40:
@@ -873,7 +874,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        const bool k_is_q_or_f8 = ggml_is_quantized(K->type) || (nv_opt_fa() && nv_has_fast_fp16(cc) && K->type == GGML_TYPE_F8_E4M3);
+        const bool v_is_q_or_f8 = ggml_is_quantized(V->type) || (nv_opt_fa() && nv_has_fast_fp16(cc) && V->type == GGML_TYPE_F8_E4M3);
+        if (nv_opt_fa() && Q->ne[1] <= 2 && gqa_opt_applies && ggml_cuda_fattn_tile_use_native_f8(cc, has_tc, dst)) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        if (!k_is_q_or_f8 && !v_is_q_or_f8) {
             if (Q->ne[1] == 1) {
                 if (!gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
@@ -904,7 +910,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
+        case BEST_FATTN_KERNEL_TILE: {
+            const int  cc     = ggml_cuda_info().devices[device].cc;
+            const bool has_tc = ggml_cuda_info().devices[device].has_tensor_cores;
+            const bool native_f8 = ggml_cuda_fattn_tile_use_native_f8(cc, has_tc, dst);
+            need_f16_K = !native_f8;
+            need_f16_V = !native_f8;
+        } break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
