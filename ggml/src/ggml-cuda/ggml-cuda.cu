@@ -28,9 +28,11 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
+#include <unordered_set>
 #include "ggml-cuda/nv130-fp4.cuh"
 #include "ggml-cuda/nv130-fp8.cuh"
 #include "ggml-cuda/nv130-q-hfma2.cuh"
+#include "ggml-cuda/nv-pad.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
@@ -1046,6 +1048,9 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    std::mutex pad_mutex;
+    std::unordered_set<const void *> inplace_padded;
+    std::unordered_set<const void *> never_pad;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1093,8 +1098,102 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_cuda_buffer_invalidate_pad(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor) {
+    if (ctx == nullptr || tensor == nullptr) {
+        return;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+    ctx->inplace_padded.erase(base->data);
+}
+
+static void ggml_cuda_buffer_unrepack_if_needed(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor, cudaStream_t stream) {
+    if (ctx == nullptr || tensor == nullptr) {
+        return;
+    }
+    const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
+    std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+    if (ctx->inplace_padded.erase(base->data) > 0) {
+        const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+        ggml_cuda_set_device(ctx->device);
+        nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+}
+
+const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t stream, bool * out_is_padded) {
+    if (out_is_padded) {
+        *out_is_padded = false;
+    }
+    if (t == nullptr || !nv_opt_pad()) {
+        return t ? t->data : nullptr;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    ggml_backend_buffer_t buf = base->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf) ||
+        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return t->data;
+    }
+    if (!ggml_cuda_should_pad_tensor(base)) {
+        return t->data;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (!nv_is_130(cc)) {
+        return t->data;
+    }
+    // Verify view offset aligns to 4-block supergroup boundary.
+    if (t->view_src != nullptr) {
+        const int64_t diff = (const char *) t->data - (const char *) base->data;
+        const int64_t ts   = (int64_t) ggml_type_size(base->type);
+        if (diff < 0 || (diff % (4 * ts)) != 0) {
+            std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+            ctx->never_pad.insert(base->data);
+            if (ctx->inplace_padded.erase(base->data) > 0) {
+                const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+                ggml_cuda_set_device(ctx->device);
+                nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            return t->data;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+        if (ctx->never_pad.count(base->data) > 0) {
+            return t->data;
+        }
+        if (ctx->inplace_padded.count(base->data) == 0) {
+            const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+            ggml_cuda_set_device(ctx->device);
+            nv_pad_repack_super4_inplace(base->data, base->type, n_super, stream);
+            // One-time sync per weight tensor prevents cross-stream races on first use.
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            ctx->inplace_padded.insert(base->data);
+        }
+    }
+    if (out_is_padded) {
+        *out_is_padded = true;
+    }
+    return t->data;
+}
+
+void ggml_cuda_ensure_unpadded(const ggml_tensor * t, cudaStream_t stream) {
+    if (t == nullptr) {
+        return;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    ggml_backend_buffer_t buf = base->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    ggml_cuda_buffer_unrepack_if_needed(ctx, base, stream);
+}
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_buffer_invalidate_pad(ctx, tensor);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
@@ -1103,6 +1202,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_buffer_invalidate_pad(ctx, tensor);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1111,6 +1211,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_buffer_unrepack_if_needed(ctx, tensor, cudaStreamPerThread);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -1120,6 +1221,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_buffer_invalidate_pad(ctx, tensor);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -1130,6 +1232,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_buffer_unrepack_if_needed(ctx, tensor, cudaStreamPerThread);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -1139,6 +1242,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_buffer_invalidate_pad(ctx, tensors[i]);
+    }
 
     ggml_cuda_set_device(ctx->device);
 
@@ -1164,6 +1270,9 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    for (size_t i = 0; i < n_tensors; i++) {
+        ggml_cuda_buffer_unrepack_if_needed(ctx, tensors[i], cudaStreamPerThread);
+    }
 
     ggml_cuda_set_device(ctx->device);
 
@@ -1191,6 +1300,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_buffer_unrepack_if_needed(src_ctx, src, cudaStreamPerThread);
+        ggml_cuda_buffer_invalidate_pad(dst_ctx, dst);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1228,6 +1339,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src_buf->context;
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        ggml_cuda_buffer_unrepack_if_needed(src_ctx, srcs[i], cudaStreamPerThread);
+        ggml_cuda_buffer_invalidate_pad(dst_ctx_i, dsts[i]);
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical != dst_physical) {
@@ -1243,6 +1356,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src_buf->context;
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        ggml_cuda_buffer_unrepack_if_needed(src_ctx, srcs[i], cudaStreamPerThread);
+        ggml_cuda_buffer_invalidate_pad(dst_ctx_i, dsts[i]);
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical == dst_physical) {
@@ -1262,6 +1377,11 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    {
+        std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+        ctx->inplace_padded.clear();
+        ctx->never_pad.clear();
+    }
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
@@ -2289,6 +2409,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, scale_fold ? ggml_get_src_scale(dst, 0) : nullptr)) {
             return scale_fold;
         }
+    }
+    if (ggml_cuda_is_super4_type(src0->type)) {
+        ggml_cuda_ensure_unpadded(src0, ctx.stream());
     }
     if (nv_opt_q() && nv_is_130(cc) && ggml_cuda_is_q_hfma2_type(src0->type)) {
         if (ggml_cuda_mul_mat_q_hfma2(ctx, src0, src1, dst)) {

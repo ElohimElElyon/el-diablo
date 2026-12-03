@@ -1,16 +1,9 @@
 #include "nv130-fp4.cuh"
+#include "nv-pad.cuh"
 #include "convert.cuh"
 #include "unary.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-
-// Step 2.1 (nv-pad) not yet ported: X_PADDED is always false here.
-struct super_nvfp4_x4 { uint32_t d[4]; uint8_t qs[4][32]; };
-struct super_mxfp4_x4 { uint8_t e[4]; uint8_t qs[4][16]; };
-static inline const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t, bool * is_padded) {
-    if (is_padded) *is_padded = false;
-    return t->data;
-}
 
 // Helper: apply GLU op on (val, gate_val)
 static __device__ __forceinline__ float fp4_apply_glu(float val, float gate_val, ggml_glu_op op, float limit) {
