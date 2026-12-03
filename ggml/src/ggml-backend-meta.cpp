@@ -2718,6 +2718,85 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(backend);
+    static const bool no_fuse = []() {
+        const char * e = getenv("GGML_CUDA_NO_FUSE");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (no_fuse) {
+        return;
+    }
+
+    auto add_alloc_deps = [&](size_t start, size_t last_node) {
+        for (size_t k = start; k < last_node; ++k) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[k], cgraph->nodes[last_node]);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (cgraph->nodes[k]->src[j]) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[j], cgraph->nodes[last_node]);
+                }
+            }
+        }
+    };
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+            ggml_tensor * glu  = cgraph->nodes[i + 2];
+            ggml_tensor * gate = glu->src[0];
+            ggml_tensor * up   = glu->src[1];
+            const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                            (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+            if (ok && (up->op == GGML_OP_MUL_MAT || up->op == GGML_OP_MUL_MAT_ID) && gate->op == up->op) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
+        if (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_GLU) {
+            ggml_tensor * glu        = cgraph->nodes[i + 4];
+            ggml_tensor * gate_scale = cgraph->nodes[i + 1];
+            ggml_tensor * up_scale   = cgraph->nodes[i + 3];
+            if (glu->src[0] == gate_scale && glu->src[1] == up_scale &&
+                    cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                    gate_scale->op == GGML_OP_MUL && up_scale->op == GGML_OP_MUL) {
+                add_alloc_deps(i, i + 4);
+                i += 4;
+                continue;
+            }
+        }
+        if (i + 10 < cgraph->n_nodes && cgraph->nodes[i + 10]->op == GGML_OP_GLU) {
+            ggml_tensor * glu        = cgraph->nodes[i + 10];
+            ggml_tensor * gate_scale = cgraph->nodes[i + 4];
+            ggml_tensor * up_scale   = cgraph->nodes[i + 9];
+            if (glu->src[0] == gate_scale && glu->src[1] == up_scale &&
+                    cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 5]->op == GGML_OP_MUL_MAT_ID &&
+                    gate_scale->op == GGML_OP_MUL && up_scale->op == GGML_OP_MUL) {
+                add_alloc_deps(i, i + 10);
+                i += 10;
+                continue;
+            }
+        }
+        // Sibling NVFP4 GDN pair: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1.
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 2]->src[1]) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 1]->src[1]) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
+        }
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2734,7 +2813,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

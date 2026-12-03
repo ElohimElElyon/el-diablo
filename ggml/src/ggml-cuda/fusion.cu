@@ -1066,11 +1066,13 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
     if ((is_equal(mul_mat_id_glu_ops, ops) || is_equal(mul_mat_glu_ops, ops)) &&
         ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
-        const ggml_tensor * ffn_gate = cgraph->nodes[node_idx];
-        const ggml_tensor * ffn_up   = cgraph->nodes[node_idx + 1];
         const ggml_tensor * glu      = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * ffn_gate = glu->src[0];
+        const ggml_tensor * ffn_up   = glu->src[1];
+        const bool pair_ok = (ffn_gate == cgraph->nodes[node_idx] && ffn_up == cgraph->nodes[node_idx + 1]) ||
+                             (ffn_gate == cgraph->nodes[node_idx + 1] && ffn_up == cgraph->nodes[node_idx]);
 
-        if (ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
+        if (pair_ok && ggml_cuda_should_fuse_mul_mat(ffn_up, ffn_gate, glu)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -2376,6 +2378,49 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+    // Sibling NVFP4 GDN pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1.
+    if (nv_opt_fp4() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_NVFP4 && node->src[1]->type == GGML_TYPE_F32) {
+        auto scale_ok = [](const ggml_tensor * s) {
+            return s == nullptr || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == 1);
+        };
+        const ggml_tensor * scale_a = ggml_get_src_scale(node, 0);
+        if (scale_ok(scale_a)) {
+            if (i + 2 < cgraph->n_nodes) {
+                const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+                const int out3[] = { i + 1, i + 2 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 2) &&
+                        cgraph->nodes[i + 1]->src[0] == node &&
+                        cgraph->nodes[i + 1]->data == node->data &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 2)) {
+                    ggml_tensor * mm_b = cgraph->nodes[i + 2];
+                    const ggml_tensor * scale_b = ggml_get_src_scale(mm_b, 0);
+                    if (mm_b->src[0]->type == GGML_TYPE_NVFP4 && mm_b->src[1] == node->src[1] &&
+                            scale_ok(scale_b) &&
+                            ggml_cuda_mul_mat_fp4_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1],
+                                                       node, mm_b, scale_a, scale_b)) {
+                        return 2;
+                    }
+                }
+            }
+            if (i + 1 < cgraph->n_nodes) {
+                const ggml_op ops2[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out2[] = { i, i + 1 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2)) {
+                    ggml_tensor * mm_b = cgraph->nodes[i + 1];
+                    const ggml_tensor * scale_b = ggml_get_src_scale(mm_b, 0);
+                    if (mm_b->src[0]->type == GGML_TYPE_NVFP4 && mm_b->src[1] == node->src[1] &&
+                            scale_ok(scale_b) &&
+                            ggml_cuda_mul_mat_fp4_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1],
+                                                       node, mm_b, scale_a, scale_b)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
     if (scaled_mm) {
         return 0;
     }
@@ -2549,17 +2594,42 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+        // Keep the inputs of the fused gate/up/GLU MMQ/FP4/q-hfma2 kernel alive until the GLU so that they cannot alias its output.
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const bool fp4_nv130 = nv_is_130(cc) &&
+                (up->src[0]->type == GGML_TYPE_NVFP4 || up->src[0]->type == GGML_TYPE_MXFP4);
+            const bool q_hfma2_nv130 = nv_is_130(cc) &&
+                ggml_cuda_is_q_hfma2_type(up->src[0]->type);
+            if (ok && (fp4_nv130 || q_hfma2_nv130 || ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
             }
+        }
+        // Sibling NVFP4 GDN pair: MUL_MAT(a), [RESHAPE], MUL_MAT(b).
+        if (i + 2 < cgraph->n_nodes &&
+                nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 2]->src[1]) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 1]->src[1]) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
         }
 
         ggml_cuda_moe_weighted_reduction_match match;
