@@ -682,7 +682,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (t == nullptr || ggml_is_quantized(t->type)) {
             continue;
         }
-        const size_t align = (nv_opt_fa() && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
+        const size_t align = (nv_opt_fa() && (nv_has_fast_fp16(cc) || nv_is_134(cc)) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
             if (t->nb[i] % align != 0) {
                 gqa_opt_applies = false;

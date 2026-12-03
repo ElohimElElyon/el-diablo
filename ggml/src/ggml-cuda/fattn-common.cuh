@@ -1552,7 +1552,7 @@ static inline bool ggml_cuda_fattn_tile_f8_aligned(const ggml_tensor * K, const 
 }
 
 static inline bool ggml_cuda_fattn_tile_use_native_f8(int cc, bool has_tc, const ggml_tensor * dst) {
-    if (!nv_opt_fa() || !nv_has_fast_fp16(cc) || turing_mma_available(cc, has_tc)) {
+    if (!nv_opt_fa() || !(nv_has_fast_fp16(cc) || nv_is_134(cc)) || turing_mma_available(cc, has_tc)) {
         return false;
     }
     if (ggml_flash_attn_ext_bias_is_indexed(dst) || dst->src[5] != nullptr) {
