@@ -590,9 +590,9 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
-template <bool has_fusion>
-static __global__ void mul_mat_vec_f_fp8_mr4_sm60(
-        const ggml_fp8_e4m3_t * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+template <typename T, bool has_fusion>
+static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
+        const T * __restrict__ x_ptr, const float * __restrict__ y_ptr,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
         const int ncols, const int nrows, const int stride_row,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
@@ -610,14 +610,14 @@ static __global__ void mul_mat_vec_f_fp8_mr4_sm60(
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
     const int sample_y    = sample_dst;
 
-    const ggml_fp8_e4m3_t * x = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row0)*stride_row;
-    const float           * y = y_ptr   + int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
-    float               * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+    const T     * x   = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row0)*stride_row;
+    const float * y   = y_ptr   + int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    float       * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
 
     bool use_gate = false, use_bias = false, use_gate_bias = false, use_scale = false, use_gate_scale = false;
     ggml_glu_op glu_op = ggml_glu_op::GGML_GLU_OP_SWIGLU;
     float glu_limit = 0.0f;
-    const ggml_fp8_e4m3_t * gate_x = nullptr;
+    const T     * gate_x     = nullptr;
     const float * x_bias     = nullptr;
     const float * gate_bias  = nullptr;
     const float * x_scale    = nullptr;
@@ -631,7 +631,7 @@ static __global__ void mul_mat_vec_f_fp8_mr4_sm60(
         use_gate_scale = fusion.gate_scale != nullptr && use_gate;
         glu_op         = fusion.glu_op;
         glu_limit      = fusion.glu_limit;
-        if (use_gate)       gate_x     = static_cast<const ggml_fp8_e4m3_t *>(fusion.gate) + int64_t(sample_x)*stride_sample_x + int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row;
+        if (use_gate)       gate_x     = static_cast<const T *>(fusion.gate) + int64_t(sample_x)*stride_sample_x + int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row;
         if (use_bias)       x_bias     = static_cast<const float *>(fusion.x_bias) + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
         if (use_gate_bias)  gate_bias  = static_cast<const float *>(fusion.gate_bias) + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
         if (use_scale)      x_scale    = static_cast<const float *>(fusion.x_scale);
@@ -641,53 +641,83 @@ static __global__ void mul_mat_vec_f_fp8_mr4_sm60(
     half2 sumh2[4]      = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
     half2 sumh2_gate[4] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
 
-    const int ncols16 = ncols >> 4;
-    const float4 * y4 = (const float4 *) y;
-    for (int col16 = tid; col16 < ncols16; col16 += 32) {
-        const float4 f0 = y4[col16 * 4 + 0];
-        const float4 f1 = y4[col16 * 4 + 1];
-        const float4 f2 = y4[col16 * 4 + 2];
-        const float4 f3 = y4[col16 * 4 + 3];
-        const half2 hy0 = __float22half2_rn(make_float2(f0.x, f0.z));
-        const half2 hy1 = __float22half2_rn(make_float2(f0.y, f0.w));
-        const half2 hy2 = __float22half2_rn(make_float2(f1.x, f1.z));
-        const half2 hy3 = __float22half2_rn(make_float2(f1.y, f1.w));
-        const half2 hy4 = __float22half2_rn(make_float2(f2.x, f2.z));
-        const half2 hy5 = __float22half2_rn(make_float2(f2.y, f2.w));
-        const half2 hy6 = __float22half2_rn(make_float2(f3.x, f3.z));
-        const half2 hy7 = __float22half2_rn(make_float2(f3.y, f3.w));
+    if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
+        const int ncols16 = ncols >> 4;
+        const float4 * y4 = (const float4 *) y;
+        for (int col16 = tid; col16 < ncols16; col16 += 32) {
+            const float4 f0 = y4[col16 * 4 + 0];
+            const float4 f1 = y4[col16 * 4 + 1];
+            const float4 f2 = y4[col16 * 4 + 2];
+            const float4 f3 = y4[col16 * 4 + 3];
+            const half2 hy0 = __float22half2_rn(make_float2(f0.x, f0.z));
+            const half2 hy1 = __float22half2_rn(make_float2(f0.y, f0.w));
+            const half2 hy2 = __float22half2_rn(make_float2(f1.x, f1.z));
+            const half2 hy3 = __float22half2_rn(make_float2(f1.y, f1.w));
+            const half2 hy4 = __float22half2_rn(make_float2(f2.x, f2.z));
+            const half2 hy5 = __float22half2_rn(make_float2(f2.y, f2.w));
+            const half2 hy6 = __float22half2_rn(make_float2(f3.x, f3.z));
+            const half2 hy7 = __float22half2_rn(make_float2(f3.y, f3.w));
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const uint4 uw = *reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col16 << 4));
-            half2 hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7;
-            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.x, hx0, hx1);
-            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.y, hx2, hx3);
-            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.z, hx4, hx5);
-            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.w, hx6, hx7);
-            sumh2[r] = __hfma2(hx0, hy0, sumh2[r]);
-            sumh2[r] = __hfma2(hx1, hy1, sumh2[r]);
-            sumh2[r] = __hfma2(hx2, hy2, sumh2[r]);
-            sumh2[r] = __hfma2(hx3, hy3, sumh2[r]);
-            sumh2[r] = __hfma2(hx4, hy4, sumh2[r]);
-            sumh2[r] = __hfma2(hx5, hy5, sumh2[r]);
-            sumh2[r] = __hfma2(hx6, hy6, sumh2[r]);
-            sumh2[r] = __hfma2(hx7, hy7, sumh2[r]);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    const uint4 ug = *reinterpret_cast<const uint4 *>(gate_x + int64_t(r) * stride_row + (col16 << 4));
-                    half2 hg0, hg1, hg2, hg3, hg4, hg5, hg6, hg7;
-                    no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.x, hg0, hg1);
-                    no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.y, hg2, hg3);
-                    no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.z, hg4, hg5);
-                    no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.w, hg6, hg7);
-                    sumh2_gate[r] = __hfma2(hg0, hy0, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg1, hy1, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg2, hy2, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg3, hy3, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg4, hy4, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg5, hy5, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg6, hy6, sumh2_gate[r]);
-                    sumh2_gate[r] = __hfma2(hg7, hy7, sumh2_gate[r]);
+            for (int r = 0; r < 4; ++r) {
+                const uint4 uw = *reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col16 << 4));
+                half2 hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7;
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.x, hx0, hx1);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.y, hx2, hx3);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.z, hx4, hx5);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.w, hx6, hx7);
+                sumh2[r] = __hfma2(hx0, hy0, sumh2[r]);
+                sumh2[r] = __hfma2(hx1, hy1, sumh2[r]);
+                sumh2[r] = __hfma2(hx2, hy2, sumh2[r]);
+                sumh2[r] = __hfma2(hx3, hy3, sumh2[r]);
+                sumh2[r] = __hfma2(hx4, hy4, sumh2[r]);
+                sumh2[r] = __hfma2(hx5, hy5, sumh2[r]);
+                sumh2[r] = __hfma2(hx6, hy6, sumh2[r]);
+                sumh2[r] = __hfma2(hx7, hy7, sumh2[r]);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        const uint4 ug = *reinterpret_cast<const uint4 *>(gate_x + int64_t(r) * stride_row + (col16 << 4));
+                        half2 hg0, hg1, hg2, hg3, hg4, hg5, hg6, hg7;
+                        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.x, hg0, hg1);
+                        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.y, hg2, hg3);
+                        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.z, hg4, hg5);
+                        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(ug.w, hg6, hg7);
+                        sumh2_gate[r] = __hfma2(hg0, hy0, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg1, hy1, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg2, hy2, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg3, hy3, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg4, hy4, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg5, hy5, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg6, hy6, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(hg7, hy7, sumh2_gate[r]);
+                    }
+                }
+            }
+        }
+    } else if constexpr (std::is_same_v<T, half>) {
+        const int ncols8 = ncols >> 3;
+        const float4 * y4 = (const float4 *) y;
+        for (int col8 = tid; col8 < ncols8; col8 += 32) {
+            const float4 f0 = y4[col8 * 2 + 0];
+            const float4 f1 = y4[col8 * 2 + 1];
+            const half2 hy0 = __float22half2_rn(make_float2(f0.x, f0.y));
+            const half2 hy1 = __float22half2_rn(make_float2(f0.z, f0.w));
+            const half2 hy2 = __float22half2_rn(make_float2(f1.x, f1.y));
+            const half2 hy3 = __float22half2_rn(make_float2(f1.z, f1.w));
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint4 uw = *reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col8 << 3));
+                sumh2[r] = __hfma2(*reinterpret_cast<const half2 *>(&uw.x), hy0, sumh2[r]);
+                sumh2[r] = __hfma2(*reinterpret_cast<const half2 *>(&uw.y), hy1, sumh2[r]);
+                sumh2[r] = __hfma2(*reinterpret_cast<const half2 *>(&uw.z), hy2, sumh2[r]);
+                sumh2[r] = __hfma2(*reinterpret_cast<const half2 *>(&uw.w), hy3, sumh2[r]);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        const uint4 ug = *reinterpret_cast<const uint4 *>(gate_x + int64_t(r) * stride_row + (col8 << 3));
+                        sumh2_gate[r] = __hfma2(*reinterpret_cast<const half2 *>(&ug.x), hy0, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(*reinterpret_cast<const half2 *>(&ug.y), hy1, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(*reinterpret_cast<const half2 *>(&ug.z), hy2, sumh2_gate[r]);
+                        sumh2_gate[r] = __hfma2(*reinterpret_cast<const half2 *>(&ug.w), hy3, sumh2_gate[r]);
+                    }
                 }
             }
         }
@@ -695,11 +725,17 @@ static __global__ void mul_mat_vec_f_fp8_mr4_sm60(
 
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        float val = warp_reduce_sum<32>(no_fp8_reduce_h2_raw(sumh2[r]));
+        float val = std::is_same_v<T, ggml_fp8_e4m3_t>
+            ? no_fp8_reduce_h2_raw(sumh2[r])
+            : (__low2float(sumh2[r]) + __high2float(sumh2[r]));
+        val = warp_reduce_sum<32>(val);
         float gval = 0.0f;
         if constexpr (has_fusion) {
             if (use_gate) {
-                gval = warp_reduce_sum<32>(no_fp8_reduce_h2_raw(sumh2_gate[r]));
+                gval = std::is_same_v<T, ggml_fp8_e4m3_t>
+                    ? no_fp8_reduce_h2_raw(sumh2_gate[r])
+                    : (__low2float(sumh2_gate[r]) + __high2float(sumh2_gate[r]));
+                gval = warp_reduce_sum<32>(gval);
             }
         }
         if (tid == 0) {
@@ -750,13 +786,17 @@ void launch_mul_mat_vec_f_cuda(
     const int cc = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
 
-    if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t> && std::is_same_v<type_acc, half> &&
+    if constexpr ((std::is_same_v<T, ggml_fp8_e4m3_t> || std::is_same_v<T, half>) &&
+                  std::is_same_v<type_acc, half> &&
                   std::is_same_v<T_y, float> && ncols_dst == 1 && !is_multi_token_id) {
-        if (nv_opt_fp8() && nv_is_130(cc) && ids == nullptr &&
-            nrows >= 128 && (nrows % 4 == 0) && (ncols % 512 == 0) && (stride_row % 16 == 0) &&
+        constexpr int elem_align = std::is_same_v<T, ggml_fp8_e4m3_t> ? 16 : 8;
+        constexpr int k_mod      = std::is_same_v<T, ggml_fp8_e4m3_t> ? 512 : 256;
+        const bool opt_ok = std::is_same_v<T, ggml_fp8_e4m3_t> ? nv_opt_fp8() : nv_opt_global();
+        if (opt_ok && nv_is_130(cc) && ids == nullptr &&
+            nrows >= 128 && (nrows % 4 == 0) && (ncols % k_mod == 0) && (stride_row % elem_align == 0) &&
             (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
             (!fusion.gate || (((uintptr_t) fusion.gate & 15) == 0)) &&
-            (stride_channel_x % 16 == 0) && (stride_sample_x % 16 == 0) &&
+            (stride_channel_x % elem_align == 0) && (stride_sample_x % elem_align == 0) &&
             (stride_channel_y % 4 == 0) && (stride_sample_y % 4 == 0)) {
             const bool mr4_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr ||
                                     fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
@@ -764,12 +804,12 @@ void launch_mul_mat_vec_f_cuda(
             const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
             const dim3 block_mr4(32, 2, 1);
             if (mr4_fusion) {
-                mul_mat_vec_f_fp8_mr4_sm60<true><<<grid_mr4, block_mr4, 0, stream>>>(
+                mul_mat_vec_f_mr4_sm60<T, true><<<grid_mr4, block_mr4, 0, stream>>>(
                     x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                     channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                     sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
             } else {
-                mul_mat_vec_f_fp8_mr4_sm60<false><<<grid_mr4, block_mr4, 0, stream>>>(
+                mul_mat_vec_f_mr4_sm60<T, false><<<grid_mr4, block_mr4, 0, stream>>>(
                     x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                     channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                     sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);

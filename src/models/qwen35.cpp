@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "llama-kv-cache.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -570,8 +571,18 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    const bool kv_only = !cparams.training &&
+                         n_outputs == 0 &&
+                         hparams.n_layer_nextn == 1 &&
+                         !cparams.embeddings &&
+                         (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
+                         h_nextn_dev == nullptr &&
+                         layer.wqkv == nullptr &&
+                         layer.wk != nullptr &&
+                         layer.wv != nullptr;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -591,6 +602,39 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_attn_norm", il);
+
+    if (kv_only) {
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, cur);
+        ggml_tensor * Vcur = build_lora_mm(layer.wv, cur);
+
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        cb(Kcur, "mtp_Kcur_normed", il);
+
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+        cb(Vcur, "mtp_Vcur", il);
+
+        Kcur = build_rope(Kcur, inp_pos, il);
+
+        if (inp_attn->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
+        }
+        if (inp_attn->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
+        }
+        if (ggml_tensor * scale = inp_attn->mctx->get_k_scale(il)) {
+            Kcur = ggml_div(ctx0, Kcur, scale);
+        }
+        if (ggml_tensor * scale = inp_attn->mctx->get_v_scale(il)) {
+            Vcur = ggml_div(ctx0, Vcur, scale);
+        }
+
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
+        return;
+    }
 
     auto [Qcur_full, Kcur, Vcur] = build_qkv(layer, cur,
             n_embd_head * 2, n_head,
