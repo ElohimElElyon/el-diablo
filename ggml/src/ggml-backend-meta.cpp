@@ -1617,6 +1617,35 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+static void ggml_backend_meta_sync_bf16_converted_type(ggml_tensor * tensor, size_t n_bufs, size_t offset, size_t size) {
+    if (tensor->type != GGML_TYPE_BF16 || tensor->view_src != nullptr || offset != 0 || size != ggml_nbytes(tensor)) {
+        return;
+    }
+    bool any_nonempty = false;
+    bool any_f16      = false;
+    bool all_f16      = true;
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (ggml_nbytes(st) == 0) {
+            continue;
+        }
+        any_nonempty = true;
+        if (st->type == GGML_TYPE_F16) {
+            any_f16 = true;
+        } else {
+            all_f16 = false;
+        }
+    }
+    if (any_nonempty && all_f16) {
+        for (size_t j = 0; j < n_bufs; j++) {
+            ggml_backend_meta_buffer_simple_tensor(tensor, j)->type = GGML_TYPE_F16;
+        }
+        tensor->type = GGML_TYPE_F16;
+    } else if (any_f16) {
+        GGML_ABORT("ggml-backend-meta: partial BF16->F16 weight conversion across heterogeneous devices; disable with NV_OPT_BF16=0");
+    }
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1655,6 +1684,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                 }
             }
             GGML_ASSERT(offset_data*row_count == size);
+            ggml_backend_meta_sync_bf16_converted_type(tensor, n_bufs, offset, size);
             return;
         }
         GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
@@ -1680,6 +1710,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             }
         }
         GGML_ASSERT(offset_data*row_count == size);
+        ggml_backend_meta_sync_bf16_converted_type(tensor, n_bufs, offset, size);
         return;
     }
 
@@ -1751,6 +1782,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ABORT("fatal error");
         }
     }
+    ggml_backend_meta_sync_bf16_converted_type(tensor, n_bufs, offset, size);
 }
 
 static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -2141,6 +2173,7 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
             GGML_ABORT("fatal error");
         }
     }
+    ggml_backend_meta_sync_bf16_converted_type(tensor, n_backends, offset, size);
 }
 
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {

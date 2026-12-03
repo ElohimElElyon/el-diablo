@@ -1200,12 +1200,57 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ggml_cuda_convert_bf16_weight_inplace_if_needed(
+        ggml_backend_buffer_t buffer, ggml_tensor * tensor, size_t offset, size_t size, int device, cudaStream_t stream) {
+    if (size == 0 || buffer == nullptr || tensor == nullptr) {
+        return;
+    }
+    if (tensor->type != GGML_TYPE_BF16 || tensor->view_src != nullptr) {
+        return;
+    }
+    if (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return;
+    }
+    if (ggml_n_dims(tensor) < 2 || !ggml_is_contiguous(tensor)) {
+        return;
+    }
+    if (std::strncmp(tensor->name, "moe_cache.", 10) == 0) {
+        return;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!nv_opt_bf16() || !nv_has_fast_fp16(cc)) {
+        return;
+    }
+    static const bool skip_output = []() {
+        const char * e = std::getenv("GGML_CUDA_NOBF16_SKIP_OUTPUT");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (skip_output && (std::strcmp(tensor->name, "output.weight") == 0 ||
+                        std::strcmp(tensor->name, "token_embd.weight") == 0)) {
+        return;
+    }
+    GGML_ASSERT((offset & 1) == 0 && (size & 1) == 0);
+    no_bf16_convert_inplace((char *) tensor->data + offset, size / sizeof(uint16_t), stream);
+    CUDA_CHECK(cudaGetLastError());
+    if (offset + size == ggml_nbytes(tensor)) {
+        tensor->type = GGML_TYPE_F16;
+    }
+}
+#else
+static void ggml_cuda_convert_bf16_weight_inplace_if_needed(
+        ggml_backend_buffer_t buffer, ggml_tensor * tensor, size_t offset, size_t size, int device, cudaStream_t stream) {
+    GGML_UNUSED_VARS(buffer, tensor, offset, size, device, stream);
+}
+#endif
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
     ggml_cuda_buffer_invalidate_pad(ctx, tensor);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ggml_cuda_convert_bf16_weight_inplace_if_needed(buffer, tensor, offset, size, ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -1226,6 +1271,11 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    if (stride_tensor == size) {
+        ggml_cuda_convert_bf16_weight_inplace_if_needed(buffer, tensor, offset, size * n_copies, ctx->device, cudaStreamPerThread);
+    } else if (n_copies > 0 && offset + (n_copies - 1) * stride_tensor + size == ggml_nbytes(tensor)) {
+        ggml_cuda_convert_bf16_weight_inplace_if_needed(buffer, tensor, 0, ggml_nbytes(tensor), ctx->device, cudaStreamPerThread);
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -1250,6 +1300,10 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+        for (size_t i = 0; i < n_tensors; i++) {
+            ggml_cuda_convert_bf16_weight_inplace_if_needed(buffer, tensors[i], offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
         return;
     }
 
@@ -1263,6 +1317,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             sizes[i],
             cudaMemcpyHostToDevice,
             cudaStreamPerThread));
+        ggml_cuda_convert_bf16_weight_inplace_if_needed(buffer, tensors[i], offsets[i], sizes[i], ctx->device, cudaStreamPerThread);
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -3180,6 +3235,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size, cuda_ctx->device, cuda_ctx->stream());
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -3200,6 +3256,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    if (stride_tensor == size) {
+        ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size * n_copies, cuda_ctx->device, cuda_ctx->stream());
+    } else if (n_copies > 0 && offset + (n_copies - 1) * stride_tensor + size == ggml_nbytes(tensor)) {
+        ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, 0, ggml_nbytes(tensor), cuda_ctx->device, cuda_ctx->stream());
+    }
 }
 
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
