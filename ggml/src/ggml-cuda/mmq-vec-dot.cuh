@@ -23,6 +23,54 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_0*VDR_Q4_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+            static_assert(VDR_Q4_0_Q8_1_MMQ == 4, "bad VDR_Q4_0_Q8_1_MMQ");
+            const int kyqs = QI8_1 * ((k01/2) / (QI8_1/2)) + (k01/2) % (QI8_1/2);
+            int sumi[nj][ni] = {};
+#pragma unroll
+            for (int nib = 0; nib < 2; ++nib) {
+                const int y_off = kyqs + nib * QI4_0;
+#pragma unroll
+                for (int l = 0; l < VDR_Q4_0_Q8_1_MMQ; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/QR4_0];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even((x_q[l]     >> (4*nib)) & 0x0F0F0F0F);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd ((x_q[l + 1] >> (4*nib)) & 0x0F0F0F0F);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + y_off];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                const float2 ds8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const float d4 = x_df[i*(MMQ_TILE_NE_K/QI4_0) + i/QI4_0 + k0/(QR4_0*QI4_0)];
+                    sum[j0/nwarps*ni + i0/warp_size] += d4 * (((float) sumi[j0/nwarps][i0/warp_size]) * ds8f.x - (8*VDR_Q4_0_Q8_1_MMQ/QI4_0) * ds8f.y);
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -54,6 +102,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                      x_df[i*(MMQ_TILE_NE_K/QI4_0) + i/QI4_0 + k0/(QR4_0*QI4_0)], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
         }
+        }
     }
 }
 
@@ -73,6 +122,55 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_1*VDR_Q4_1_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+            static_assert(VDR_Q4_1_Q8_1_MMQ == 4, "bad VDR_Q4_1_Q8_1_MMQ");
+            const int kyqs = QI8_1 * ((k01/2) / (QI8_1/2)) + (k01/2) % (QI8_1/2);
+            int sumi[nj][ni] = {};
+#pragma unroll
+            for (int nib = 0; nib < 2; ++nib) {
+                const int y_off = kyqs + nib * QI4_1;
+#pragma unroll
+                for (int l = 0; l < VDR_Q4_1_Q8_1_MMQ; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/QR4_1];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even((x_q[l]     >> (4*nib)) & 0x0F0F0F0F);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd ((x_q[l + 1] >> (4*nib)) & 0x0F0F0F0F);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + y_off];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                const half2 ds8 = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const half2 dm4 = x_dm[i*(MMQ_TILE_NE_K/QI4_1) + i/QI4_1 + k0/(QR4_1*QI4_1)];
+                    const float2 tmp = __half22float2(__hmul2(dm4, ds8));
+                    sum[j0/nwarps*ni + i0/warp_size] += ((float) sumi[j0/nwarps][i0/warp_size]) * tmp.x + tmp.y / (QI8_1 / (VDR_Q4_1_Q8_1_MMQ * QR4_1));
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -103,6 +201,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     (&x_qs[i*(MMQ_TILE_NE_K + 1) + k0/QR4_1], u,
                      x_dm[i*(MMQ_TILE_NE_K/QI4_1) + i/QI4_1 + k0/(QR4_1*QI4_1)], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -357,6 +456,49 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+            int sumi_a[nj][ni] = {};
+#pragma unroll
+            for (int l = 0; l < QR5_1*VDR_Q5_1_Q8_1_MMQ; l += 2) {
+                no_dp4a_even ux0[ni];
+                no_dp4a_odd  ux1[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0];
+                    ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                    ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01];
+                    const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                    const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sumi_a[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_a[j0/nwarps][i0/warp_size]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int j0 = 0; j0 < J; j0 += nwarps) {
+                const int j = j0 + threadIdx.y;
+                const half2 ds8 = y_ds[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const half2 dm8 = x_dm[i*(MMQ_TILE_NE_K/QI5_1) + i/QI5_1 + k0/QI8_1];
+                    const float2 tmp = __half22float2(__hmul2(dm8, ds8));
+                    sum[j0/nwarps*ni + i0/warp_size] += ((float) sumi_a[j0/nwarps][i0/warp_size]) * tmp.x + tmp.y / (QI8_1 / (QR5_1*VDR_Q5_1_Q8_1_MMQ));
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -369,6 +511,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     (&x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0], &y_qs[j*MMQ_TILE_Y_K + k01],
                     x_dm[i*(MMQ_TILE_NE_K/QI5_1) + i/QI5_1 + k0/QI8_1], y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -518,6 +661,51 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+#pragma unroll
+            for (int sub = 0; sub < QI8_0; sub += QI8_0/2) {
+                int sumi_a[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_0/2; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + sub];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_a[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_a[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float y_d = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const float x_d = x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + k0/(QI8_0/2) + sub/(QI8_0/2)];
+                        sum[j0/nwarps*ni + i0/warp_size] += x_d * y_d * ((float) sumi_a[j0/nwarps][i0/warp_size]);
+                    }
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -532,6 +720,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     &x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + k0/(QI8_0/2)],
                     y_df[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -689,6 +878,73 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         y_df[j0/nwarps] = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
     }
+
+#if NV130
+    constexpr int ni = I / warp_size;
+    constexpr int nj = J / nwarps;
+    if constexpr (nj > 2) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int k01 = half * (MMQ_TILE_NE_K/2);
+            const int k0  = k00 + k01;
+            const int ns  = (half == 0) ? 2 : 1;
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                int sumi_d[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_1/2; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + sub*(QI8_1/2)];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub*(QI8_1/2)];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_d[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_d[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+                float2 dm2f[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    dm2f[i0/warp_size] = __half22float2(x_dm[i*(MMQ_TILE_NE_K + 1) + k0/4 + sub]);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float yd = (half == 0) ? y_df[j0/nwarps].x : y_df[j0/nwarps].y;
+                    if (sub/2 < ns) {
+                        const float2 s8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + (1 + k01/QI8_1 + sub/2)]);
+                        const float s8v = (sub & 1) ? s8f.y : s8f.x;
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sum[j0/nwarps*ni + i0/warp_size] += yd * (dm2f[i0/warp_size].x * ((float) sumi_d[j0/nwarps][i0/warp_size])) - dm2f[i0/warp_size].y * s8v;
+                        }
+                    } else {
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub*(QI8_1/2)];
+                        const float sumi_m = (float) no_dp4a_sum16_s8(y_q[0], y_q[1], y_q[2], y_q[3], 0);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sum[j0/nwarps*ni + i0/warp_size] += yd * (dm2f[i0/warp_size].x * ((float) sumi_d[j0/nwarps][i0/warp_size]) - dm2f[i0/warp_size].y * sumi_m);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif // NV130
 
 #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K/2; k01 += QR2_K*VDR_Q2_K_Q8_1_MMQ) {
@@ -947,6 +1203,56 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+#pragma unroll
+            for (int sub = 0; sub < QR3_K*VDR_Q3_K_Q8_1_MMQ; sub += QI8_1/2) {
+                int sumi_sc[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_1/2; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + sub];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_sc[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_sc[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+                float xd_sc[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const int sc = ((const int8_t *) (x_sc + i*(MMQ_TILE_NE_K/8) + i/8))[k0/4 + sub/(QI8_1/2)];
+                    xd_sc[i0/warp_size] = x_df[i] * ((float) sc);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float y_d = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sum[j0/nwarps*ni + i0/warp_size] += xd_sc[i0/warp_size] * y_d * ((float) sumi_sc[j0/nwarps][i0/warp_size]);
+                    }
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -961,6 +1267,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     &x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0], &y_qs[j*MMQ_TILE_Y_K + k01], scales,
                     x_df[i], y_df[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -982,6 +1289,59 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+#pragma unroll
+            for (int sub = 0; sub < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++sub) {
+                int sumi_d[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_1; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/2];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even((x_q[l]     >> (4*sub)) & 0x0F0F0F0F);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd ((x_q[l + 1] >> (4*sub)) & 0x0F0F0F0F);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub*QI8_1];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_d[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_d[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+                float xd_sc[ni];
+                float xm_m[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const uint8_t * sc_p = (const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/32] + 2*(k01/16);
+                    const float2 dm4f = __half22float2(x_dm[i]);
+                    xd_sc[i0/warp_size] = dm4f.x * ((float) sc_p[sub]);
+                    xm_m[i0/warp_size]  = dm4f.y * ((float) sc_p[8 + sub]);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float2 ds8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + sub]);
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sum[j0/nwarps*ni + i0/warp_size] += xd_sc[i0/warp_size] * ds8f.x * ((float) sumi_d[j0/nwarps][i0/warp_size]) - xm_m[i0/warp_size] * ds8f.y;
+                    }
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -996,6 +1356,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     &x_qs[i*(MMQ_TILE_NE_K + 1) + k0/2], &y_qs[j*MMQ_TILE_Y_K + k01], sc, sc+8,
                     x_dm[i], &y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -1017,6 +1378,59 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+#pragma unroll
+            for (int sub = 0; sub < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++sub) {
+                int sumi_d[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_1; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(QR5_K*MMQ_TILE_NE_K + 1) + k0 + sub*QI8_1];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + sub*QI8_1];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_d[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_d[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+                float xd_sc[ni];
+                float xm_m[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const uint8_t * sc_p = ((const uint8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k00/32]) + 2*(k01/16);
+                    const float2 dm5f = __half22float2(x_dm[i]);
+                    xd_sc[i0/warp_size] = dm5f.x * ((float) sc_p[sub]);
+                    xm_m[i0/warp_size]  = dm5f.y * ((float) sc_p[8 + sub]);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float2 ds8f = __half22float2(y_ds[j*MMQ_TILE_Y_K + k01/QI8_1 + sub]);
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sum[j0/nwarps*ni + i0/warp_size] += xd_sc[i0/warp_size] * ds8f.x * ((float) sumi_d[j0/nwarps][i0/warp_size]) - xm_m[i0/warp_size] * ds8f.y;
+                    }
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -1031,6 +1445,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     &x_qs[i*(QR5_K*MMQ_TILE_NE_K + 1) + k0], &y_qs[j*MMQ_TILE_Y_K + k01], sc, sc+8,
                     x_dm[i], &y_ds[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }
@@ -1052,6 +1467,56 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
 
+#if NV130
+        constexpr int ni = I / warp_size;
+        constexpr int nj = J / nwarps;
+        if constexpr (nj > 1) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                int sumi_d[nj][ni] = {};
+#pragma unroll
+                for (int l = 0; l < QI8_1/2; l += 2) {
+                    no_dp4a_even ux0[ni];
+                    no_dp4a_odd  ux1[ni];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        const int i = i0 + threadIdx.x;
+                        const int * x_q = &x_qs[i*(QR6_K*MMQ_TILE_NE_K + 1) + k0 + s*(QI8_1/2)];
+                        ux0[i0/warp_size] = no_dp4a_unpack_even(x_q[l]);
+                        ux1[i0/warp_size] = no_dp4a_unpack_odd (x_q[l + 1]);
+                    }
+#pragma unroll
+                    for (int j0 = 0; j0 < J; j0 += nwarps) {
+                        const int j = j0 + threadIdx.y;
+                        const int * y_q = &y_qs[j*MMQ_TILE_Y_K + k01 + s*(QI8_1/2)];
+                        const no_dp4a_even uy0 = no_dp4a_unpack_even(y_q[l]);
+                        const no_dp4a_odd  uy1 = no_dp4a_unpack_odd (y_q[l + 1]);
+#pragma unroll
+                        for (int i0 = 0; i0 < I; i0 += warp_size) {
+                            sumi_d[j0/nwarps][i0/warp_size] = no_dp4a_gemm(ux0[i0/warp_size], uy0, ux1[i0/warp_size], uy1, sumi_d[j0/nwarps][i0/warp_size]);
+                        }
+                    }
+                }
+                float xd_sc[ni];
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    const int sc_val = ((const int8_t *) &x_sc[i * (MMQ_TILE_NE_K/8) + i/8 + k0/16])[s];
+                    xd_sc[i0/warp_size] = x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K] * ((float) sc_val);
+                }
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += nwarps) {
+                    const int j = j0 + threadIdx.y;
+                    const float y_d = y_df[j*MMQ_TILE_Y_K + k01/QI8_1 + s/2];
+#pragma unroll
+                    for (int i0 = 0; i0 < I; i0 += warp_size) {
+                        sum[j0/nwarps*ni + i0/warp_size] += xd_sc[i0/warp_size] * y_d * ((float) sumi_d[j0/nwarps][i0/warp_size]);
+                    }
+                }
+            }
+        } else
+#endif // NV130
+        {
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
             const int j = j0 + threadIdx.y;
@@ -1066,6 +1531,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                     &x_qs[i*(QR6_K*MMQ_TILE_NE_K + 1) + k0], &y_qs[j*MMQ_TILE_Y_K + k01], sc,
                     x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K], &y_df[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
+        }
         }
     }
 }

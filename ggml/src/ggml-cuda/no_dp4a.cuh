@@ -1,13 +1,13 @@
 // MIT
 // Copyright (c) 2026 ElohimElElyon
 //
-// 8-bit dot-product primitives via PTX vmad + prmt for GP100 (sm_60)
+// 8-bit dot-product primitives via PTX vmad + xmad + prmt for GP100 (sm_60)
 // without native dp4a hardware:
 //   no_dp4a_unpack      : pre-unpack int8x4 into no_dp4a_vec (unused lanes DCE)
 //   no_dp4a_unpack_even : 2-reg unpack {lo, hi} for even word in 3:1 GEMM (saves live regs)
 //   no_dp4a_unpack_odd  : 2-reg unpack {raw, hi} for odd word in 3:1 GEMM / GEMV
 //   no_dp4a_gemv        : 1 PRMT/word (2x VMAD.S8 + 2x VMAD.S16) for GEMV / decode
-//   no_dp4a_gemm        : 3:1 pipe-balanced (6x VMAD.S16 + 2x VMAD.S8) for GEMM
+//   no_dp4a_gemm        : 3:1 pipe-balanced (6x XMAD.S16 + 2x VMAD.S8) for GEMM
 //   no_dp4a_sum4_u8     : 1-instruction VABSDIFF4 unsigned 4-byte sum
 //   no_dp4a_sum4_s8_acc : 1-instruction VABSDIFF4.S8 biased signed 4-byte accumulate (+512 bias)
 //   no_dp4a_sum8_s8     : signed 8-byte horizontal sum (2x VABSDIFF4 - 1024)
@@ -44,6 +44,20 @@ __device__ __forceinline__ int vmad_s16(int a, int b, int c) {
     int r;
     if constexpr (H == 0) asm("vmad.s32.s32.s32 %0, %1.h0, %2.h0, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
     else                  asm("vmad.s32.s32.s32 %0, %1.h1, %2.h1, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    return r;
+}
+
+template <int H>
+__device__ __forceinline__ int xmad_s16(int a, int b, int c) {
+    static_assert(H == 0 || H == 1, "xmad_s16 supports halfword lanes 0 and 1 only");
+    int r;
+    if constexpr (H == 0) {
+        asm("{\n\t.reg .s16 a0, a1, b0, b1;\n\tmov.b32 {a0, a1}, %1;\n\tmov.b32 {b0, b1}, %2;\n\tmad.wide.s16 %0, a0, b0, %3;\n\t}"
+            : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    } else {
+        asm("{\n\t.reg .s16 a0, a1, b0, b1;\n\tmov.b32 {a0, a1}, %1;\n\tmov.b32 {b0, b1}, %2;\n\tmad.wide.s16 %0, a1, b1, %3;\n\t}"
+            : "=r"(r) : "r"(a), "r"(b), "r"(c));
+    }
     return r;
 }
 
@@ -114,14 +128,14 @@ __device__ __forceinline__ int no_dp4a_gemv(int a0, int b0, int a1, int b1, int 
 __device__ __forceinline__ int no_dp4a_gemm(no_dp4a_even a0, no_dp4a_even b0,
                                             no_dp4a_odd  a1, no_dp4a_odd  b1,
                                             int c = 0) {
-    c = no_dp4a_detail::vmad_s16<0>(a0.lo, b0.lo, c);
-    c = no_dp4a_detail::vmad_s16<1>(a0.lo, b0.lo, c);
+    c = no_dp4a_detail::xmad_s16<0>(a0.lo, b0.lo, c);
+    c = no_dp4a_detail::xmad_s16<1>(a0.lo, b0.lo, c);
     c = no_dp4a_detail::vmad_s8s8<0>(a1.raw, b1.raw, c);
-    c = no_dp4a_detail::vmad_s16<0>(a0.hi, b0.hi, c);
-    c = no_dp4a_detail::vmad_s16<1>(a0.hi, b0.hi, c);
+    c = no_dp4a_detail::xmad_s16<0>(a0.hi, b0.hi, c);
+    c = no_dp4a_detail::xmad_s16<1>(a0.hi, b0.hi, c);
     c = no_dp4a_detail::vmad_s8s8<1>(a1.raw, b1.raw, c);
-    c = no_dp4a_detail::vmad_s16<0>(a1.hi, b1.hi, c);
-    c = no_dp4a_detail::vmad_s16<1>(a1.hi, b1.hi, c);
+    c = no_dp4a_detail::xmad_s16<0>(a1.hi, b1.hi, c);
+    c = no_dp4a_detail::xmad_s16<1>(a1.hi, b1.hi, c);
     return c;
 }
 
