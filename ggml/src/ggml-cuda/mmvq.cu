@@ -1687,12 +1687,50 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    const size_t  nbytes_q8_1 = (size_t) (ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
+    char * src1_q8_1_ptr = nullptr;
     {
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        const int64_t n_rows = ne11 * ne12 * ne13;
+        const bool can_cache = ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
+                               ggml_is_contiguous(src1) && nbytes_q8_1 <= ctx.Q8_1_CACHE_SLOT_BYTES;
+        bool cache_hit = false;
+        if (can_cache) {
+            int lru = 0;
+            for (int s = 0; s < ctx.Q8_1_CACHE_SLOTS; ++s) {
+                auto & slot = ctx.q8_1_cache[s];
+                if (slot.src_data == src1->data && slot.src_type == src1->type &&
+                        slot.ne10 == ne10 && slot.n_rows == n_rows) {
+                    slot.tick = ++ctx.q8_1_cache_tick;
+                    src1_q8_1_ptr = ctx.q8_1_cache_buf + (size_t) s * ctx.Q8_1_CACHE_SLOT_BYTES;
+                    cache_hit = true;
+                    break;
+                }
+                if (slot.src_data == nullptr ||
+                        (ctx.q8_1_cache[lru].src_data != nullptr && slot.tick < ctx.q8_1_cache[lru].tick)) {
+                    lru = s;
+                }
+            }
+            if (!cache_hit) {
+                src1_q8_1_ptr = ctx.q8_1_cache_buf + (size_t) lru * ctx.Q8_1_CACHE_SLOT_BYTES;
+                auto & slot = ctx.q8_1_cache[lru];
+                slot.src_data   = src1->data;
+                slot.src_nbytes = ggml_nbytes(src1);
+                slot.src_type   = src1->type;
+                slot.ne10       = ne10;
+                slot.n_rows     = n_rows;
+                slot.tick       = ++ctx.q8_1_cache_tick;
+            }
+        } else {
+            src1_q8_1_pool.alloc(nbytes_q8_1);
+            src1_q8_1_ptr = src1_q8_1_pool.get();
+        }
+        if (!cache_hit) {
+            const int64_t s11 = src1->nb[1] / ts_src1;
+            const int64_t s12 = src1->nb[2] / ts_src1;
+            const int64_t s13 = src1->nb[3] / ts_src1;
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1750,7 +1788,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream, x_padded);

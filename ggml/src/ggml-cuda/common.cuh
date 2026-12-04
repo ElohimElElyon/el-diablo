@@ -1479,6 +1479,45 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * fp4_packed_node = nullptr;
     const void        * fp4_packed_data = nullptr;
 
+    // 2-slot LRU cache for MMVQ quantized src1 (Q8_1) across shared-input projections.
+    static constexpr int    Q8_1_CACHE_SLOTS      = 2;
+    static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 256 * 1024;
+    struct q8_1_cache_slot {
+        const void * src_data   = nullptr;
+        size_t       src_nbytes = 0;
+        ggml_type    src_type   = GGML_TYPE_COUNT;
+        int64_t      ne10       = 0;
+        int64_t      n_rows     = 0;
+        uint64_t     tick       = 0;
+    };
+    char *          q8_1_cache_buf = nullptr;
+    q8_1_cache_slot q8_1_cache[Q8_1_CACHE_SLOTS];
+    uint64_t        q8_1_cache_tick = 0;
+
+    void q8_1_cache_clear() {
+        for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
+            q8_1_cache[s].src_data = nullptr;
+        }
+    }
+
+    void q8_1_cache_invalidate_tensor(const ggml_tensor * t) {
+        if (q8_1_cache_buf == nullptr || t == nullptr || t->data == nullptr) {
+            return;
+        }
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+        const uintptr_t b1 = b0 + ggml_nbytes(base);
+        for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
+            if (q8_1_cache[s].src_data != nullptr) {
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(q8_1_cache[s].src_data);
+                const uintptr_t a1 = a0 + q8_1_cache[s].src_nbytes;
+                if (a0 < b1 && b0 < a1) {
+                    q8_1_cache[s].src_data = nullptr;
+                }
+            }
+        }
+    }
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
