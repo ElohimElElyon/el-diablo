@@ -31,6 +31,7 @@
 #include <unordered_set>
 #include "ggml-cuda/nv130-fp4.cuh"
 #include "ggml-cuda/nv130-fp8.cuh"
+#include "ggml-cuda/nv130-norm-fp4.cuh"
 #include "ggml-cuda/nv130-q-hfma2.cuh"
 #include "ggml-cuda/nv-pad.cuh"
 #include "ggml-cuda/fusion.cuh"
@@ -1070,8 +1071,21 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+// Per-device write epoch bumped on buffer-level VRAM writes/clears/frees so q8_1_cache
+// can safely survive intra-step AllReduce subgraph splits without serving stale data.
+static std::atomic<uint64_t> g_cuda_dev_write_epoch[GGML_CUDA_MAX_DEVICES];
+static std::mutex            g_cuda_q8c_epoch_mutex;
+static std::unordered_map<const ggml_backend_cuda_context *, uint64_t> g_cuda_q8c_ctx_epoch;
+
+static inline void ggml_cuda_bump_dev_write_epoch(int device) {
+    if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        g_cuda_dev_write_epoch[device].fetch_add(1, std::memory_order_release);
+    }
+}
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_bump_dev_write_epoch(ctx->device);
     delete ctx;
 }
 
@@ -1098,6 +1112,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
 
         if (padded_size > original_size) {
+            ggml_cuda_bump_dev_write_epoch(ctx->device);
             ggml_cuda_set_device(ctx->device);
             CUDA_CHECK(cudaMemsetAsync((char *)tensor->data + original_size, 0, padded_size - original_size, cudaStreamPerThread));
             CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1110,6 +1125,7 @@ static void ggml_cuda_buffer_invalidate_pad(ggml_backend_cuda_buffer_context * c
     if (ctx == nullptr || tensor == nullptr) {
         return;
     }
+    ggml_cuda_bump_dev_write_epoch(ctx->device);
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
     std::lock_guard<std::mutex> lock(ctx->pad_mutex);
     ctx->inplace_padded.erase(base->data);
@@ -1440,6 +1456,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_bump_dev_write_epoch(ctx->device);
     {
         std::lock_guard<std::mutex> lock(ctx->pad_mutex);
         ctx->inplace_padded.clear();
@@ -1957,7 +1974,14 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
         return false;
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
-    return comm_ctx->try_allreduce(comm_ctx, tensors);
+    const bool ok = comm_ctx->try_allreduce(comm_ctx, tensors);
+    if (ok) {
+        for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[i]->context);
+            cuda_ctx->q8_1_cache_invalidate_tensor(tensors[i]);
+        }
+    }
+    return ok;
 }
 
 // host buffer type
@@ -3224,6 +3248,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     return true;
 }
 
+void ggml_cuda_eval_mul_mat_node(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(dst != nullptr && dst->op == GGML_OP_MUL_MAT);
+    const bool ok = ggml_cuda_compute_forward(ctx, dst);
+    GGML_ASSERT(ok);
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 // backend
@@ -3237,6 +3267,10 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    {
+        std::lock_guard<std::mutex> lock(g_cuda_q8c_epoch_mutex);
+        g_cuda_q8c_ctx_epoch.erase(cuda_ctx);
+    }
     delete cuda_ctx;
     delete backend;
 }
@@ -3247,6 +3281,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    cuda_ctx->q8_1_cache_invalidate_tensor(tensor);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
     ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size, cuda_ctx->device, cuda_ctx->stream());
 }
@@ -3267,6 +3302,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    cuda_ctx->q8_1_cache_invalidate_tensor(tensor);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
     if (stride_tensor == size) {
@@ -3351,6 +3387,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
     }
+    cuda_ctx_dst->q8_1_cache_invalidate_tensor(dst);
     return true;
 }
 
@@ -3553,9 +3590,20 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #endif // USE_CUDA_GRAPH
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    static const bool opt_q8_cache_keep = nv_opt_global() && nv_env_enabled("NV_OPT_Q8_CACHE_KEEP");
     cuda_ctx->fp4_packed_node = nullptr;
     cuda_ctx->fp4_packed_data = nullptr;
-    cuda_ctx->q8_1_cache_clear();
+    if (!opt_q8_cache_keep || use_cuda_graph) {
+        cuda_ctx->q8_1_cache_clear();
+    } else {
+        const uint64_t dev_epoch = g_cuda_dev_write_epoch[cuda_ctx->device].load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(g_cuda_q8c_epoch_mutex);
+        auto & seen = g_cuda_q8c_ctx_epoch[cuda_ctx];
+        if (seen != dev_epoch) {
+            cuda_ctx->q8_1_cache_clear();
+            seen = dev_epoch;
+        }
+    }
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -3714,12 +3762,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                const uint64_t q8c_tick_before = cuda_ctx->q8_1_cache_tick;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
-                    for (int k = i; k <= i + nodes_to_skip; ++k) {
-                        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
-                            cuda_ctx->q8_1_cache_invalidate_tensor(cgraph->nodes[k]);
+                    const ggml_op last_op = cgraph->nodes[i + nodes_to_skip]->op;
+                    const bool keep_last_q8c = cuda_ctx->q8_1_cache_tick != q8c_tick_before &&
+                        (((node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY || node->op == GGML_OP_ADD ||
+                           node->op == GGML_OP_SCALE || node->op == GGML_OP_DSV4_HC_POST) &&
+                            last_op == GGML_OP_MUL) ||
+                         (node->op == GGML_OP_SCALE && last_op == GGML_OP_UNARY) ||
+                         (node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE));
+                    if (!keep_last_q8c) {
+                        for (int k = i; k <= i + nodes_to_skip; ++k) {
+                            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
+                                cuda_ctx->q8_1_cache_invalidate_tensor(cgraph->nodes[k]);
+                            }
                         }
                     }
 #ifdef GGML_CUDA_DEBUG
@@ -3748,12 +3806,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                const bool fused_act_q8 =
+                    ((node->op == GGML_OP_GLU || node->op == GGML_OP_UNARY) &&
+                        ggml_cuda_try_act_fused_q8_1(*cuda_ctx, cgraph, i)) ||
+                    (node->op == GGML_OP_DSV4_HC_PRE &&
+                        ggml_cuda_try_dsv4_hc_pre_fused_q8_1(*cuda_ctx, cgraph, i));
+                bool ok = fused_act_q8 || ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
-                cuda_ctx->q8_1_cache_invalidate_tensor(node);
+                if (!fused_act_q8) {
+                    cuda_ctx->q8_1_cache_invalidate_tensor(node);
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -3786,6 +3851,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
+        cuda_ctx->q8_1_cache_clear();
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;

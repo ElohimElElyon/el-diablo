@@ -518,6 +518,196 @@ static int ggml_cuda_try_gdn_cache_fusion(
     return skip;
 }
 
+// Match alpha-gate (ADD(alpha, dt) -> SOFTPLUS -> MUL(..., a)) + beta (SIGMOID(beta))
+// immediately preceding GATED_DELTA_NET (+ optional state cache cpy) for NV130 N=1.
+static int ggml_cuda_try_gdn_gate_fusion(
+        ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (!nv_opt_gdn() || !nv_is_130(ggml_cuda_info().devices[ctx.device].cc)) {
+        return 0;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (first->op != GGML_OP_ADD &&
+            !(first->op == GGML_OP_UNARY && ggml_get_unary_op(first) == GGML_UNARY_OP_SIGMOID)) {
+        return 0;
+    }
+
+    int gdn_idx = -1;
+    int idx_add = -1, idx_sp = -1, idx_mul = -1, idx_sig = -1, idx_mm = -1;
+    const int scan_end = std::min(i + 16, cgraph->n_nodes);
+    for (int k = i; k < scan_end; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (n->op == GGML_OP_GATED_DELTA_NET) {
+            gdn_idx = k;
+            break;
+        }
+        if (n->op == GGML_OP_ADD && idx_add < 0) {
+            idx_add = k;
+        } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SOFTPLUS && idx_sp < 0) {
+            idx_sp = k;
+        } else if (n->op == GGML_OP_MUL && idx_mul < 0) {
+            idx_mul = k;
+        } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID && idx_sig < 0) {
+            idx_sig = k;
+        } else if (n->op == GGML_OP_MUL_MAT && idx_mm < 0 && idx_add >= 0 && idx_sig < 0) {
+            idx_mm = k;
+        } else {
+            return 0;
+        }
+    }
+    if (gdn_idx < 0 || idx_add < 0 || idx_sp < 0 || idx_mul < 0 || idx_sig < 0) {
+        return 0;
+    }
+
+    ggml_tensor * gdn            = cgraph->nodes[gdn_idx];
+    const ggml_tensor * g_add    = cgraph->nodes[idx_add];
+    const ggml_tensor * g_sp     = cgraph->nodes[idx_sp];
+    const ggml_tensor * g_mul    = cgraph->nodes[idx_mul];
+    const ggml_tensor * beta_sig = cgraph->nodes[idx_sig];
+    ggml_tensor * beta_mm        = (idx_mm >= 0) ? cgraph->nodes[idx_mm] : nullptr;
+
+    if (beta_mm != nullptr) {
+        if ((beta_mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (beta_mm->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return 0;
+        }
+        // beta_mm must be independent of nodes in [i .. idx_mm - 1]
+        for (int k = i; k < idx_mm; ++k) {
+            if (beta_mm->src[0] == cgraph->nodes[k] || beta_mm->src[1] == cgraph->nodes[k]) {
+                return 0;
+            }
+        }
+    }
+
+    if (g_sp->src[0] != g_add) {
+        return 0;
+    }
+    const ggml_tensor * ssm_a = nullptr;
+    if (g_mul->src[0] == g_sp && g_mul->src[1] != g_sp) {
+        ssm_a = g_mul->src[1];
+    } else if (g_mul->src[1] == g_sp && g_mul->src[0] != g_sp) {
+        ssm_a = g_mul->src[0];
+    } else {
+        return 0;
+    }
+
+    auto unwrap_single_view = [](const ggml_tensor * t, const ggml_tensor * target) -> const ggml_tensor * {
+        if (t == target) return nullptr;
+        if ((t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] == target) return t;
+        return reinterpret_cast<const ggml_tensor *>(1);
+    };
+    const ggml_tensor * g_rs = unwrap_single_view(gdn->src[3], g_mul);
+    const ggml_tensor * b_rs = unwrap_single_view(gdn->src[4], beta_sig);
+    if (g_rs == reinterpret_cast<const ggml_tensor *>(1) || b_rs == reinterpret_cast<const ggml_tensor *>(1)) {
+        return 0;
+    }
+
+    int sub_idxs[8];
+    enum ggml_op sub_ops[8];
+    int sub_n = 0;
+    for (int k = i; k <= gdn_idx; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (k == idx_add || k == idx_sp || k == idx_mul || k == idx_sig || k == gdn_idx ||
+                (g_rs != nullptr && n == g_rs) || (b_rs != nullptr && n == b_rs)) {
+            sub_idxs[sub_n] = k;
+            sub_ops[sub_n]  = n->op;
+            ++sub_n;
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, &gdn_idx, 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * src_v = gdn->src[2];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs   = src_v->ne[3];
+    if (n_tokens != 1 || H <= 0 || n_seqs <= 0) {
+        return 0;
+    }
+    if (g_add->type != GGML_TYPE_F32 || g_sp->type != GGML_TYPE_F32 ||
+            g_mul->type != GGML_TYPE_F32 || beta_sig->type != GGML_TYPE_F32 ||
+            ssm_a->type != GGML_TYPE_F32 || ssm_a->ne[0] != H ||
+            ssm_a->ne[1] != 1 || ssm_a->ne[2] != 1 || ssm_a->ne[3] != 1 ||
+            ssm_a->nb[0] != sizeof(float)) {
+        return 0;
+    }
+
+    const ggml_tensor * a0 = g_add->src[0];
+    const ggml_tensor * a1 = g_add->src[1];
+    if (a0->type != GGML_TYPE_F32 || a1->type != GGML_TYPE_F32 ||
+            a0->ne[0] != H || a1->ne[0] != H || a0->nb[0] != sizeof(float) || a1->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    const ggml_tensor * alpha_raw = nullptr;
+    const ggml_tensor * ssm_dt    = nullptr;
+    if (a1->ne[1] == 1 && a1->ne[2] == 1 && a1->ne[3] == 1 &&
+            a0->ne[1] == n_tokens && a0->ne[2] == n_seqs && a0->ne[3] == 1) {
+        alpha_raw = a0;
+        ssm_dt    = a1;
+    } else if (a0->ne[1] == 1 && a0->ne[2] == 1 && a0->ne[3] == 1 &&
+            a1->ne[1] == n_tokens && a1->ne[2] == n_seqs && a1->ne[3] == 1) {
+        alpha_raw = a1;
+        ssm_dt    = a0;
+    } else {
+        return 0;
+    }
+
+    const ggml_tensor * beta_raw = beta_sig->src[0];
+    if (beta_raw->type != GGML_TYPE_F32 || beta_raw->ne[0] != 1 || beta_raw->ne[1] != H ||
+            beta_raw->ne[2] != n_tokens || beta_raw->ne[3] != n_seqs || beta_raw->nb[0] != sizeof(float)) {
+        return 0;
+    }
+
+    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
+    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, fused_state_cpy);
+    const ggml_cuda_gated_delta_net_fused_cache * cache_ptr = (cache_skip > 0) ? &fused_state_cpy : nullptr;
+
+    if (!ggml_cuda_gdn_can_fuse_gates_n1_sm60(ctx, gdn, cache_ptr)) {
+        return 0;
+    }
+
+    auto ptr_overlaps = [](const void * p0, size_t n0, const void * p1, size_t n1) {
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(p0);
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(p1);
+        return a0 < b0 + n1 && b0 < a0 + n0;
+    };
+    const size_t gdn_bytes = ggml_nbytes(gdn);
+    const size_t st_bytes  = cache_ptr ? (size_t) (128 * 128 * H * n_seqs * sizeof(float)) : 0;
+    const ggml_tensor * raw_ins[4] = { alpha_raw, ssm_dt, ssm_a, beta_raw };
+    for (int r = 0; r < 4; ++r) {
+        const size_t rb = ggml_nbytes(raw_ins[r]);
+        if (ptr_overlaps(raw_ins[r]->data, rb, gdn->data, gdn_bytes)) {
+            return 0;
+        }
+        if (cache_ptr && ptr_overlaps(raw_ins[r]->data, rb, cache_ptr->data, st_bytes)) {
+            return 0;
+        }
+        if (beta_mm != nullptr && r < 3 && ptr_overlaps(raw_ins[r]->data, rb, beta_mm->data, ggml_nbytes(beta_mm))) {
+            return 0;
+        }
+    }
+
+    if (beta_mm != nullptr) {
+        ggml_cuda_eval_mul_mat_node(ctx, beta_mm);
+        ctx.q8_1_cache_invalidate_tensor(beta_mm);
+    }
+
+    ggml_cuda_gdn_gate_fusion gf{};
+    gf.alpha_raw = (const float *) alpha_raw->data;
+    gf.ssm_dt    = (const float *) ssm_dt->data;
+    gf.ssm_a     = (const float *) ssm_a->data;
+    gf.beta_raw  = (const float *) beta_raw->data;
+    gf.sa_h      = (int64_t) (alpha_raw->nb[0] / sizeof(float));
+    gf.sa_s      = (int64_t) (alpha_raw->nb[2] / sizeof(float));
+    gf.sb_h      = (int64_t) (beta_raw->nb[1]  / sizeof(float));
+    gf.sb_s      = (int64_t) (beta_raw->nb[3]  / sizeof(float));
+
+    ggml_cuda_op_gated_delta_net_fused_gates(ctx, gdn, cache_ptr, gf);
+    return (gdn_idx - i) + cache_skip;
+}
+
 // match ssm_scan + the strided cpy that scatters its state snapshots into the cache, so the kernel writes them and skips the cpy
 static int ggml_cuda_try_ssm_scan_cache_fusion(
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_ssm_scan_fused_cache & fused_state_cpy) {
@@ -2021,6 +2211,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // alpha/beta gate prep + gated_delta_net (+ optional state cache cpy) on NV130 N=1
+    if (node->op == GGML_OP_ADD || (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) {
+        if (const int skip = ggml_cuda_try_gdn_gate_fusion(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
@@ -2180,6 +2377,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x) {
             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
             return 4;
+        }
+    }
+
+    // Fused MoE shared-expert tail: [UNARY(SIGMOID) [1,N]] -> MUL([M,N], [1,N]) -> ADD([M,N], [M,N])
+    if (node->op == GGML_OP_UNARY || node->op == GGML_OP_MUL) {
+        if (const int skip = ggml_cuda_try_shexp_tail_fused(*cuda_ctx, cgraph, i)) {
+            return skip;
         }
     }
 
@@ -2453,6 +2657,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 0;
     }
 
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int skip = ggml_cuda_try_hc_up_pre_q8_1(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
     // mul_mat + add
     for (ggml_op op : { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID }) {
         const ggml_op bias_op = op == GGML_OP_MUL_MAT ? GGML_OP_ADD : GGML_OP_ADD_ID;
@@ -2534,13 +2745,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes &&
+        ggml_can_fuse_subgraph(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2 })) {
+        if (ggml_cuda_try_add_rms_norm_fused_pack(*cuda_ctx, cgraph, i)) {
+            return 2;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        if (!ggml_cuda_try_rms_norm_fused_fp4_pack(*cuda_ctx, cgraph, i)) {
+        if (!ggml_cuda_try_rms_norm_fused_fp4_pack(*cuda_ctx, cgraph, i) &&
+            !ggml_cuda_try_rms_norm_fused_q8_1(*cuda_ctx, cgraph, i)) {
             ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
         return 1;
@@ -2564,7 +2783,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_try_unary_mul_fused_fp4_pack(*cuda_ctx, cgraph, i) &&
+            !ggml_cuda_try_unary_mul_fused_q8_1(*cuda_ctx, cgraph, i)) {
+            ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
     }
 
@@ -2573,9 +2795,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY || node->op == GGML_OP_DSV4_HC_POST) {
+        const int skip = ggml_cuda_try_hc_post_rms_norm_mul_q8_1(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
+    }
+
+    if (node->op == GGML_OP_SCALE) {
+        const int skip = ggml_cuda_try_scale_silu_fused_q8_1(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
@@ -2663,6 +2899,117 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + 1);
             i += 1;
             continue;
+        }
+
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i]->ne[0] == 1 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_MUL &&
+                (cgraph->nodes[i]->src[0]->ne[0] == 1 || cgraph->nodes[i]->src[1]->ne[0] == 1) &&
+                cgraph->nodes[i + 1]->op == GGML_OP_ADD) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
+        }
+
+        // Cluster alpha-gate (ADD->SOFTPLUS->MUL) and beta (SIGMOID) prep ops right before GATED_DELTA_NET
+        // by hoisting an intervening independent beta MUL_MAT earlier, and add alloc deps through GDN.
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_tensor * gdn = cgraph->nodes[i];
+            auto unwrap_v = [](ggml_tensor * t) -> ggml_tensor * {
+                return (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) ? t->src[0] : t;
+            };
+            ggml_tensor * g_mul = unwrap_v(gdn->src[3]);
+            ggml_tensor * b_sig = unwrap_v(gdn->src[4]);
+            if (g_mul && g_mul->op == GGML_OP_MUL && b_sig && b_sig->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(b_sig) == GGML_UNARY_OP_SIGMOID) {
+                ggml_tensor * g_sp = (g_mul->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(g_mul->src[0]) == GGML_UNARY_OP_SOFTPLUS)
+                    ? g_mul->src[0]
+                    : ((g_mul->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(g_mul->src[1]) == GGML_UNARY_OP_SOFTPLUS) ? g_mul->src[1] : nullptr);
+                ggml_tensor * g_add = (g_sp && g_sp->src[0]->op == GGML_OP_ADD) ? g_sp->src[0] : nullptr;
+                if (g_add) {
+                    int idx_add = -1, idx_sp = -1, idx_mul = -1, idx_sig = -1;
+                    const int lo = std::max(0, i - 24);
+                    for (int k = lo; k < i; ++k) {
+                        if (cgraph->nodes[k] == g_add) idx_add = k;
+                        else if (cgraph->nodes[k] == g_sp)  idx_sp  = k;
+                        else if (cgraph->nodes[k] == g_mul) idx_mul = k;
+                        else if (cgraph->nodes[k] == b_sig) idx_sig = k;
+                    }
+                    if (idx_add >= 0 && idx_sp >= 0 && idx_mul >= 0 && idx_sig >= 0) {
+                        int first_idx = std::min(idx_add, idx_sig);
+                        int extra_mm = -1;
+                        bool can_cluster = true;
+                        for (int k = first_idx; k < i; ++k) {
+                            ggml_tensor * n = cgraph->nodes[k];
+                            if (ggml_cuda_is_view_or_noop(n) || k == idx_add || k == idx_sp || k == idx_mul || k == idx_sig) {
+                                continue;
+                            }
+                            if (n->op == GGML_OP_MUL_MAT && extra_mm < 0 && k > idx_add && k < idx_sig) {
+                                extra_mm = k;
+                            } else {
+                                can_cluster = false;
+                                break;
+                            }
+                        }
+                        if (can_cluster) {
+                            ggml_tensor * a0 = g_add->src[0];
+                            ggml_tensor * a1 = g_add->src[1];
+                            ggml_tensor * b0 = b_sig->src[0];
+                            if (a0) params->add_alloc_dep(params->user_data, a0, gdn);
+                            if (a1) params->add_alloc_dep(params->user_data, a1, gdn);
+                            if (b0) params->add_alloc_dep(params->user_data, b0, gdn);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pack C Phase 1A: [SCALE ->] [SIGMOID -> SCALE ->] DSV4_HC_POST -> RMS_NORM -> MUL.
+        // Keep activation inputs alive through MUL so mul_node cannot alias them.
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_POST && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i]->src[3] == nullptr && cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            ggml_tensor * post = cgraph->nodes[i];
+            ggml_tensor * mul  = cgraph->nodes[i + 2];
+            ggml_tensor * pin  = post->src[2];
+            if (pin && pin->op == GGML_OP_SCALE && pin->src[0] &&
+                    pin->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(pin->src[0]) == GGML_UNARY_OP_SIGMOID) {
+                pin = pin->src[0]->src[0];
+                if (pin && pin->op == GGML_OP_SCALE && pin->src[0]) {
+                    pin = pin->src[0];
+                }
+            }
+            if (post->src[0]) params->add_alloc_dep(params->user_data, post->src[0], mul);
+            if (post->src[1]) params->add_alloc_dep(params->user_data, post->src[1], mul);
+            if (pin)          params->add_alloc_dep(params->user_data, pin, mul);
+            params->add_alloc_dep(params->user_data, post, mul);
+        }
+
+        // Pack C Phase 1B: MUL_MAT(w_up, lo) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE.
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
+                cgraph->nodes[i]->src[0]->ne[0] == 256 && cgraph->nodes[i]->src[1]->ne[1] == 1) {
+            const int max_look = std::min(i + 5, cgraph->n_nodes - 1);
+            for (int k = i + 1; k <= max_look; ++k) {
+                const ggml_op op = cgraph->nodes[k]->op;
+                if (op == GGML_OP_DSV4_HC_PRE) {
+                    ggml_tensor * pre = cgraph->nodes[k];
+                    if (cgraph->nodes[i]->src[1]) {
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], pre);
+                    }
+                    break;
+                }
+                if (op != GGML_OP_RESHAPE && op != GGML_OP_VIEW && op != GGML_OP_NONE) {
+                    break;
+                }
+            }
         }
 
         ggml_cuda_moe_weighted_reduction_match match;

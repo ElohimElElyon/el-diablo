@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "nv-pad.cuh"
+#include "nv130-norm-fp4.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1758,7 +1759,9 @@ void ggml_cuda_mul_mat_vec_q(
     // Lazy in-place super4 weight alignment for Q4_0 / Q8_0 / Q6_K.
     bool x_padded = false;
     const bool mmvq_pad_type = src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q6_K;
-    const bool strides_ok = (s01 % 4 == 0) && (ne02 == 1 || s02 % 4 == 0) && (ne03 == 1 || s03 % 4 == 0);
+    const bool row_ok = (s01 % 4 == 0) ||
+        (src0->type == GGML_TYPE_Q6_K && (s01 % 2 == 0) && ((s01 * ne01) % 4 == 0));
+    const bool strides_ok = row_ok && (ne02 == 1 || s02 % 4 == 0) && (ne03 == 1 || s03 % 4 == 0);
     if (mmvq_pad_type && strides_ok) {
         bool ok = false;
         ggml_cuda_get_padded_weight(src0, stream, &ok);
@@ -1775,6 +1778,11 @@ void ggml_cuda_mul_mat_vec_q(
             ok = ok && su_ok && sg_ok;
         }
         x_padded = ok;
+    }
+    if (x_padded && src0->type == GGML_TYPE_Q8_0 && ids == nullptr && fusion == nullptr &&
+            ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
+            ggml_cuda_try_q8_0_row_mmvq_sm60(ctx, src0->data, src1_q8_1_ptr, (float *) dst->data, ne00, ne01, s01)) {
+        return;
     }
     if (!x_padded && ggml_cuda_is_super4_type(src0->type)) {
         ggml_cuda_ensure_unpadded(src0, stream);

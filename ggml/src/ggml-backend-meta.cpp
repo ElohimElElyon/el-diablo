@@ -2827,6 +2827,117 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             i += 1;
             continue;
         }
+        // Fused MoE shared-expert tail: [UNARY(SIGMOID) [1,N]] -> MUL -> ADD
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+                cgraph->nodes[i]->ne[0] == 1 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                cgraph->nodes[i]->op == GGML_OP_MUL &&
+                (cgraph->nodes[i]->src[0]->ne[0] == 1 || cgraph->nodes[i]->src[1]->ne[0] == 1) &&
+                cgraph->nodes[i + 1]->op == GGML_OP_ADD) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
+        }
+        // Cluster alpha-gate (ADD->SOFTPLUS->MUL) and beta (SIGMOID) prep ops right before GATED_DELTA_NET
+        // by hoisting an intervening independent beta MUL_MAT earlier, and add alloc deps through GDN.
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+            ggml_tensor * gdn = cgraph->nodes[i];
+            auto unwrap_v = [](ggml_tensor * t) -> ggml_tensor * {
+                return (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) ? t->src[0] : t;
+            };
+            auto is_noop = [](const ggml_tensor * t) {
+                return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
+                       t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+            };
+            ggml_tensor * g_mul = unwrap_v(gdn->src[3]);
+            ggml_tensor * b_sig = unwrap_v(gdn->src[4]);
+            if (g_mul && g_mul->op == GGML_OP_MUL && b_sig && b_sig->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(b_sig) == GGML_UNARY_OP_SIGMOID) {
+                ggml_tensor * g_sp = (g_mul->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(g_mul->src[0]) == GGML_UNARY_OP_SOFTPLUS)
+                    ? g_mul->src[0]
+                    : ((g_mul->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(g_mul->src[1]) == GGML_UNARY_OP_SOFTPLUS) ? g_mul->src[1] : nullptr);
+                ggml_tensor * g_add = (g_sp && g_sp->src[0]->op == GGML_OP_ADD) ? g_sp->src[0] : nullptr;
+                if (g_add) {
+                    int idx_add = -1, idx_sp = -1, idx_mul = -1, idx_sig = -1;
+                    const int lo = std::max(0, i - 24);
+                    for (int k = lo; k < i; ++k) {
+                        if (cgraph->nodes[k] == g_add) idx_add = k;
+                        else if (cgraph->nodes[k] == g_sp)  idx_sp  = k;
+                        else if (cgraph->nodes[k] == g_mul) idx_mul = k;
+                        else if (cgraph->nodes[k] == b_sig) idx_sig = k;
+                    }
+                    if (idx_add >= 0 && idx_sp >= 0 && idx_mul >= 0 && idx_sig >= 0) {
+                        int first_idx = std::min(idx_add, idx_sig);
+                        int extra_mm = -1;
+                        bool can_cluster = true;
+                        for (int k = first_idx; k < i; ++k) {
+                            ggml_tensor * n = cgraph->nodes[k];
+                            if (is_noop(n) || k == idx_add || k == idx_sp || k == idx_mul || k == idx_sig) {
+                                continue;
+                            }
+                            if (n->op == GGML_OP_MUL_MAT && extra_mm < 0 && k > idx_add && k < idx_sig) {
+                                extra_mm = k;
+                            } else {
+                                can_cluster = false;
+                                break;
+                            }
+                        }
+                        if (can_cluster) {
+                            ggml_tensor * a0 = g_add->src[0];
+                            ggml_tensor * a1 = g_add->src[1];
+                            ggml_tensor * b0 = b_sig->src[0];
+                            if (a0) params->add_alloc_dep(params->user_data, a0, gdn);
+                            if (a1) params->add_alloc_dep(params->user_data, a1, gdn);
+                            if (b0) params->add_alloc_dep(params->user_data, b0, gdn);
+                        }
+                    }
+                }
+            }
+        }
+        // Pack C Phase 1A: [SCALE ->] [SIGMOID -> SCALE ->] DSV4_HC_POST -> RMS_NORM -> MUL.
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_POST && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i]->src[3] == nullptr && cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            ggml_tensor * post = cgraph->nodes[i];
+            ggml_tensor * mul  = cgraph->nodes[i + 2];
+            ggml_tensor * pin  = post->src[2];
+            if (pin && pin->op == GGML_OP_SCALE && pin->src[0] &&
+                    pin->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(pin->src[0]) == GGML_UNARY_OP_SIGMOID) {
+                pin = pin->src[0]->src[0];
+                if (pin && pin->op == GGML_OP_SCALE && pin->src[0]) {
+                    pin = pin->src[0];
+                }
+            }
+            if (post->src[0]) params->add_alloc_dep(params->user_data, post->src[0], mul);
+            if (post->src[1]) params->add_alloc_dep(params->user_data, post->src[1], mul);
+            if (pin)          params->add_alloc_dep(params->user_data, pin, mul);
+            params->add_alloc_dep(params->user_data, post, mul);
+        }
+        // Pack C Phase 1B: MUL_MAT(w_up, lo) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE.
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
+                cgraph->nodes[i]->src[0]->ne[0] == 256 && cgraph->nodes[i]->src[1]->ne[1] == 1) {
+            const int max_look = std::min(i + 5, cgraph->n_nodes - 1);
+            for (int k = i + 1; k <= max_look; ++k) {
+                const ggml_op op = cgraph->nodes[k]->op;
+                if (op == GGML_OP_DSV4_HC_PRE) {
+                    ggml_tensor * pre = cgraph->nodes[k];
+                    if (cgraph->nodes[i]->src[1]) {
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], pre);
+                    }
+                    break;
+                }
+                if (op != GGML_OP_RESHAPE && op != GGML_OP_VIEW && op != GGML_OP_NONE) {
+                    break;
+                }
+            }
+        }
     }
 }
 

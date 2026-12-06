@@ -1,7 +1,43 @@
 #include "im2col.cuh"
+#include "nv-chip.cuh"
 
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
+
+// Flat 256-thread coalesced im2col for small IC*KH*KW (< 32, e.g. 1D depthwise conv with KW=4).
+// Avoids launching millions of sub-warp blocks (e.g. tpb=4 wasting 28/32 warp lanes).
+template <typename T>
+static __global__ void im2col_kernel_flat(
+        const float * __restrict__ x, T * __restrict__ dst,
+        int64_t IW, int64_t IH, int64_t OH, int64_t OW, int64_t KW,
+        int64_t IC_IH_IW, int64_t IH_IW, int64_t KH_KW, int64_t IC_KH_KW,
+        int64_t total_elems,
+        int s0, int s1, int p0, int p1, int d0, int d1) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total_elems; idx += stride) {
+        const int64_t pos     = idx / IC_KH_KW;
+        const int64_t iic_khw = idx - pos * IC_KH_KW;
+        const int64_t iz      = pos / OW;
+        const int64_t iow     = pos - iz * OW;
+        const int64_t in      = iz / OH;
+        const int64_t ioh     = iz - in * OH;
+
+        const int64_t iic = iic_khw / KH_KW;
+        const int64_t rem = iic_khw - iic * KH_KW;
+        const int64_t ikh = rem / KW;
+        const int64_t ikw = rem - ikh * KW;
+
+        const int64_t iiw = iow * s0 + ikw * d0 - p0;
+        const int64_t iih = ioh * s1 + ikh * d1 - p1;
+
+        if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+            dst[idx] = 0.0f;
+        } else {
+            const int64_t offset_src = iic * IC_IH_IW + in * IH_IW;
+            dst[idx] = x[offset_src + iih * IW + iiw];
+        }
+    }
+}
 
 template <typename T>
 static  __global__ void im2col_kernel(
@@ -53,6 +89,18 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    if (nv_opt_global() && IC_KH_KW < 32 && IC_KH_KW > 0) {
+        const int64_t total_elems = N_OH * OW * IC_KH_KW;
+        if (total_elems > 0) {
+            constexpr int block_size = CUDA_IM2COL_BLOCK_SIZE;
+            const int64_t n_blocks = MIN((total_elems + block_size - 1) / block_size, (int64_t) MAX_GRIDDIM_Y);
+            im2col_kernel_flat<<<(unsigned int) n_blocks, block_size, 0, stream>>>(
+                x, dst, IW, IH, OH, OW, KW,
+                IC_IH_IW, IH_IW, KH_KW, IC_KH_KW,
+                total_elems, s0, s1, p0, p1, d0, d1);
+        }
+        return;
+    }
     const int threads_per_block = MIN((int)IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE);
     dim3 block_nums(MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
 

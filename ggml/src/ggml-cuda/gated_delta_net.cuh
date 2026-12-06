@@ -12,8 +12,37 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
+// optional inline alpha-gate (softplus(alpha + dt) * a) + beta (sigmoid(beta)) fusion for NV130 N=1
+struct ggml_cuda_gdn_gate_fusion {
+    const float * alpha_raw = nullptr;
+    const float * ssm_dt    = nullptr;
+    const float * ssm_a     = nullptr;
+    const float * beta_raw  = nullptr;
+    int64_t       sa_h      = 0;
+    int64_t       sa_s      = 0;
+    int64_t       sb_h      = 0;
+    int64_t       sb_s      = 0;
+};
+
+inline bool nv_opt_gdn() {
+    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_GDN");
+    return v;
+}
+
+bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *               gdn,
+                                          const ggml_cuda_gated_delta_net_fused_cache * cache);
+
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
+
+// fused beta/alpha gate prep + optional state cache cpy (NV130 N=1 fast float2 path)
+void ggml_cuda_op_gated_delta_net_fused_gates(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                              const ggml_cuda_gated_delta_net_fused_cache * cache,
+                                              const ggml_cuda_gdn_gate_fusion & gates);
+
+// helper implemented in ggml-cuda.cu to evaluate an intervening independent MUL_MAT (e.g. ssm_beta)
+void ggml_cuda_eval_mul_mat_node(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

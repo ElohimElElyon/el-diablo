@@ -59,7 +59,9 @@ inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {
         return false;
     }
     const int64_t bs = ggml_blck_size(t->type);
-    if (t->ne[0] <= 0 || (t->ne[0] % (4 * bs)) != 0) {
+    const bool k_ok = (t->ne[0] % (4 * bs)) == 0 ||
+        (t->type == GGML_TYPE_Q6_K && (t->ne[0] % (2 * bs)) == 0 && (t->ne[1] & 1) == 0);
+    if (t->ne[0] <= 0 || !k_ok) {
         return false;
     }
     if (t->name[0] != '\0') {

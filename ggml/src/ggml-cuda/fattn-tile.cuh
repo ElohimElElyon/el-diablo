@@ -1202,10 +1202,19 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 }
 
 // Fast FP16 HFMA2 + native F8_E4M3 KV tile FA kernel for non-TC fast-FP16 GPUs (NV130 sm_60, NV168 sm_75).
+// On NV130 (sm_60), override cpy_nb to 16 inside hfma2 tile FA so F8 KV uses uint4 + eo_f8 and KQ/VKQ use LDS.128 + half H2F ops.
+static constexpr __device__ int fattn_tile_hfma2_cpy_nb() {
+#if NV130
+    return 16;
+#else
+    return ggml_cuda_get_max_cpy_bytes();
+#endif
+}
+
 template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
 static __device__ __forceinline__ void flash_attn_tile_load_tile_hfma2(
         const half2 * const GGML_CUDA_RESTRICT KV, half2 * const GGML_CUDA_RESTRICT tile_KV, const int stride_KV, const int i_sup) {
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
 
     auto load = [&] __device__ (const int n) {
@@ -1243,7 +1252,7 @@ template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check,
 static __device__ __forceinline__ void flash_attn_tile_load_tile_f8(
         const uint8_t * const GGML_CUDA_RESTRICT KV_f8, half2 * const GGML_CUDA_RESTRICT tile_KV, const uint32_t stride_KV_bytes, const int i_sup) {
 #if (NV130 || NV168) && defined(FAST_FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     static_assert(cpy_ne == 4 || cpy_ne == 2, "expected cpy_ne == 4 or 2");
 
@@ -1400,7 +1409,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ_hfma2(
         const int k_KQ_0,
         float * KQ_acc) {
     GGML_UNUSED(k_VKQ_0);
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     constexpr int ncols  = ncols1*ncols2;
     constexpr int cpw    = ncols > nwarps ? ncols/nwarps : 1;
@@ -1499,7 +1508,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
         T_acc * const VKQ,
         const int k_VKQ_0,
         const int k_VKQ_max) {
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     constexpr int ncols  = ncols1*ncols2;
     constexpr int cpw    = ncols > nwarps ? ncols/nwarps : 1;
@@ -1792,7 +1801,7 @@ static __global__ void flash_attn_tile_hfma2(
     const int stride_mask = nb31 / sizeof(half);
     const float slope     = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
 
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     constexpr int cpw    = ncols > nwarps ? ncols/nwarps : 1;
     constexpr int np     = nwarps > ncols ? nwarps/ncols : 1;

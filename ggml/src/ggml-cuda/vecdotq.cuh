@@ -1457,11 +1457,22 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_padded(
 
     int vl[VDR_Q6_K_Q8_1_MMVQ];
     int vh[VDR_Q6_K_Q8_1_MMVQ];
+#if NV130
+    static_assert(VDR_Q6_K_Q8_1_MMVQ == 2, "expected VDR_Q6_K_Q8_1_MMVQ == 2");
+    const uint2 vl2 = __ldg(reinterpret_cast<const uint2 *>(sup->ql[sub] + 4 * iqs));
+    const int qh_off = (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4);
+    const uint2 vh2 = __ldg(reinterpret_cast<const uint2 *>(sup->qh[sub] + 4 * qh_off));
+    vl[0] = (int) vl2.x;
+    vl[1] = (int) vl2.y;
+    vh[0] = ((int) vh2.x) >> vh_shift;
+    vh[1] = ((int) vh2.y) >> vh_shift;
+#else
 #pragma unroll
     for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
         vl[j] = get_int_b4(sup->ql[sub], iqs + j);
         vh[j] = get_int_b4(sup->qh[sub], (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
     }
+#endif // NV130
 
     const int8_t * scales = sup->scales[sub] + scale_offset;
 
