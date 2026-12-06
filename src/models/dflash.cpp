@@ -229,7 +229,23 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
-        return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+        ggml_tensor * feat = ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+
+        // Pin get_rows to layer_inp_src's backend (e.g. Meta) so only selected rows cross to the draft device
+        // instead of copying the entire layer_inp_dev buffer.
+        if (g.sched != nullptr && g.layer_inp_src->buffer != nullptr) {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(g.layer_inp_src->buffer);
+            const int n_backends = ggml_backend_sched_get_n_backends(g.sched);
+            for (int i = 0; i < n_backends; ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, feat)) {
+                    ggml_backend_sched_set_tensor_backend(g.sched, feat, backend);
+                    break;
+                }
+            }
+        }
+
+        return feat;
     }
 
     inp.embd = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd_inp, g.n_tokens);
@@ -559,6 +575,18 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
+
+    // Gather SPLIT_AXIS_0 logits from target's tensor-split Meta LM head onto draft backend 0
+    // before padded-vocab slicing, DFlash2 top-k selector, DSpark Markov head, or backend samplers.
+    if (model.output == nullptr && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            cparams.ctx_other != nullptr && llama_get_model(cparams.ctx_other)->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+            sched != nullptr && ggml_backend_sched_get_n_backends(sched) > 0 &&
+            (model.dflash_selector_hidden || model.dspark_markov_w1 || !samplers.empty() ||
+             (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()))) {
+        ggml_tensor * gathered = ggml_dup(ctx0, cur);
+        ggml_backend_sched_set_tensor_backend(sched, gathered, ggml_backend_sched_get_backend(sched, 0));
+        cur = gathered;
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
