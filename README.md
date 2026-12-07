@@ -1,34 +1,44 @@
 ![Island of the Dead](media/island-of-the-dead.jpg)
 
-# el-diablo (`pushin-P`)
+# el-diablo
 
-**By Elohim El Elyon.**
+Summoning tokens out of screaming 2016 coils.
 
-Two weeks, modafinil, an ADHD hyperfocus to learn CUDA from scratch, and zero respect for the idea that pre-Tensor-Core silicon is obsolete. This fork is a sidekick built by hand -- raw PTX, `cuobjdump` SASS inspection, zero register spills (`STACK: 0`), and surgical kernel engineering to push modern LLMs (`NVFP4`, `FP8`, `BF16`, `MoE`, `MTP`) to the physical wall of Pascal and non-TC Turing GPUs.
+`el-diablo` is a `llama.cpp` fork with hand-written CUDA kernels for NVIDIA Pascal (`sm_60`, `sm_61`) and non-Tensor-Core Turing (`sm_75`) GPUs.
 
-## My Standalone Emulation Libraries
+## What's Inside
 
-Built from scratch so old silicon can speak modern data types without vendor permission:
+- Emulation headers for legacy GPUs: [no-dp4a](https://github.com/ElohimElElyon/no-dp4a), [no-fp4](https://github.com/ElohimElElyon/no-fp4), [no-fp8](https://github.com/ElohimElElyon/no-fp8), [no-bf16](https://github.com/ElohimElElyon/no-bf16)
+- Native `HFMA2` kernels for `NVFP4`, `MXFP4`, `FP8`, `Q4_0`, `Q6_K`, and `Q8_0` on Tesla P100 (`sm_60`)
+- Native `FP8` (`f8_e4m3`) KV cache FlashAttention (`-ctk fp8 -ctv fp8`)
+- In-place `super4` weight repacking with zero extra VRAM overhead
+- Load-time `BF16` to `FP16` weight conversion on `sm_60` and `sm_75`
+- Direct 2-GPU `P2P` `FP16` AllReduce for dual P100 setups
+- Fused decode pipelines (`RMSNorm`, `HC`, `GDN`, shared experts) and `Q8_1` activation caching
+- `sensenova_loop` architecture and tensor-split support for `DFlash2` / `DSpark` drafters
 
-- **[no-dp4a](https://github.com/ElohimElElyon/no-dp4a)** -- native Pascal `VMAD.S8/S16` integer dot-product emulation (plus 2-accumulator ILP) for `sm_60` GPUs that never got `dp4a`.
-- **[no-fp4](https://github.com/ElohimElElyon/no-fp4)** -- register-level `NVFP4` / `MXFP4` (`E2M1`) bit-unpack straight into `HFMA2`, running Blackwell-era 4-bit floats on 2016 HBM2 silicon.
-- **[no-fp8](https://github.com/ElohimElElyon/no-fp8)** -- fast bit-level `FP8 E4M3` conversion and native `HFMA2` / `FP32` math for GPUs shipped years before Hopper.
-- **[no-bf16](https://github.com/ElohimElElyon/no-bf16)** -- zero-bloat `BF16` emulation and clean routing to fast `FP16` / `FP32` pipelines (plus `no_int_hfma2.cuh`).
+## Benchmarks
 
-## Also Added on Top of `llama.cpp`
+Measured on a single machine with two Tesla P100 16 GB cards (`PCIe 3.0 x8` P2P, `150 W` power limit), an Intel i9-14900K pinned to its 8 P-cores (HT off, `taskset -c 0-7`), and 64 GB DDR5-6000 RAM.
 
-- **Models & CLI**: `sensenova_loop` architecture (looped-layer + hyper-connections) and `-ctk`/`-ctv` `fp8`/`f8` KV cache aliases.
-- **Capabilities**: native `F8_E4M3` KV FlashAttention across Pascal & non-TC Turing, Pascal `sm_60` 2-GPU P2P `FP16`-wire AllReduce, zero-VRAM lazy in-place `super4` weight repacking, load-time `BF16 -> F16` conversion, per-chip `NV_OPT*` runtime A/B switches (`nv-chip.cuh`), and automated `lab/gate.sh` verification.
+Stock `llama.cpp` runs with `q8_0` KV cache; `el-diablo` runs with `f8_e4m3` KV cache. All numbers are single-stream (`-np 1`) in tokens per second.
 
-## Test Rig & Measured Silicon Topology
+| Model | Quant | Setup | Prompt 512 | Generation | With MTP | Max Context |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF` | `NVFP4` | 2x P100 tensor | 191.7 -> **312.6** (+63%) | 20.5 -> **42.5** (+107%) | **50.8** (`n=3`) | 256k |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q4_K_M` | 2x P100 tensor | 723.8 -> **1153.9** (+59%) | 45.7 -> **78.4** (+71%) | **81.5** (`n=1`) | 256k |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q5_K_XL` | 2x P100 tensor | 705.6 -> **1060.9** (+50%) | 44.9 -> **77.2** (+72%) | **91.1** (`n=2`) | 192k |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q6_K_XL` | 2x P100 tensor | 683.8 -> **1046.0** (+53%) | 45.3 -> **78.8** (+74%) | **83.1** (`n=2`) | 128k |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `Q8_0` | 2x P100 + 10 CPU MoE | 486.5 -> **592.3** (+22%) | 36.9 -> **55.1** (+49%) | **61.5** (`n=2`) | 128k |
+| `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF` + MTP (`cleyesode/Qwen3.8-Flash-Next-GSQ-RCO-CODER-GGUF-MTP`) | `GSQ-RCO IQ1_M` | 2x P100 + CPU MoE | 101.9 -> **107.5** (+5%) | 16.2 -> **19.2** (+19%) | **19.3** (`n=1`) | 256k |
+| `sensenova/SenseNova-Loop-9B-GGUF` | `Q4_K_M` | 1x P100 | N/A -> **355.2** | N/A -> **29.3** | - | 256k |
 
-- **Host**: `EVGA Z690 CLASSIFIED`, `Intel Core i9-14900K` (HT off, 8 P-cores `0-7` @ `5.5 GHz`), `64 GB DDR5` (`PVV564G600C36K VIPER VENOM 2x32GB 6000MT/s @ 36-36-36 Samsung B-die`), `Ubuntu 24.04.5 LTS`, `Driver 580.178.04`, `CUDA 12.9`.
-- **Policy**: stock boost clocks unlocked (no `nvidia-smi -ac`), strict `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `-DGGML_CUDA_NCCL=OFF` (custom CUDA P2P).
+### KV Cache Comparison (`Qwen3.8-27B NVFP4`, `2x P100`)
 
-| Codename | GPU | Arch | VRAM / Bus | PCIe Link & Topology | TDP (Cap / Stock) | Spec BW | Measured Read BW | Compute (FP16 / INT8) |
-| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
-| `NV130` | `2x Tesla P100-PCIE-16GB` | `GP100` (`sm_60`) | 16 GB HBM2 (4096-bit) | `PCIe Gen3 x8` CPU Root (`PHB`, **P2P 6.06 GB/s**) | 150 / 250 W | 732 GB/s | **595.57 GB/s** | 19.04 TF `HFMA2` / 7.93 TOPS (`no_dp4a`) |
-| `NV134` | `NVIDIA P104-100 8GB` | `GP104` (`sm_61`) | 8 GB GDDR5X (256-bit) | `PCIe Gen1 x4` PCH | 150 / 180 W | 320 GB/s | **298.70 GB/s** | 0.11 TF (1:64 crippled) / **29.35 TOPS `dp4a`** |
-| `NV168` | `GeForce GTX 1650 SUPER 4GB` | `TU116` (`sm_75`) | 4 GB GDDR6 (128-bit) | `PCIe Gen3 x4` PCH | 75 / 100 W | 192 GB/s | **180.47 GB/s** | 10.75 TF `FP16` / **21.50 TOPS `dp4a`** (no TC) |
+Format: `PP512 / Gen` in tokens per second at each context depth.
 
-Full benchmarks (`upstream/master` vs `pushin-P`, `PPL`, KV cache matrix, drafters, theoretical rooflines): [lab/RESULTS.md](lab/RESULTS.md).
+| KV Cache | VRAM per 32k | PPL (`wikitext-2`) | `0` | `16k` | `64k` | `128k` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `f16` | 2048 MiB | `7.32` | `315.3 / 43.0` | `276.3 / 40.8` | `202.8 / 35.6` | `152.5 / 31.0` |
+| `q8_0` | 1088 MiB | `7.32` | `303.7 / 41.2` | `266.2 / 35.2` | `200.9 / 24.7` | `151.5 / 17.0` |
+| **`f8_e4m3`** | **1024 MiB** | **`7.34`** | **`303.7 / 42.0`** | **`267.4 / 39.8`** | **`201.0 / 36.1`** | **`151.9 / 32.1`** |
