@@ -1478,58 +1478,117 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ_hfma2(
 
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
+    constexpr int n_rows = nbatch_fa / (np * warp_size);
+    // Accumulate in half2 across the nbatch_K tile on NV130 for aligned <=256 head dims
+    // to eliminate per-cpy_ne H2F conversions without exceeding the register budget.
+#if NV130
+    constexpr bool use_tile_h2_acc = (DKQ <= 256) && (n_rows <= 2) && (n_rows * cpw <= 8) && (nbatch_K % 64 == 0);
+#else
+    constexpr bool use_tile_h2_acc = false;
+#endif
+    if constexpr (use_tile_h2_acc) {
+        half2 sum_h2[n_rows][cpw];
 #pragma unroll
-    for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
-        __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
-        __align__(16) half2 Q_k[cpw][cpy_ne];
+        for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
+            __align__(16) half2 K_k[n_rows][cpy_ne];
+            __align__(16) half2 Q_k[cpw][cpy_ne];
+
+#pragma unroll
+            for (int r = 0; r < n_rows; ++r) {
+                const int i_KQ = r*(np*warp_size) + (threadIdx.y % np)*warp_size + threadIdx.x;
+                ggml_cuda_memcpy_1<cpy_nb>(&K_k[r], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
+            }
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const int jc = jc0 + (threadIdx.y / np)*cpw;
+                ggml_cuda_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc*(DKQ/2) + k_KQ_0/2 + k_KQ_1]);
+            }
+
+#pragma unroll
+            for (int r = 0; r < n_rows; ++r) {
+#pragma unroll
+                for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                    half2 acc = (k_KQ_1 == 0)
+                        ? __hmul2(K_k[r][0], Q_k[jc0][0])
+                        : __hfma2(K_k[r][0], Q_k[jc0][0], sum_h2[r][jc0]);
+#pragma unroll
+                    for (int k = 1; k < cpy_ne; ++k) {
+                        acc = __hfma2(K_k[r][k], Q_k[jc0][k], acc);
+                    }
+                    sum_h2[r][jc0] = acc;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < n_rows; ++r) {
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const float2 sum_f2 = __half22float2(sum_h2[r][jc0]);
+                KQ_acc[r*cpw + jc0] += sum_f2.x + sum_f2.y;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
+            __align__(16) half2 K_k[n_rows][cpy_ne];
+            __align__(16) half2 Q_k[cpw][cpy_ne];
+
+#pragma unroll
+            for (int r = 0; r < n_rows; ++r) {
+                const int i_KQ = r*(np*warp_size) + (threadIdx.y % np)*warp_size + threadIdx.x;
+                ggml_cuda_memcpy_1<cpy_nb>(&K_k[r], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
+            }
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                const int jc = jc0 + (threadIdx.y / np)*cpw;
+                ggml_cuda_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc*(DKQ/2) + k_KQ_0/2 + k_KQ_1]);
+            }
+
+#pragma unroll
+            for (int r = 0; r < n_rows; ++r) {
+#pragma unroll
+                for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                    half2 acc = __hmul2(K_k[r][0], Q_k[jc0][0]);
+#pragma unroll
+                    for (int k = 1; k < cpy_ne; ++k) {
+                        acc = __hfma2(K_k[r][k], Q_k[jc0][k], acc);
+                    }
+                    const float2 sum_f2 = __half22float2(acc);
+                    KQ_acc[r*cpw + jc0] += sum_f2.x + sum_f2.y;
+                }
+            }
+        }
+    }
 #else
     static_assert(nbatch_K % cpy_ne == 0, "bad nbatch_K");
 #pragma unroll
     for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K; k_KQ_1 += cpy_ne) {
         __align__(16) float K_k[nbatch_fa/(np*warp_size)][cpy_ne];
         __align__(16) float Q_k[cpw][cpy_ne];
-#endif // FAST_FP16_AVAILABLE
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
             const int i_KQ = i_KQ_0 + (threadIdx.y % np)*warp_size + threadIdx.x;
-#ifdef FAST_FP16_AVAILABLE
-            ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K/2 + cpy_ne) + k_KQ_1]);
-#else
             ggml_cuda_memcpy_1<cpy_nb>(&K_k[i_KQ_0/(np*warp_size)], &KV_tmp[i_KQ*(nbatch_K   + cpy_ne) + k_KQ_1]);
-#endif // FAST_FP16_AVAILABLE
         }
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int jc = jc0 + (threadIdx.y / np)*cpw;
-#ifdef FAST_FP16_AVAILABLE
-            ggml_cuda_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc*(DKQ/2) + k_KQ_0/2 + k_KQ_1]);
-#else
             ggml_cuda_memcpy_1<cpy_nb>(&Q_k[jc0], &Q_tmp[jc* DKQ    + k_KQ_0   + k_KQ_1]);
-#endif // FAST_FP16_AVAILABLE
         }
 
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nbatch_fa; i_KQ_0 += np*warp_size) {
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
-#ifdef FAST_FP16_AVAILABLE
-                half2 sum_h2 = __hmul2(K_k[i_KQ_0/(np*warp_size)][0], Q_k[jc0][0]);
-#pragma unroll
-                for (int k = 1; k < cpy_ne; ++k) {
-                    sum_h2 = __hfma2(K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k], sum_h2);
-                }
-                const float2 sum_f2 = __half22float2(sum_h2);
-                KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0] += sum_f2.x + sum_f2.y;
-#else
 #pragma unroll
                 for (int k = 0; k < cpy_ne; ++k) {
                     ggml_cuda_mad(KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0], K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k]);
                 }
-#endif // FAST_FP16_AVAILABLE
             }
         }
     }
+#endif // FAST_FP16_AVAILABLE
 
     if (k_KQ_0 + nbatch_K < DKQ) {
         __syncthreads();
@@ -1578,12 +1637,18 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
     float KQ_acc[nbatch_fa/(np*warp_size) * cpw] = {0.0f};
 
     constexpr int nbatch_K_last = DKQ % nbatch_K;
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+    if constexpr (DKQ - nbatch_K_last == nbatch_K) {
         flash_attn_tile_iter_KQ_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8, use_sparse>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, 0, KQ_acc, rows);
+    } else {
+        // Prevent ptxas from hoisting LDG/LDS across k_KQ_0 tiles and blowing the sm_60 register budget.
+#pragma unroll 1
+        for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+            flash_attn_tile_iter_KQ_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8, use_sparse>(
+                Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+        }
     }
-    if (nbatch_K_last > 0) {
+    if constexpr (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
         flash_attn_tile_iter_KQ_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, kv_f8, use_sparse>(
             Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
