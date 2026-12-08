@@ -490,6 +490,222 @@ static __global__ void fp4_gemm_smem_y_sm60(
 #endif
 }
 
+// Clamp global weight scale into [1/128, 1/4] so ue4m3 (0.0156..448) * ws_f16 stays normal FP16.
+static __device__ __forceinline__ float fp4_safe_ws_f16_sm(float ws) {
+    return (ws > 0.0f) ? fminf(fmaxf(ws, 1.0f / 128.0f), 1.0f / 4.0f) : (1.0f / 4.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Path 2-fast (N = 2..8, X_PADDED, allow_fp16_acc):
+// 8-warp (256-thr) paired-row SMEM Y reuse + half2 post-dot scale accumulation.
+// Halves LDS.128 reads per row, eliminates per-subblock H2F/FADD/FFMA, and
+// doubles occupancy on BN=5..8 (8 warps share one sY tile).
+// ---------------------------------------------------------------------------
+template <int BN, int RPW, bool HAS_GATE, bool PF1>
+__launch_bounds__(256)
+static __global__ void fp4_gemm_pair_h2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const uint4   * __restrict__ y_q,
+        const float   * __restrict__ y_d,
+        float         * __restrict__ D_ptr,
+        const float   * __restrict__ w_scale_ptr,
+        const float   * __restrict__ g_scale_ptr,
+        int M, int N, int K, int nb01, int ldc,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * 8 + warp_id) * RPW;
+    const int n_sub   = K >> 4;
+    const int n_sup   = K >> 8;
+    const int total_steps = (n_sub + 63) >> 6;
+
+    __shared__ uint4 sYa[2][BN][32];
+    __shared__ uint4 sYb[2][BN][32];
+    __shared__ half2 sYd[2][BN][32];
+
+    half2 acc[RPW][BN];
+    half2 acc_g[RPW][BN];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        #pragma unroll
+        for (int j = 0; j < BN; ++j) {
+            acc[r][j]   = make_half2(0.0f, 0.0f);
+            acc_g[r][j] = make_half2(0.0f, 0.0f);
+        }
+    }
+
+    const float ws     = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float ws_f16 = fp4_safe_ws_f16_sm(ws);
+    const float ws_rem = (ws / ws_f16) * 4.0f;
+    const float gs     = (HAS_GATE && g_scale_ptr) ? __ldg(g_scale_ptr) : 1.0f;
+    const float gs_f16 = HAS_GATE ? fp4_safe_ws_f16_sm(gs) : 1.0f;
+    const float gs_rem = HAS_GATE ? ((gs / gs_f16) * 4.0f) : 1.0f;
+
+    const int sup_lane = lane_id >> 3;
+    const int k_grp    = lane_id & 7;
+    constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
+
+    for (int step = 0; step < total_steps; ++step) {
+        for (int idx = threadIdx.x; idx < BN * 64; idx += 256) {
+            const int j     = idx >> 6;
+            const int s64   = idx & 63;
+            const int p     = s64 >> 1;
+            const int sb    = s64 & 1;
+            const int g_sub = (step << 6) + s64;
+            if (j < N && g_sub < n_sub) {
+                const int64_t y_idx = int64_t(j) * n_sub + g_sub;
+                sYa[sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
+                sYb[sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
+                sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                sYa[sb][j][p] = z4;
+                sYb[sb][j][p] = z4;
+                sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+            }
+        }
+
+        const int sup_idx = (step << 2) + sup_lane;
+        uint4 qA0 = make_uint4(0u, 0u, 0u, 0u), qB0 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t dpA0 = 0u, dpB0 = 0u;
+        if constexpr (PF1) {
+            const int rowA = row0;
+            const int rowB = HAS_GATE ? row0 : (row0 + 1);
+            if (rowA < M && sup_idx < n_sup) {
+                const super_nvfp4_x4 * supA = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(rowA) * nb01) + sup_idx;
+                qA0  = __ldg(reinterpret_cast<const uint4 *>(supA->qs) + k_grp);
+                dpA0 = __ldg(&supA->d[k_grp >> 1]);
+                if (HAS_GATE || rowB < M) {
+                    const uint8_t * ptrB = HAS_GATE ? G_ptr : W_ptr;
+                    const super_nvfp4_x4 * supB = reinterpret_cast<const super_nvfp4_x4 *>(ptrB + int64_t(rowB) * nb01) + sup_idx;
+                    qB0  = __ldg(reinterpret_cast<const uint4 *>(supB->qs) + k_grp);
+                    dpB0 = __ldg(&supB->d[k_grp >> 1]);
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int p = 0; p < PAIRS; ++p) {
+            const int rowA = HAS_GATE ? (row0 + p) : (row0 + p * 2);
+            const int rowB = HAS_GATE ? (row0 + p) : (row0 + p * 2 + 1);
+            if (rowA < M && sup_idx < n_sup) {
+                uint4 qA, qB;
+                uint32_t dpA, dpB;
+                if (PF1 && p == 0) {
+                    qA = qA0; dpA = dpA0; qB = qB0; dpB = dpB0;
+                } else {
+                    const super_nvfp4_x4 * supA = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(rowA) * nb01) + sup_idx;
+                    qA  = __ldg(reinterpret_cast<const uint4 *>(supA->qs) + k_grp);
+                    dpA = __ldg(&supA->d[k_grp >> 1]);
+                    if (HAS_GATE || rowB < M) {
+                        const uint8_t * ptrB = HAS_GATE ? G_ptr : W_ptr;
+                        const super_nvfp4_x4 * supB = reinterpret_cast<const super_nvfp4_x4 *>(ptrB + int64_t(rowB) * nb01) + sup_idx;
+                        qB  = __ldg(reinterpret_cast<const uint4 *>(supB->qs) + k_grp);
+                        dpB = __ldg(&supB->d[k_grp >> 1]);
+                    } else {
+                        qB = make_uint4(0u, 0u, 0u, 0u);
+                        dpB = 0u;
+                    }
+                }
+                const uint32_t d16A = (k_grp & 1) ? (dpA >> 16) : dpA;
+                const uint32_t d16B = (k_grp & 1) ? (dpB >> 16) : dpB;
+                const float sb_f16  = HAS_GATE ? gs_f16 : ws_f16;
+                const half2 dwA0 = __float2half2_rn(no_fp4_ue4m3_to_float(d16A & 0xFFu) * ws_f16);
+                const half2 dwA1 = __float2half2_rn(no_fp4_ue4m3_to_float((d16A >> 8) & 0xFFu) * ws_f16);
+                const half2 dwB0 = (HAS_GATE || rowB < M) ? __float2half2_rn(no_fp4_ue4m3_to_float(d16B & 0xFFu) * sb_f16) : make_half2(0.0f, 0.0f);
+                const half2 dwB1 = (HAS_GATE || rowB < M) ? __float2half2_rn(no_fp4_ue4m3_to_float((d16B >> 8) & 0xFFu) * sb_f16) : make_half2(0.0f, 0.0f);
+
+                auto dot_sub_pair = [&](uint32_t uA0, uint32_t uA1, uint32_t uB0, uint32_t uB1,
+                                        half2 dwA, half2 dwB, int sb, half2 (&aA)[BN], half2 (&aB)[BN]) {
+                    half2 haA[BN], haB[BN];
+                    {
+                        half2 wA[4], wB[4];
+                        no_fp4_e2m1x8_to_half2x4_eo_raw(uA0, wA[0], wA[1], wA[2], wA[3]);
+                        no_fp4_e2m1x8_to_half2x4_eo_raw(uB0, wB[0], wB[1], wB[2], wB[3]);
+                        #pragma unroll
+                        for (int j = 0; j < BN; ++j) {
+                            const uint4 yv = sYa[sb][j][lane_id];
+                            const half2 * yh = reinterpret_cast<const half2 *>(&yv);
+                            half2 tA = __hmul2(wA[0], yh[0]);
+                            half2 tB = __hmul2(wB[0], yh[0]);
+                            tA = __hfma2(wA[1], yh[1], tA); tB = __hfma2(wB[1], yh[1], tB);
+                            tA = __hfma2(wA[2], yh[2], tA); tB = __hfma2(wB[2], yh[2], tB);
+                            haA[j] = __hfma2(wA[3], yh[3], tA);
+                            haB[j] = __hfma2(wB[3], yh[3], tB);
+                        }
+                    }
+                    {
+                        half2 wA[4], wB[4];
+                        no_fp4_e2m1x8_to_half2x4_eo_raw(uA1, wA[0], wA[1], wA[2], wA[3]);
+                        no_fp4_e2m1x8_to_half2x4_eo_raw(uB1, wB[0], wB[1], wB[2], wB[3]);
+                        #pragma unroll
+                        for (int j = 0; j < BN; ++j) {
+                            const uint4 yv = sYb[sb][j][lane_id];
+                            const half2 dy = sYd[sb][j][lane_id];
+                            const half2 * yh = reinterpret_cast<const half2 *>(&yv);
+                            half2 tA = haA[j], tB = haB[j];
+                            tA = __hfma2(wA[0], yh[0], tA); tB = __hfma2(wB[0], yh[0], tB);
+                            tA = __hfma2(wA[1], yh[1], tA); tB = __hfma2(wB[1], yh[1], tB);
+                            tA = __hfma2(wA[2], yh[2], tA); tB = __hfma2(wB[2], yh[2], tB);
+                            tA = __hfma2(wA[3], yh[3], tA); tB = __hfma2(wB[3], yh[3], tB);
+                            aA[j] = __hfma2(__hmul2(tA, dwA), dy, aA[j]);
+                            aB[j] = __hfma2(__hmul2(tB, dwB), dy, aB[j]);
+                        }
+                    }
+                };
+                if constexpr (HAS_GATE) {
+                    dot_sub_pair(qA.x, qA.y, qB.x, qB.y, dwA0, dwB0, 0, acc[p], acc_g[p]);
+                    dot_sub_pair(qA.z, qA.w, qB.z, qB.w, dwA1, dwB1, 1, acc[p], acc_g[p]);
+                } else {
+                    dot_sub_pair(qA.x, qA.y, qB.x, qB.y, dwA0, dwB0, 0, acc[p * 2], acc[p * 2 + 1]);
+                    dot_sub_pair(qA.z, qA.w, qB.z, qB.w, dwA1, dwB1, 1, acc[p * 2], acc[p * 2 + 1]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    auto hsum = [](half2 h) { return __low2float(h) + __high2float(h); };
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if constexpr (BN == 2) {
+            const float v  = warp_reduce_sum2(hsum(acc[r][0]), hsum(acc[r][1]), lane_id);
+            const float gv = HAS_GATE ? warp_reduce_sum2(hsum(acc_g[r][0]), hsum(acc_g[r][1]), lane_id) : 0.0f;
+            if (lane_id < 2 && row0 + r < M && lane_id < N) {
+                float val = v * ws_rem;
+                if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+                D_ptr[int64_t(lane_id) * ldc + row0 + r] = val;
+            }
+        } else {
+            #pragma unroll
+            for (int jb = 0; jb < BN; jb += 4) {
+                const float v = warp_reduce_sum4(
+                    hsum(acc[r][jb]),
+                    (jb + 1 < BN) ? hsum(acc[r][jb + 1]) : 0.0f,
+                    (jb + 2 < BN) ? hsum(acc[r][jb + 2]) : 0.0f,
+                    (jb + 3 < BN) ? hsum(acc[r][jb + 3]) : 0.0f, lane_id);
+                const float gv = HAS_GATE ? warp_reduce_sum4(
+                    hsum(acc_g[r][jb]),
+                    (jb + 1 < BN) ? hsum(acc_g[r][jb + 1]) : 0.0f,
+                    (jb + 2 < BN) ? hsum(acc_g[r][jb + 2]) : 0.0f,
+                    (jb + 3 < BN) ? hsum(acc_g[r][jb + 3]) : 0.0f, lane_id) : 0.0f;
+                const int j = jb + lane_id;
+                if (lane_id < 4 && row0 + r < M && j < N) {
+                    float val = v * ws_rem;
+                    if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+                    D_ptr[int64_t(j) * ldc + row0 + r] = val;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Path 3 (N > 8): On-the-fly SMEM-Tiled HFMA2 GEMM (BM=64, BN=16/32, BK=32)
 // ---------------------------------------------------------------------------
@@ -1508,9 +1724,49 @@ bool ggml_cuda_mul_mat_fp4(
             }
             return true;
         }
+        const int k_steps = (int) (((ne00 >> 4) + 63) >> 6);
+        if (allow_fp16_acc && x_padded) {
+            const int h2_rpw = (!has_gate && ne11 <= 4 && ne01 > 4096) ? 4 : 2;
+            const int h2_rows_per_cta = 8 * h2_rpw;
+            const int64_t h2_m_tiles = (ne01 + h2_rows_per_cta - 1) / h2_rows_per_cta;
+            const bool need_split_k = !has_gate && h2_m_tiles < 56 && k_steps >= 4;
+            if (!need_split_k) {
+                const dim3 grid_h2((unsigned int) h2_m_tiles, 1, 1);
+                auto launch_h2 = [&](auto bn_tag, auto rpw_tag, auto gate_tag, auto pf_tag) {
+                    constexpr int  BN_H = decltype(bn_tag)::value;
+                    constexpr int  RPW  = decltype(rpw_tag)::value;
+                    constexpr bool GT   = decltype(gate_tag)::value;
+                    constexpr bool PF   = decltype(pf_tag)::value;
+                    fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF><<<grid_h2, 256, 0, stream>>>(
+                        (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
+                        y_q_ptr, y_d_ptr, (float *) dst->data,
+                        w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                        (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
+                };
+                if (has_gate) {
+                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
+                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
+                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+                } else if (h2_rpw == 4) {
+                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
+                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
+                    else                launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
+                } else {
+                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                }
+                return true;
+            }
+        }
         const int rows_per_cta = (has_gate || ne11 > 4) ? 8 : 16;
         const int64_t m_tiles = (ne01 + rows_per_cta - 1) / rows_per_cta;
-        const int k_steps = (int) (((ne00 >> 4) + 63) >> 6);
         int split_k = 1;
         if (!has_gate && m_tiles < 112 && k_steps >= 4) {
             const int max_sk = std::max(1, k_steps / 2);

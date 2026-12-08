@@ -523,7 +523,8 @@ static int ggml_cuda_try_gdn_cache_fusion(
 static int ggml_cuda_try_gdn_gate_fusion(
         ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_opt_gdn() || (!nv_is_130(cc) && !nv_is_134(cc))) {
+    if (!nv_opt_gdn() || (!nv_is_130(cc) && !nv_is_134(cc)) ||
+            ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
     const ggml_tensor * first = cgraph->nodes[i];
@@ -604,9 +605,15 @@ static int ggml_cuda_try_gdn_gate_fusion(
         return 0;
     }
 
-    int sub_idxs[8];
-    enum ggml_op sub_ops[8];
+    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
+    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, fused_state_cpy);
+    const ggml_cuda_gated_delta_net_fused_cache * cache_ptr = (cache_skip > 0) ? &fused_state_cpy : nullptr;
+
+    int sub_idxs[24];
+    enum ggml_op sub_ops[24];
+    int out_idxs[8];
     int sub_n = 0;
+    int out_n = 0;
     for (int k = i; k <= gdn_idx; ++k) {
         const ggml_tensor * n = cgraph->nodes[k];
         if (k == idx_add || k == idx_sp || k == idx_mul || k == idx_sig || k == gdn_idx ||
@@ -616,7 +623,39 @@ static int ggml_cuda_try_gdn_gate_fusion(
             ++sub_n;
         }
     }
-    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, &gdn_idx, 1)) {
+    out_idxs[out_n++] = gdn_idx;
+    // When rs_replay input copies are fused into GDN, include trailing views/copies consuming
+    // g/beta in the fusion subgraph check so their internal uses do not block gate fusion.
+    if (cache_skip > 0 && fused_state_cpy.in_dst[0] != nullptr) {
+        for (int k = gdn_idx + 1; k <= gdn_idx + cache_skip; ++k) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            bool uses_sub = false;
+            for (int s = 0; s < GGML_MAX_SRC && !uses_sub; ++s) {
+                if (n->src[s] == nullptr) continue;
+                for (int m = 0; m < sub_n; ++m) {
+                    if (cgraph->nodes[sub_idxs[m]] == n->src[s]) {
+                        uses_sub = true;
+                        break;
+                    }
+                }
+            }
+            if (uses_sub) {
+                if (sub_n >= 24) {
+                    return 0;
+                }
+                sub_idxs[sub_n] = k;
+                sub_ops[sub_n]  = n->op;
+                ++sub_n;
+                if (n->op == GGML_OP_CPY) {
+                    if (out_n >= 8) {
+                        return 0;
+                    }
+                    out_idxs[out_n++] = k;
+                }
+            }
+        }
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, out_idxs, out_n)) {
         return 0;
     }
 
@@ -624,7 +663,7 @@ static int ggml_cuda_try_gdn_gate_fusion(
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
-    if (n_tokens != 1 || H <= 0 || n_seqs <= 0) {
+    if (n_tokens < 1 || n_tokens > 8 || H <= 0 || n_seqs <= 0) {
         return 0;
     }
     if (g_add->type != GGML_TYPE_F32 || g_sp->type != GGML_TYPE_F32 ||
@@ -661,10 +700,6 @@ static int ggml_cuda_try_gdn_gate_fusion(
         return 0;
     }
 
-    ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, fused_state_cpy);
-    const ggml_cuda_gated_delta_net_fused_cache * cache_ptr = (cache_skip > 0) ? &fused_state_cpy : nullptr;
-
     if (!ggml_cuda_gdn_can_fuse_gates_n1_sm60(ctx, gdn, cache_ptr)) {
         return 0;
     }
@@ -685,6 +720,16 @@ static int ggml_cuda_try_gdn_gate_fusion(
         if (cache_ptr && ptr_overlaps(raw_ins[r]->data, rb, cache_ptr->data, st_bytes)) {
             return 0;
         }
+        if (cache_ptr && cache_ptr->in_dst[0] != nullptr) {
+            for (int c = 0; c < 4; ++c) {
+                const size_t span = ((size_t)(n_seqs - 1) * cache_ptr->in_nb3[c] +
+                        (size_t)n_tokens * cache_ptr->in_nb2[c]) * sizeof(float);
+                const size_t cb = std::max(ggml_nbytes(gdn->src[1 + c]), span);
+                if (ptr_overlaps(raw_ins[r]->data, rb, cache_ptr->in_dst[c], cb)) {
+                    return 0;
+                }
+            }
+        }
         if (beta_mm != nullptr && r < 3 && ptr_overlaps(raw_ins[r]->data, rb, beta_mm->data, ggml_nbytes(beta_mm))) {
             return 0;
         }
@@ -701,8 +746,10 @@ static int ggml_cuda_try_gdn_gate_fusion(
     gf.ssm_a     = (const float *) ssm_a->data;
     gf.beta_raw  = (const float *) beta_raw->data;
     gf.sa_h      = (int64_t) (alpha_raw->nb[0] / sizeof(float));
+    gf.sa_t      = (int64_t) (alpha_raw->nb[1] / sizeof(float));
     gf.sa_s      = (int64_t) (alpha_raw->nb[2] / sizeof(float));
     gf.sb_h      = (int64_t) (beta_raw->nb[1]  / sizeof(float));
+    gf.sb_t      = (int64_t) (beta_raw->nb[2]  / sizeof(float));
     gf.sb_s      = (int64_t) (beta_raw->nb[3]  / sizeof(float));
 
     ggml_cuda_op_gated_delta_net_fused_gates(ctx, gdn, cache_ptr, gf);

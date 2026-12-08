@@ -496,6 +496,227 @@ static bool gdn_n1_f2_ptrs_ok(
            ((sq1 & 1) == 0) && ((sq3 & 1) == 0);
 }
 
+static bool gdn_small_n_f2_ptrs_ok(
+        const float * q_d, const float * k_d, const float * s_d, const float * state_d,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        const gdn_replay_args * rep) {
+    if (!gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3) || (sq2 & 1) != 0) {
+        return false;
+    }
+    if (rep != nullptr && rep->pk != nullptr) {
+        if ((((uintptr_t) rep->pk & 7) != 0) ||
+                (rep->sk1 & 1) != 0 || (rep->sk2 & 1) != 0 || (rep->sk3 & 1) != 0) {
+            return false;
+        }
+        if (rep->st[0] != nullptr) {
+            if ((((uintptr_t) rep->st[0] & 7) != 0) ||
+                    (rep->st2[0] & 1) != 0 || (rep->st3[0] & 1) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// NV130 (sm_60) small-N (1..8) S_v=128 KDA=false !keep_rs float2 GDN kernel
+// supporting optional rs_replay and inline alpha/beta gate fusion.
+// Keeps state s_shard[4] in registers across replay + all n_tokens (1 load/store).
+// ---------------------------------------------------------------------------
+template <bool FUSE_GATES, bool REPLAY, int NUM_WARPS>
+#if NV130 || NV134
+__launch_bounds__(32 * NUM_WARPS, NUM_WARPS == 2 ? 16 : 8)
+#else
+__launch_bounds__(32 * NUM_WARPS, 4)
+#endif
+static __global__ void gated_delta_net_small_n_f2_sm60(
+        const float * __restrict__ q,
+        const float * __restrict__ k,
+        const float * __restrict__ v,
+        const float * __restrict__ g,
+        const float * __restrict__ beta,
+        const float *              curr_state,
+        float       * __restrict__ dst,
+        float       *              state,
+        int64_t       H,
+        int64_t       n_tokens,
+        int64_t       sq1,
+        int64_t       sq2,
+        int64_t       sq3,
+        int64_t       sv1,
+        int64_t       sv2,
+        int64_t       sv3,
+        int64_t       sb1,
+        int64_t       sb2,
+        int64_t       sb3,
+        const uint3   neqk1_magic,
+        const uint3   rq3_magic,
+        float         scale,
+        const gdn_replay_args rep,
+        ggml_cuda_gdn_gate_fusion gf) {
+#if NV130 || NV134
+    constexpr int S_v            = 128;
+    constexpr int cols_per_warp  = 2;
+    constexpr int lanes_per_col  = 16;
+    constexpr int pairs_per_lane = 4;
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+
+    const int lane        = threadIdx.x;
+    const int col_in_warp = lane >> 4;
+    const int lane_in_col = lane & 15;
+    const int col         = (blockIdx.z * NUM_WARPS + threadIdx.y) * cols_per_warp + col_in_warp;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_off = (int64_t(sequence) * H + h_idx) * (S_v * S_v) + int64_t(col) * S_v;
+    const float2 * cs2 = reinterpret_cast<const float2 *>(curr_state + state_off);
+    float2       * st2 = reinterpret_cast<float2 *>(state + state_off);
+
+    float2 s_shard[pairs_per_lane];
+#pragma unroll
+    for (int r = 0; r < pairs_per_lane; ++r) {
+        s_shard[r] = __ldg(cs2 + r * lanes_per_col + lane_in_col);
+    }
+
+    if constexpr (REPLAY) {
+        const int     n_r = rep.n_rep[sequence];
+        const float * pk  = rep.pk  + int64_t(sequence) * rep.sk3 + int64_t(iq1)   * rep.sk1;
+        const float * pv  = rep.pv  + int64_t(sequence) * rep.sv3 + int64_t(h_idx) * rep.sv1;
+        const float * pgb = rep.pgb + int64_t(sequence) * rep.sg3 + int64_t(h_idx) * rep.sg1;
+
+        for (int t = 0; t < n_r; ++t) {
+            const float2 * pk2 = reinterpret_cast<const float2 *>(pk + int64_t(t) * rep.sk2);
+            float2 k_reg[pairs_per_lane];
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                k_reg[r] = __ldg(pk2 + r * lanes_per_col + lane_in_col);
+            }
+            const float g_val    = expf(__ldg(pgb + int64_t(t) * rep.sg2));
+            const float beta_val = __ldg(pgb + int64_t(rep.n_pend + t) * rep.sg2);
+            const float v_col    = __ldg(pv + int64_t(t) * rep.sv2 + col);
+
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
+                kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
+            }
+            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+            const float delta_col = (v_col - g_val * kv_col) * beta_val;
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                s_shard[r].x = fmaf(g_val, s_shard[r].x, k_reg[r].x * delta_col);
+                s_shard[r].y = fmaf(g_val, s_shard[r].y, k_reg[r].y * delta_col);
+            }
+        }
+        if (rep.keep) {
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                st2[r * lanes_per_col + lane_in_col] = s_shard[r];
+            }
+        }
+    }
+
+    float dt_val = 0.0f;
+    float a_sc   = 0.0f;
+    if constexpr (FUSE_GATES) {
+        dt_val = __ldg(gf.ssm_dt + h_idx);
+        a_sc   = __ldg(gf.ssm_a  + h_idx);
+    }
+
+    float * attn_data = dst + (int64_t(sequence) * n_tokens * H + h_idx) * S_v;
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const int64_t qk_off = int64_t(iq3) * sq3 + int64_t(t) * sq2 + int64_t(iq1) * sq1;
+        const float2 * __restrict__ q2  = reinterpret_cast<const float2 *>(q + qk_off);
+        const float2 * __restrict__ k2  = reinterpret_cast<const float2 *>(k + qk_off);
+        const float  * __restrict__ v_t = v + int64_t(sequence) * sv3 + int64_t(t) * sv2 + int64_t(h_idx) * sv1;
+
+        float2 k_reg[pairs_per_lane];
+#pragma unroll
+        for (int r = 0; r < pairs_per_lane; ++r) {
+            k_reg[r] = __ldg(k2 + r * lanes_per_col + lane_in_col);
+        }
+
+        float g_raw;
+        float beta_val;
+        if constexpr (FUSE_GATES) {
+            const float a_in = __ldg(gf.alpha_raw + int64_t(sequence) * gf.sa_s + int64_t(t) * gf.sa_t + int64_t(h_idx) * gf.sa_h);
+            const float ab   = a_in + dt_val;
+            const float sp   = (ab > 20.0f) ? ab : log1pf(expf(ab));
+            g_raw            = sp * a_sc;
+            const float b_in = __ldg(gf.beta_raw + int64_t(sequence) * gf.sb_s + int64_t(t) * gf.sb_t + int64_t(h_idx) * gf.sb_h);
+            beta_val         = 1.0f / (1.0f + expf(-b_in));
+        } else {
+            const int64_t gb_off = int64_t(sequence) * sb3 + int64_t(t) * sb2 + int64_t(h_idx) * sb1;
+            g_raw    = __ldg(g + gb_off);
+            beta_val = __ldg(beta + gb_off);
+        }
+        const float g_val = expf(g_raw);
+        const float v_col = __ldg(v_t + col);
+
+        if constexpr (REPLAY) {
+            if (rep.st[0] != nullptr) {
+                const bool first = (blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0);
+                if (first && h_idx < neqk1_magic.z) {
+                    float2 * dk2 = reinterpret_cast<float2 *>(
+                        rep.st[0] + int64_t(sequence) * rep.st3[0] + int64_t(t) * rep.st2[0] + int64_t(h_idx) * S_v);
+#pragma unroll
+                    for (int r = 0; r < pairs_per_lane; ++r) {
+                        dk2[r * lanes_per_col + lane_in_col] = k_reg[r];
+                    }
+                }
+                if (lane_in_col == 0) {
+                    rep.st[1][int64_t(sequence) * rep.st3[1] + int64_t(t) * rep.st2[1] + int64_t(h_idx) * S_v + col] = v_col;
+                }
+                if (first && lane_in_col == 0) {
+                    rep.st[2][int64_t(sequence) * rep.st3[2] + int64_t(t) * rep.st2[2] + h_idx] = g_raw;
+                    rep.st[3][int64_t(sequence) * rep.st3[3] + int64_t(t) * rep.st2[3] + h_idx] = beta_val;
+                }
+            }
+        }
+
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < pairs_per_lane; ++r) {
+            kv_shard = fmaf(s_shard[r].x, k_reg[r].x, kv_shard);
+            kv_shard = fmaf(s_shard[r].y, k_reg[r].y, kv_shard);
+        }
+        const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+        float attn_partial = 0.0f;
+#pragma unroll
+        for (int r = 0; r < pairs_per_lane; ++r) {
+            const int idx = r * lanes_per_col + lane_in_col;
+            s_shard[r].x = fmaf(g_val, s_shard[r].x, k_reg[r].x * delta_col);
+            s_shard[r].y = fmaf(g_val, s_shard[r].y, k_reg[r].y * delta_col);
+            const float2 qv = __ldg(q2 + idx);
+            attn_partial = fmaf(s_shard[r].x, qv.x, attn_partial);
+            attn_partial = fmaf(s_shard[r].y, qv.y, attn_partial);
+        }
+
+        const float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
+        if (lane_in_col == 0) {
+            attn_data[col] = attn_col * scale;
+        }
+        attn_data += S_v * H;
+    }
+
+    if (!(REPLAY && rep.keep)) {
+#pragma unroll
+        for (int r = 0; r < pairs_per_lane; ++r) {
+            st2[r * lanes_per_col + lane_in_col] = s_shard[r];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, g, beta, curr_state, dst, state, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, rep, gf);
+#endif
+}
+
 bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
                                           const ggml_tensor *               gdn,
                                           const ggml_cuda_gated_delta_net_fused_cache * cache) {
@@ -514,22 +735,42 @@ bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
     const ggml_tensor * src_v     = gdn->src[2];
     const ggml_tensor * src_g     = gdn->src[3];
     const ggml_tensor * src_state = gdn->src[5];
-    if (gdn->src[6] != nullptr || ggml_get_op_params_i32(gdn, 0) > 1) {
+    if (ggml_get_op_params_i32(gdn, 0) > 1) {
         return false;
     }
     const int64_t S_v      = src_v->ne[0];
     const int64_t H        = src_v->ne[1];
     const int64_t n_tokens = src_v->ne[2];
     const int64_t n_seqs   = src_v->ne[3];
-    if (S_v != 128 || n_tokens != 1 || src_g->ne[0] != 1) {
+    if (S_v != 128 || n_tokens < 1 || n_tokens > 8 || src_g->ne[0] != 1) {
         return false;
     }
     const float * state_d = cache ? cache->data : ((const float *) gdn->data + S_v * H * n_tokens * n_seqs);
     const int64_t sq1 = (int64_t) (src_q->nb[1] / sizeof(float));
+    const int64_t sq2 = (int64_t) (src_q->nb[2] / sizeof(float));
     const int64_t sq3 = (int64_t) (src_q->nb[3] / sizeof(float));
-    return gdn_n1_f2_ptrs_ok(
+    if (n_tokens == 1 && gdn->src[6] == nullptr) {
+        return gdn_n1_f2_ptrs_ok(
+            (const float *) src_q->data, (const float *) src_k->data,
+            (const float *) src_state->data, state_d, sq1, sq3);
+    }
+    gdn_replay_args rep = {};
+    if (gdn->src[6] != nullptr) {
+        const ggml_tensor * src_pend = gdn->src[6];
+        rep.pk  = (const float *) src_pend->data;
+        rep.sk1 = src_pend->nb[1] / sizeof(float);
+        rep.sk2 = src_pend->nb[2] / sizeof(float);
+        rep.sk3 = src_pend->nb[3] / sizeof(float);
+        if (cache != nullptr && cache->in_dst[0] != nullptr) {
+            rep.st[0]  = cache->in_dst[0];
+            rep.st2[0] = cache->in_nb2[0];
+            rep.st3[0] = cache->in_nb3[0];
+        }
+    }
+    return gdn_small_n_f2_ptrs_ok(
         (const float *) src_q->data, (const float *) src_k->data,
-        (const float *) src_state->data, state_d, sq1, sq3);
+        (const float *) src_state->data, state_d, sq1, sq2, sq3,
+        gdn->src[6] != nullptr ? &rep : nullptr);
 }
 
 static void ggml_cuda_op_gated_delta_net_impl(
@@ -670,25 +911,61 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (nv_opt_gdn() && (nv_is_130(cc) || nv_is_134(cc)) && S_v == 128 && n_tokens == 1 && !kda && !keep_rs && !src_pend &&
-            gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3)) {
-        const uint3 neqk1_magic = init_fastdiv_values(neqk1);
-        const uint3 rq3_magic   = init_fastdiv_values(rq3);
-        const ggml_cuda_gdn_gate_fusion gf = gates ? *gates : ggml_cuda_gdn_gate_fusion{};
-        const dim3 grid_dims(H, n_seqs, 128 / (2 * 2));
-        const dim3 block_dims(32, 2, 1);
-        if (gates != nullptr) {
-            gated_delta_net_n1_f2_sm60<true, 2><<<grid_dims, block_dims, 0, stream>>>(
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                H, sq1, sq3, sv1, sv3, sb1, sb3, neqk1_magic, rq3_magic, scale, gf);
-        } else {
-            gated_delta_net_n1_f2_sm60<false, 2><<<grid_dims, block_dims, 0, stream>>>(
-                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
-                H, sq1, sq3, sv1, sv3, sb1, sb3, neqk1_magic, rq3_magic, scale, gf);
+    if (nv_opt_gdn() && (nv_is_130(cc) || nv_is_134(cc)) && S_v == 128 && !kda && !keep_rs) {
+        if (n_tokens == 1 && !src_pend && gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3)) {
+            const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+            const uint3 rq3_magic   = init_fastdiv_values(rq3);
+            const ggml_cuda_gdn_gate_fusion gf = gates ? *gates : ggml_cuda_gdn_gate_fusion{};
+            const dim3 grid_dims(H, n_seqs, 128 / (2 * 2));
+            const dim3 block_dims(32, 2, 1);
+            if (gates != nullptr) {
+                gated_delta_net_n1_f2_sm60<true, 2><<<grid_dims, block_dims, 0, stream>>>(
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, sq1, sq3, sv1, sv3, sb1, sb3, neqk1_magic, rq3_magic, scale, gf);
+            } else {
+                gated_delta_net_n1_f2_sm60<false, 2><<<grid_dims, block_dims, 0, stream>>>(
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, sq1, sq3, sv1, sv3, sb1, sb3, neqk1_magic, rq3_magic, scale, gf);
+            }
+            return;
         }
-        return;
+        if (n_tokens >= 1 && n_tokens <= 8 &&
+                gdn_small_n_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq2, sq3, src_pend ? &rep : nullptr)) {
+            const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+            const uint3 rq3_magic   = init_fastdiv_values(rq3);
+            const ggml_cuda_gdn_gate_fusion gf = gates ? *gates : ggml_cuda_gdn_gate_fusion{};
+            const dim3 grid_dims(H, n_seqs, 128 / (2 * 2));
+            const dim3 block_dims(32, 2, 1);
+            if (src_pend != nullptr) {
+                if (gates != nullptr) {
+                    gated_delta_net_small_n_f2_sm60<true, true, 2><<<grid_dims, block_dims, 0, stream>>>(
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                        H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, rep, gf);
+                } else {
+                    gated_delta_net_small_n_f2_sm60<false, true, 2><<<grid_dims, block_dims, 0, stream>>>(
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                        H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, rep, gf);
+                }
+            } else {
+                if (gates != nullptr) {
+                    gated_delta_net_small_n_f2_sm60<true, false, 2><<<grid_dims, block_dims, 0, stream>>>(
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                        H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, rep, gf);
+                } else {
+                    gated_delta_net_small_n_f2_sm60<false, false, 2><<<grid_dims, block_dims, 0, stream>>>(
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                        H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                        neqk1_magic, rq3_magic, scale, rep, gf);
+                }
+            }
+            return;
+        }
     }
 
+    GGML_ASSERT(gates == nullptr);
     if (kda) {
         if (keep_rs) {
             GDN_LAUNCH(true, true, false);

@@ -12,15 +12,17 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
-// optional inline alpha-gate (softplus(alpha + dt) * a) + beta (sigmoid(beta)) fusion for NV130 N=1
+// optional inline alpha-gate (softplus(alpha + dt) * a) + beta (sigmoid(beta)) fusion for NV130 small-N
 struct ggml_cuda_gdn_gate_fusion {
     const float * alpha_raw = nullptr;
     const float * ssm_dt    = nullptr;
     const float * ssm_a     = nullptr;
     const float * beta_raw  = nullptr;
     int64_t       sa_h      = 0;
+    int64_t       sa_t      = 0;
     int64_t       sa_s      = 0;
     int64_t       sb_h      = 0;
+    int64_t       sb_t      = 0;
     int64_t       sb_s      = 0;
 };
 
