@@ -23,6 +23,11 @@
 - `[Done]` `17_089ae42` `NV130` wire `fp4_pair` fusion + `add_alloc_deps` + `ggml_backend_meta_graph_optimize` (`2xP100 27B NVFP4` warm ABBA: `pp256` `+0.66%`, `pp1024` `+0.49%`, `tg128` `+0.25%`)
 - `[Done]` `18_acf1657` `NV130`/`NV168` load-time inplace `BF16->F16` weight conversion (`NV130 4B BF16` `pp32` `+26.6%` / `pp256` `+13.0%`; `NV168 0.8B BF16` `pp32` `+33.7%` / `pp1k` `+10.0%`; `NV134` untouched)
 - `[Done]` `19_1ebb99a` `NV130` `F16 mr4` GEMV (`4B BF16->F16` `tg128` `38.0 -> 53.1 t/s`, `+39.8%`) + `Qwen3.5` `graph_mtp kv_only` prefill fast path
+- `[Done]` `20_9ce3557` merge upstream `b12973` (`qwen4exp`, internal ops) + `f8_e4m3` Qwen4 KV + 2-slot LRU `q8_1_cache` + `3:1` `no_dp4a_gemm` (`2a3f323`)
+- `[Done]` `22_3c5d9a2` `NV130` Pack A/B/C fused Norm/Act/HC/GDN/shexp pipelines, `Q6_K HFMA2` GEMV (`STACK:0`), 16B `fattn-tile`, flat `im2col` (`Qwen4` `+18%` TG, `27B` `42.5 t/s`)
+- `[Done]` `23_05b130e` `DFlash2` / `DSpark` `-sm tensor` fix + eliminate `200 MiB` (`84.6 ms/step`) `layer_inp_dev` host bounce
+- `[Done]` `24_1fa1d6a` `NV130`/`NV134`/`NV168` Sparse FA + multi-block `top-k-mask` (`Qwen4 128k` PP `+106.8%` / TG `+11.3%`), `q_hfma2` GMEM->SMEM pre-scale + 4-CTA L2 cap (`+4.7..5.8%` PP), `NV134` FP32/`dp4a` unlock (`+6.2%` TG), `Q8_0` KV GQA (`27B 64k` `+25.0%`)
 
 ## Queue
-- *(empty)*
+- `NV130`: `fp4_gemm BN=2..4` throughput under `27B NVFP4` MTP verify / `-np 2`
+- `NV130`: `super4 -> 2D tile4` in-place repacking (`LDG.128` + pre-merged `ql+qh` for K-quants)
