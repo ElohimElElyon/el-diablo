@@ -378,7 +378,7 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
 // Drops q_reg[] (streams __ldg(q2) in pass 2) and optionally fuses inline alpha/beta gates.
 // ---------------------------------------------------------------------------
 template <bool FUSE_GATES, int NUM_WARPS>
-#if NV130
+#if NV130 || NV134
 __launch_bounds__(32 * NUM_WARPS, NUM_WARPS == 2 ? 20 : 10)
 #else
 __launch_bounds__(32 * NUM_WARPS, 4)
@@ -403,7 +403,7 @@ static __global__ void gated_delta_net_n1_f2_sm60(
         const uint3   rq3_magic,
         float         scale,
         ggml_cuda_gdn_gate_fusion gf) {
-#if NV130
+#if NV130 || NV134
     constexpr int S_v            = 128;
     constexpr int cols_per_warp  = 2;
     constexpr int lanes_per_col  = 16;
@@ -503,7 +503,7 @@ bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_is_130(cc)) {
+    if (!nv_is_130(cc) && !nv_is_134(cc)) {
         return false;
     }
     if (gdn == nullptr || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32) {
@@ -670,7 +670,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (nv_opt_gdn() && nv_is_130(cc) && S_v == 128 && n_tokens == 1 && !kda && !keep_rs && !src_pend &&
+    if (nv_opt_gdn() && (nv_is_130(cc) || nv_is_134(cc)) && S_v == 128 && n_tokens == 1 && !kda && !keep_rs && !src_pend &&
             gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3)) {
         const uint3 neqk1_magic = init_fastdiv_values(neqk1);
         const uint3 rq3_magic   = init_fastdiv_values(rq3);

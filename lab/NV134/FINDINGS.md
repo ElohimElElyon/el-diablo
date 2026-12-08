@@ -31,3 +31,15 @@
 ## `stream_k` Dead-End (`GPU 3`, `mmq-config-pascal-dp4a.cuh`)
 
 - Enabling `stream_k = true` regressed `NV134` (15 SMs) across all `pp32..2048`: `Q4_K_M` `-0.5..-2.8%`, `Q5_K_M` `-0.5..-1.1%`, `Q8_0` `-1.0..-7.5%` (fixup overhead outweighs tail-wave savings). **Reverted**.
+
+## `NV134` Kernel Unlocks & Dead-Ends (`GPU 3`, `P104-100 8GB`)
+
+- **Unlocked pure-FP32 / `dp4a` paths (`gated_delta_net.cu`, `fusion.cu`, `vecdotq.cuh`, KEPT)**:
+  - `gated_delta_net_n1_f2_sm60` + inline `beta/alpha` gate fusion (pure FP32, `0` FP16 ops, `REG: 40/48, STACK: 0`): SenseNova-9B `tg128 +1.22%`, Qwen4 sidecar `+0.5%`.
+  - `super_q6_K_x4` `uint2` (`LDG.E.64`) in `vecdotq.cuh` (`STACK: 0`): SenseNova-9B `tg128 +1.45%`.
+  - `MMVQ gate+up+GLU` fusion in `fusion.cu` (`nv_opt_q()`): SenseNova-9B `tg128 +3.72%`, Qwen4 sidecar `+1.4%` (unlike `NV130`, `NV134` `dp4a` MMVQ benefits strongly).
+  - Combined (`23_05b130e -> build-exp`, `q8_0` KV): SenseNova-Loop-9B `tg128 18.57 -> 19.73 t/s` (**`+6.2%`**), `d=16k 15.89 -> 16.76` (**`+5.5%`**); Qwen4-35B-A3B `UD-Q5_K_XL` (`-ot exps=CPU`) `tg128 27.90 -> 28.58 t/s` (**`+2.4%`**). Gates: `GATED_DELTA_NET 94/94`, `MUL_MAT 653/653`, `MUL_MAT_ID 280/280`, `FLASH_ATTN_EXT 4466/4466` PASS, greedy `--temp 0` 100% exact match.
+- **Dead-ends on `NV134` (reverted)**:
+  - `q8_0_row_mmvq_sm60`: `0.0%` neutral (`28.58` vs `28.60`) because upstream `dp4a` `super_q8_0_x4` MMVQ already matches it.
+  - 2-acc `__dp4a` ILP in `MMQ` (`vecdotq.cuh`): SenseNova-9B `pp512` regressed `-2.13%` (`301.87 -> 295.45`) because `MMQ` 2D tiles already saturate `IDP4A` ILP and extra accumulators/`IADD` add overhead.
+  - `Q8_0` KV `ncols2 > 1` (`fattn-vec.cuh`): `D=256 ncols2=4` hit `REG: 255` on 15 SMs and regressed `d=16k` (`16.76 -> 15.89`); restricted to `NV130`/`NV168`.

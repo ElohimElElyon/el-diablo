@@ -591,6 +591,35 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }
 
+// Load each Q8_0 K block once and reuse across all ncols GQA heads (pure INT/dp4a + FP32).
+template <int D, int nthreads, int ncols>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_q8_0_multi(
+        const char * GGML_CUDA_RESTRICT K_c,
+        const int Q_q8[ncols][1 > D/(sizeof(int)*nthreads) ? 1 : D/(sizeof(int)*nthreads)],
+        const float2 Q_ds[ncols][1 > D/(sizeof(int)*nthreads) ? 1 : D/(sizeof(int)*nthreads)],
+        float sums[ncols]) {
+    const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        sums[j] = 0.0f;
+    }
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+        const int ib   = k_KQ / QI8_0;
+        const int iqs  = k_KQ % QI8_0;
+
+        int v;
+        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
+        const float kd = __half2float(K_q8_0[ib].d);
+        const int r = k_KQ_0 / nthreads;
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            sums[j] += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[j][r], kd, Q_ds[j][r].x);
+        }
+    }
+}
+
 // Fast FP16 HFMA2 vector FA kernel for non-TC fast-FP16 GPUs (NV130 sm_60, NV168 sm_75).
 template<int D, int ncols1, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1>
 __launch_bounds__(
@@ -703,7 +732,8 @@ static __global__ void flash_attn_ext_vec_hfma2(
     const int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
     __builtin_assume(tid < nthreads);
 
-    constexpr int ne_KQ      = ncols*D;
+    // Ensure KQ holds both Q quantization (ncols*D) and softmax scores (ncols*nthreads when D < nthreads).
+    constexpr int ne_KQ      = ncols*(D > nthreads ? D : nthreads);
     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
     std::conditional_t<fp16_vec_acc, half2, float2> VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
     __shared__ std::conditional_t<fp16_vec_acc, half, float> KQ[ne_KQ > ne_combine ? ne_KQ : ne_combine];
@@ -905,6 +935,24 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         KQ_reg[j] = sum;
                     }
                 }
+            } else if constexpr (type_K == GGML_TYPE_Q8_0 && ncols > 1) {
+                float sums[ncols];
+                vec_dot_fattn_vec_KQ_q8_0_multi<D, nthreads_KQ, ncols>(K_cur, Q_i32, Q_ds, sums);
+                const float mask_val = (ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    float sum = warp_reduce_sum<nthreads_KQ>(sums[j]);
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
+                    if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                        sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                    }
+                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                    if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+                        KQ_reg[j] = sum;
+                    }
+                }
             } else {
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
@@ -1046,11 +1094,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
     }
 
     if (sinks && blockIdx.y == 0) {
+        // Keep j compile-time constant so VKQ/KQ_max/KQ_sum stay in registers (STACK: 0).
 #pragma unroll
-        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
-            if (j0 + nwarps > ncols && j >= ncols) {
-                break;
+        for (int j = 0; j < ncols; ++j) {
+            if ((j % nwarps) != int(threadIdx.y)) {
+                continue;
             }
             const float sink         = ((const float *) sinks)[head0 + (j % ncols2)];
             const float kqmax_new_j  = fmaxf(sink, KQ_max[j]);
@@ -1184,8 +1232,13 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
     }
 
-    if (gridDim.y != 1 && tid < ncols && (ncols1 == 1 || col_Q_0 + (tid / ncols2) < int(ne01.z))) {
-        dst_meta[((sequence*int(ne01.z) + col_Q_0 + (tid / ncols2))*ne02 + head0 + (tid % ncols2))*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+    if (gridDim.y != 1) {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            if (tid == j && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                dst_meta[((sequence*int(ne01.z) + col_Q_0 + (j / ncols2))*ne02 + head0 + (j % ncols2))*gridDim.y + blockIdx.y] = make_float2(KQ_max[j], KQ_sum[j]);
+            }
+        }
     }
 #else
     GGML_UNUSED_VARS(Q_ptr_f2, K_ptr, V_ptr, mask_ptr_h, sinks_ptr_f, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
@@ -1227,22 +1280,37 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
 
     const int  id     = ggml_cuda_get_device();
     const int  cc     = ggml_cuda_info().devices[id].cc;
+    const int  nsm    = ggml_cuda_info().devices[id].nsm;
     const bool has_tc = ggml_cuda_info().devices[id].has_tensor_cores;
-    const bool f8_kv  = (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3);
-    if (nv_opt_fa() && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
+    constexpr bool f8_kv = (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3);
+    constexpr bool q8_kv = (type_K == GGML_TYPE_Q8_0    && type_V == GGML_TYPE_Q8_0);
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+    const int  gqa_ratio  = Q->ne[2] / K->ne[2];
+    const bool can_gqa    = Q->ne[1] == 1 && max_bias == 0.0f && (!mask || mask->ne[2] == 1);
+    // Only share GQA heads for Q8_0 KV once KV tiles fill the SMs (avoids short-context grid underutilization).
+    const int64_t q8_gqa_blocks = K->ne[2] * Q->ne[3] * (K->ne[1] / D);
+    const bool can_gqa_q8 = q8_kv && can_gqa && (gqa_ratio % 2 == 0) &&
+        q8_gqa_blocks >= int64_t(nv_thresh::fa_q8_gqa_min_blk_per_sm) * nsm;
+    const bool use_hfma2_chip = nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc);
+    if (nv_opt_fa() && use_hfma2_chip &&
             !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
             (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2]))) {
-        const ggml_tensor * K    = dst->src[1];
-        const ggml_tensor * mask = dst->src[3];
-        float max_bias = 0.0f;
-        memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
-        const int gqa_ratio = Q->ne[2] / K->ne[2];
-        const bool can_gqa_f8 = f8_kv && Q->ne[1] == 1 && max_bias == 0.0f && (!mask || mask->ne[2] == 1);
+        const bool can_gqa_f8 = f8_kv && can_gqa;
         auto dispatch_hfma2_n1 = [&](auto ncols2_tag) {
             constexpr int ncols2 = decltype(ncols2_tag)::value;
             if (logit_softcap == 0.0f) ggml_cuda_flash_attn_ext_vec_case_impl_hfma2<D, 1, type_K, type_V, false, ncols2>(ctx, dst);
             else                       ggml_cuda_flash_attn_ext_vec_case_impl_hfma2<D, 1, type_K, type_V, true,  ncols2>(ctx, dst);
         };
+        if constexpr (q8_kv) {
+            // Q8_0 KV uses nthreads_KQ/V = min(D/4, 32), so ncols2 up to 8 stays under 255 regs (STACK: 0).
+            if (can_gqa_q8 && gqa_ratio % 8 == 0) { dispatch_hfma2_n1(std::integral_constant<int, 8>{}); return; }
+            if (can_gqa_q8 && gqa_ratio % 6 == 0) { dispatch_hfma2_n1(std::integral_constant<int, 6>{}); return; }
+            if (can_gqa_q8 && gqa_ratio % 4 == 0) { dispatch_hfma2_n1(std::integral_constant<int, 4>{}); return; }
+            if (can_gqa_q8 && gqa_ratio % 2 == 0) { dispatch_hfma2_n1(std::integral_constant<int, 2>{}); return; }
+        }
         // Cap ncols2 <= 4 and ncols2 * D <= 512 so Q_reg + VKQ stay under 255 regs/thread (STACK: 0).
         if constexpr (4 * D <= 512) {
             if (can_gqa_f8 && gqa_ratio % 4 == 0) { dispatch_hfma2_n1(std::integral_constant<int, 4>{}); return; }
