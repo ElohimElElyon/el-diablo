@@ -25,7 +25,7 @@ Stock `llama.cpp` runs with `q8_0` KV cache; `el-diablo` runs with `f8_e4m3` KV 
 
 | Model | Quant | Setup | Prompt 512 | Generation | With MTP | Max Context |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| `waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF` | `NVFP4` | 2x P100 tensor | 191.7 -> **312.6** (+63%) | 20.5 -> **42.5** (+107%) | **50.8** (`n=3`) | 256k |
+| `waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF` | `NVFP4` | 2x P100 tensor | 191.7 -> **312.6** (+63%) | 20.5 -> **42.5** (+107%) | **59.8** (`n=2`) | 256k |
 | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q4_K_M` | 2x P100 tensor | 723.8 -> **1153.9** (+59%) | 45.7 -> **78.4** (+71%) | **81.5** (`n=1`) | 256k |
 | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q5_K_XL` | 2x P100 tensor | 705.6 -> **1119.0** (+59%) | 44.9 -> **77.2** (+72%) | **91.1** (`n=2`) | 192k |
 | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q6_K_XL` | 2x P100 tensor | 683.8 -> **1046.0** (+53%) | 45.3 -> **78.8** (+74%) | **83.1** (`n=2`) | 128k |

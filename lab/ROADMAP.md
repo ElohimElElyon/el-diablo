@@ -27,7 +27,7 @@
 - `[Done]` `22_3c5d9a2` `NV130` Pack A/B/C fused Norm/Act/HC/GDN/shexp pipelines, `Q6_K HFMA2` GEMV (`STACK:0`), 16B `fattn-tile`, flat `im2col` (`Qwen4` `+18%` TG, `27B` `42.5 t/s`)
 - `[Done]` `23_05b130e` `DFlash2` / `DSpark` `-sm tensor` fix + eliminate `200 MiB` (`84.6 ms/step`) `layer_inp_dev` host bounce
 - `[Done]` `24_1fa1d6a` `NV130`/`NV134`/`NV168` Sparse FA + multi-block `top-k-mask` (`Qwen4 128k` PP `+106.8%` / TG `+11.3%`), `q_hfma2` GMEM->SMEM pre-scale + 4-CTA L2 cap (`+4.7..5.8%` PP), `NV134` FP32/`dp4a` unlock (`+6.2%` TG), `Q8_0` KV GQA (`27B 64k` `+25.0%`)
+- `[Done]` `25_f54ee8c` `NV130`/`NV134` paired-row `fp4_gemm_pair_h2_sm60` (`BN=2..8`) + fused `gated_delta_net_small_n_f2_sm60` (`n=1..8`, `REPLAY=1`): `27B NVFP4` `pp2..8` `+9.4..+36.9%`, live `MTP_2` `53.9 -> 59.8 t/s` (`+11.0%` CODE) / `48.7 -> 57.1 t/s` (`+17.3%` CHAT)
 
 ## Queue
-- `NV130`: `fp4_gemm BN=2..4` throughput under `27B NVFP4` MTP verify / `-np 2`
 - `NV130`: `super4 -> 2D tile4` in-place repacking (`LDG.128` + pre-merged `ql+qh` for K-quants)
