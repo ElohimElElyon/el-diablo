@@ -2,6 +2,105 @@
 #include "convert.cuh"
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
+#define CUDA_TOP_K_MASK_FILL_BLOCK 256
+#define CUDA_TOP_K_MASK_FILL_UNROLL 2
+
+// Multi-block -inf fill for decode (small nrows, large n_kv) so all SMs saturate memory bandwidth.
+template <typename T>
+static __global__ void top_k_mask_fill_kernel(
+        T * dst, const int64_t n_kv, const int64_t ne1, const int64_t ne2,
+        const int64_t sd1, const int64_t sd2, const int64_t sd3, const bool vec) {
+    const int64_t ir = blockIdx.y;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    T * dst_row = dst + i1*sd1 + i2*sd2 + i3*sd3;
+    const T ninf = ggml_cuda_cast<T>(-INFINITY);
+
+    if (vec) {
+        constexpr int nv = sizeof(int4)/sizeof(T);
+        T fill[nv];
+#pragma unroll
+        for (int j = 0; j < nv; ++j) {
+            fill[j] = ninf;
+        }
+        const int4 fill4 = *(const int4 *) fill;
+        const int64_t n_vec = n_kv / nv;
+        const int64_t base = int64_t(blockIdx.x) * CUDA_TOP_K_MASK_FILL_BLOCK * CUDA_TOP_K_MASK_FILL_UNROLL + threadIdx.x;
+#pragma unroll
+        for (int u = 0; u < CUDA_TOP_K_MASK_FILL_UNROLL; ++u) {
+            const int64_t idx = base + int64_t(u) * CUDA_TOP_K_MASK_FILL_BLOCK;
+            if (idx < n_vec) {
+                ((int4 *) dst_row)[idx] = fill4;
+            }
+        }
+    } else {
+        const int64_t base = int64_t(blockIdx.x) * CUDA_TOP_K_MASK_FILL_BLOCK * 8 + threadIdx.x;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int64_t idx = base + int64_t(u) * CUDA_TOP_K_MASK_FILL_BLOCK;
+            if (idx < n_kv) {
+                dst_row[idx] = ninf;
+            }
+        }
+    }
+}
+
+template <typename T>
+static __global__ void top_k_mask_scatter_kernel(
+        const T * mask, const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const int64_t n_kv, const int64_t ne1, const int64_t ne2,
+        const int64_t m1, const int64_t m2, const int64_t m3,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sm1, const int64_t sm2, const int64_t sm3,
+        const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_top + n_extra) {
+        return;
+    }
+
+    const int64_t ir = blockIdx.y;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    const T       * mask_row  = mask  + (i1 % m1)*sm1 + (i2 % m2)*sm2 + (i3 % m3)*sm3;
+    T             * dst_row   = dst   + i1*sd1 + i2*sd2 + i3*sd3;
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+
+    if (i >= n_top) {
+        const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
+        if (c >= 0 && c < n_kv) {
+            dst_row[c] = mask_row[c];
+        }
+        return;
+    }
+
+    const int32_t p = top_k_row[i*sk0];
+    if (p < 0 || p >= n_pick) {
+        return;
+    }
+    if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
+        return;
+    }
+    if (!blocks) {
+        if (p < n_kv) {
+            dst_row[p] = mask_row[p];
+        }
+        return;
+    }
+    for (int64_t k = 0; k < n_blk; ++k) {
+        const int32_t c = blocks[k*sb0 + p*sb1];
+        if (c >= 0 && c < n_kv) {
+            dst_row[c] = mask_row[c];
+        }
+    }
+}
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
 template <typename T>
@@ -105,8 +204,47 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
+    const int64_t nrows = ggml_nrows(dst);
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc)) && nrows > 0 && nrows < 32 && n_kv >= 16384) {
+        constexpr int nv = sizeof(int4)/sizeof(T);
+        const int64_t fill_items = vec ? (n_kv / nv) : n_kv;
+        const int64_t fill_per_block = vec
+            ? int64_t(CUDA_TOP_K_MASK_FILL_BLOCK) * CUDA_TOP_K_MASK_FILL_UNROLL
+            : int64_t(CUDA_TOP_K_MASK_FILL_BLOCK) * 8;
+        const dim3 fill_block(CUDA_TOP_K_MASK_FILL_BLOCK, 1, 1);
+        const dim3 fill_grid((fill_items + fill_per_block - 1) / fill_per_block, nrows, 1);
+        top_k_mask_fill_kernel<T><<<fill_grid, fill_block, 0, ctx.stream()>>>(
+            (T *) dst->data, n_kv, dst->ne[1], dst->ne[2],
+            dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T), vec);
+
+        const int64_t n_top   = top_k->ne[0];
+        const int64_t n_extra = extra ? extra->ne[0] : 0;
+        const int64_t n_scatter = n_top + n_extra;
+        if (n_scatter > 0) {
+            const dim3 scatter_block(CUDA_TOP_K_MASK_FILL_BLOCK, 1, 1);
+            const dim3 scatter_grid((n_scatter + CUDA_TOP_K_MASK_FILL_BLOCK - 1) / CUDA_TOP_K_MASK_FILL_BLOCK, nrows, 1);
+            top_k_mask_scatter_kernel<T><<<scatter_grid, scatter_block, 0, ctx.stream()>>>(
+                (const T *) mask->data, (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (T *) dst->data,
+                n_kv, dst->ne[1], dst->ne[2],
+                mask->ne[1], mask->ne[2], mask->ne[3],
+                n_top, n_pick, blocks ? blocks->ne[0] : 1, n_extra,
+                mask->nb[1]/sizeof(T), mask->nb[2]/sizeof(T), mask->nb[3]/sizeof(T),
+                dst->nb[1]/sizeof(T),  dst->nb[2]/sizeof(T),  dst->nb[3]/sizeof(T),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        }
+        return;
+    }
+
     const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
-    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+    const dim3 grid_dims(nrows, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_mask_kernel<T>, launch_params,
