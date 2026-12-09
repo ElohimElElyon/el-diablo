@@ -1348,13 +1348,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
                     tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
             }
+            const bool is_block128_mm = scale_meta && t_meta->type == GGML_TYPE_F8_E4M3 &&
+                    scale_meta->ne[0] == (t_meta->ne[0] + 127) / 128 &&
+                    scale_meta->ne[1] == (t_meta->ne[1] + 127) / 128 &&
+                    scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1;
+            const bool is_block128_mmid = scale_meta && t_meta->type == GGML_TYPE_F8_E4M3 &&
+                    scale_meta->ne[0] == (t_meta->ne[0] + 127) / 128 &&
+                    scale_meta->ne[1] == (t_meta->ne[1] + 127) / 128 &&
+                    scale_meta->ne[2] == t_meta->ne[2] && scale_meta->ne[3] == 1;
             if (scale_meta && op == GGML_OP_MUL_MAT && !ggml_is_scalar(scale_meta) &&
-                    !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1])) {
+                    !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1]) &&
+                    !is_block128_mm) {
                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar or have one value per output channel", scale_name.c_str()));
             }
             if (scale_meta && op == GGML_OP_MUL_MAT_ID && !ggml_is_scalar(scale_meta) &&
                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[2]) &&
-                    !(scale_meta->ne[0] == t_meta->ne[1] && scale_meta->ne[1] == t_meta->ne[2] && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1)) {
+                    !(scale_meta->ne[0] == t_meta->ne[1] && scale_meta->ne[1] == t_meta->ne[2] && scale_meta->ne[2] == 1 && scale_meta->ne[3] == 1) &&
+                    !is_block128_mmid) {
                 throw std::runtime_error(format("weight scale tensor '%s' must be scalar, per expert or per output channel and expert", scale_name.c_str()));
             }
         }

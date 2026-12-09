@@ -1307,6 +1307,106 @@ static void ggml_cpu_bf16_to_vec_dot_type(const ggml_bf16_t * x, void * y, int64
 }
 
 // apply the scale of a (src[2]) carried by ggml_mul_mat_ext, broadcast over dst
+static bool ggml_is_fp8_block128_scale(const struct ggml_tensor * w, const struct ggml_tensor * s, bool is_mmid) {
+    if (!s || w->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    const int64_t kb = (w->ne[0] + 127) / 128;
+    const int64_t nb = (w->ne[1] + 127) / 128;
+    if (kb <= 1 && nb <= 1) {
+        return false;
+    }
+    if (is_mmid) {
+        return s->ne[0] == kb && s->ne[1] == nb && s->ne[2] == w->ne[2] && s->ne[3] == 1;
+    }
+    return s->ne[0] == kb && s->ne[1] == nb && s->ne[2] == 1 && s->ne[3] == 1;
+}
+
+#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+static inline float ggml_avx2_hsum_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+static void ggml_fp8_block128_row_x4(
+        int64_t k, const uint8_t * w_row, const float * const * x_rows, int n_tok,
+        const char * s_row, size_t s_nb0, float * out) {
+#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+    const __m128i zero      = _mm_setzero_si128();
+    const __m128i sign_mask = _mm_set1_epi16((short) 0x8000u);
+    const __m128i exp_mask  = _mm_set1_epi16((short) 0x3F80u);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    const int64_t k_full = k & ~127LL;
+    for (int64_t k0 = 0; k0 < k_full; k0 += 128) {
+        __m256 b0 = _mm256_setzero_ps();
+        __m256 b1 = _mm256_setzero_ps();
+        __m256 b2 = _mm256_setzero_ps();
+        __m256 b3 = _mm256_setzero_ps();
+        const uint8_t * wp = w_row + k0;
+        const float * x0 = x_rows[0] + k0;
+        const float * x1 = (n_tok > 1) ? (x_rows[1] + k0) : x0;
+        const float * x2 = (n_tok > 2) ? (x_rows[2] + k0) : x0;
+        const float * x3 = (n_tok > 3) ? (x_rows[3] + k0) : x0;
+        for (int kk = 0; kk < 128; kk += 8) {
+            const __m128i w8  = _mm_loadl_epi64((const __m128i *) (wp + kk));
+            const __m128i p   = _mm_unpacklo_epi8(zero, w8);
+            const __m128i h16 = _mm_or_si128(_mm_and_si128(p, sign_mask), _mm_and_si128(_mm_srli_epi16(p, 1), exp_mask));
+            const __m256  wf  = _mm256_cvtph_ps(h16);
+            b0 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x0 + kk), b0);
+            if (n_tok > 1) b1 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x1 + kk), b1);
+            if (n_tok > 2) b2 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x2 + kk), b2);
+            if (n_tok > 3) b3 = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x3 + kk), b3);
+        }
+        const __m256 sc = _mm256_set1_ps((*(const float *) (s_row + (k0 >> 7) * s_nb0)) * 256.0f);
+        acc0 = _mm256_fmadd_ps(b0, sc, acc0);
+        if (n_tok > 1) acc1 = _mm256_fmadd_ps(b1, sc, acc1);
+        if (n_tok > 2) acc2 = _mm256_fmadd_ps(b2, sc, acc2);
+        if (n_tok > 3) acc3 = _mm256_fmadd_ps(b3, sc, acc3);
+    }
+
+    out[0] = ggml_avx2_hsum_ps(acc0);
+    if (n_tok > 1) out[1] = ggml_avx2_hsum_ps(acc1);
+    if (n_tok > 2) out[2] = ggml_avx2_hsum_ps(acc2);
+    if (n_tok > 3) out[3] = ggml_avx2_hsum_ps(acc3);
+
+    if (k_full < k) {
+        const float sc = *(const float *) (s_row + (k_full >> 7) * s_nb0);
+        const int n = (int) (k - k_full);
+        for (int t = 0; t < n_tok; ++t) {
+            float partial = 0.0f;
+            ggml_vec_dot_f8_e4m3_f32(n, &partial, 0, w_row + k_full, 0, x_rows[t] + k_full, 0, 1);
+            out[t] += partial * sc;
+        }
+    }
+#else
+    for (int t = 0; t < n_tok; ++t) {
+        out[t] = ggml_vec_dot_f8_e4m3_block128_f32(k, w_row, x_rows[t], s_row, s_nb0);
+    }
+#endif
+}
+
+static float ggml_vec_dot_f8_e4m3_block128_f32(
+        int64_t k, const uint8_t * w_row, const float * x_row, const char * s_row, size_t s_nb0) {
+    float acc = 0.0f;
+    for (int64_t k0 = 0; k0 < k; k0 += 128) {
+        const int n = (int) MIN(128, k - k0);
+        float partial = 0.0f;
+        ggml_vec_dot_f8_e4m3_f32(n, &partial, 0, w_row + k0, 0, x_row + k0, 0, 1);
+        const float sc = *(const float *) (s_row + (k0 / 128) * s_nb0);
+        acc += partial * sc;
+    }
+    return acc;
+}
+
 static void ggml_compute_forward_mul_mat_scale(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1344,6 +1444,27 @@ void ggml_compute_forward_mul_mat(
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
+
+    if (ggml_is_fp8_block128_scale(src0, dst->src[2], false) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        const struct ggml_tensor * sc = dst->src[2];
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+        const int64_t r2 = ne2 / src0->ne[2], r3 = ne3 / src0->ne[3];
+        const int64_t total_rows = ne0 * ne1 * ne2 * ne3;
+        for (int64_t idx = params->ith; idx < total_rows; idx += params->nth) {
+            const int64_t i0 = idx % ne0;
+            const int64_t t1 = idx / ne0;
+            const int64_t i1 = t1 % ne1;
+            const int64_t t2 = t1 / ne1;
+            const int64_t i2 = t2 % ne2;
+            const int64_t i3 = t2 / ne2;
+            const uint8_t * w_row = (const uint8_t *) ((const char *) src0->data + i0*src0->nb[1] + (i2/r2)*src0->nb[2] + (i3/r3)*src0->nb[3]);
+            const float   * x_row = (const float   *) ((const char *) src1->data + i1*src1->nb[1] + i2*src1->nb[2] + i3*src1->nb[3]);
+            const char    * s_row = (const char    *) sc->data + (i0 / 128) * sc->nb[1];
+            float * dp = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+            ggml_fp8_block128_row_x4(src0->ne[0], w_row, &x_row, 1, s_row, sc->nb[0], &dp[i0]);
+        }
+        return;
+    }
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
@@ -1818,6 +1939,41 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_barrier(params->threadpool);
+
+    if (ggml_is_fp8_block128_scale(src0, dst->src[3], true) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        const struct ggml_tensor * sc = dst->src[3];
+        const int64_t dr0 = (ne01 + nth - 1) / nth;
+        const int64_t r0_start = dr0 * ith;
+        const int64_t r0_end   = MIN(r0_start + dr0, ne01);
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            const int64_t cne1 = matrix_row_counts[cur_a];
+            if (cne1 == 0) {
+                continue;
+            }
+            const char * w_exp = (const char *) src0->data + cur_a * nb02;
+            const char * s_exp = (const char *) sc->data   + cur_a * sc->nb[2];
+            for (int64_t t0 = 0; t0 < cne1; t0 += 4) {
+                const int nt = (int) MIN(4, cne1 - t0);
+                const float * x_ptrs[4];
+                float       * d_ptrs[4];
+                for (int j = 0; j < nt; ++j) {
+                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, t0 + j);
+                    x_ptrs[j] = (const float *) ((const char *) src1->data + (rm.i1 % src1->ne[1]) * nb11 + rm.i2 * nb12);
+                    d_ptrs[j] = (float       *) ((char       *) dst->data  + rm.i1 * nb1 + rm.i2 * nb2);
+                }
+                for (int64_t row = r0_start; row < r0_end; ++row) {
+                    const uint8_t * w_row = (const uint8_t *) (w_exp + row * nb01);
+                    const char    * s_row = s_exp + (row >> 7) * sc->nb[1];
+                    float vals[4];
+                    ggml_fp8_block128_row_x4(ne00, w_row, x_ptrs, nt, s_row, sc->nb[0], vals);
+                    for (int j = 0; j < nt; ++j) {
+                        d_ptrs[j][row] = vals[j];
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];

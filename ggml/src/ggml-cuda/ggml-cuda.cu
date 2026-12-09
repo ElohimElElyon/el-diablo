@@ -2509,6 +2509,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return false;
         }
     }
+    if (nv_opt_fp8() && nv_is_130(cc) && src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_fp8_is_block128(src0, ggml_get_src_scale(dst, 0), false)) {
+        if (ggml_cuda_mul_mat_fp8_block128_nv(ctx, src0, src1, dst, ggml_get_src_scale(dst, 0))) {
+            return true;
+        }
+    }
     if (nv_opt_fp8() && nv_is_130(cc) && src0->type == GGML_TYPE_F8_E4M3 && ne11 >= 2 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
         const ggml_tensor * weight_scale = (w_scale && ggml_nelements(w_scale) == 1) ? w_scale : nullptr;
@@ -2599,6 +2604,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         return false;
     }
+    if (nv_opt_fp8() && nv_is_130(cc) && ggml_cuda_fp8_is_block128(src0, ggml_get_src_scale(dst, 0), true) &&
+            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        return false;
+    }
 
     if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc)) {
         return false;
@@ -2650,6 +2659,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         if (nv_opt_q() && nv_is_130(cc) && ggml_cuda_is_q_hfma2_type(src0->type)) {
             if (ggml_cuda_mul_mat_id_q_hfma2(ctx, src0, src1, ids, dst)) {
                 return false;
+            }
+        }
+        if (nv_opt_fp8() && nv_is_130(cc) && ggml_cuda_fp8_is_block128(src0, ggml_get_src_scale(dst, 0), true)) {
+            if (ggml_cuda_mul_mat_id_fp8_block128_nv(ctx, src0, src1, ids, dst, ggml_get_src_scale(dst, 0))) {
+                return true;
             }
         }
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ

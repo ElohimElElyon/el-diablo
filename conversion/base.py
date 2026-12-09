@@ -706,7 +706,10 @@ class ModelBase:
             if isinstance(group, dict) and group.get("weights", {}).get("type") == "float"
             and group.get("weights", {}).get("num_bits") == 8
         ]
-        unsupported_layout = quant_config.get("weight_block_size") is not None or any(
+        weight_block_size = quant_config.get("weight_block_size")
+        unsupported_layout = (
+            weight_block_size is not None and list(weight_block_size) != [128, 128]
+        ) or any(
             config.get("strategy") not in (None, "tensor", "channel")
             or config.get("block_structure") is not None or config.get("group_size") is not None
             for config in fp8_configs
@@ -750,10 +753,15 @@ class ModelBase:
                 continue
 
             scale = self.model_tensors[scale_name]()
-            # Accept per-tensor or per-output-channel scale layouts.
+            # Accept per-tensor, per-output-channel, or 128x128 block scale layouts.
             scale_size = prod(scale.shape)
             is_channel_scale = 1 <= scale.ndim <= weight.ndim and scale.shape[0] == weight.shape[0] and all(size == 1 for size in scale.shape[1:])
-            if unsupported_layout or (scale_size != 1 and not is_channel_scale):
+            is_block128_scale = (
+                weight.ndim == 2 and scale.ndim == 2
+                and scale.shape[0] == (weight.shape[0] + 127) // 128
+                and scale.shape[1] == (weight.shape[1] + 127) // 128
+            )
+            if unsupported_layout or (scale_size != 1 and not is_channel_scale and not is_block128_scale):
                 if quant_config.get("quant_method") in ("modelopt", "modelopt_mixed") and scale_name.endswith("_scale_inv"):
                     continue
                 if self._is_nvfp4_compressed_tensors(quant_config.get("quant_method"), quant_config.get("format"), quant_config.get("config_groups") or {}):
@@ -761,7 +769,7 @@ class ModelBase:
                 raise ValueError(
                     f"FP8 weight {weight_name!r} has an unsupported block/group scale "
                     f"(scale shape {list(scale.shape)}, weight shape {list(weight.shape)}); "
-                    f"only per-tensor or per-output-channel scales are supported. "
+                    f"only per-tensor, per-output-channel, or 128x128 block scales are supported. "
                     f"Re-run with --fp8-as-q8 to dequantize instead.")
 
             merged_name = expert_pattern.sub(r"\1.", weight_name)
@@ -775,7 +783,12 @@ class ModelBase:
             if any(new_name.endswith("_norm.weight") or self.tensor_force_quant(weight_name, new_name, bid, weight.ndim) != gguf.GGMLQuantizationType.F8_E4M3 for new_name in new_names):
                 self._fp8_e4m3_preserved.discard(weight_name)
                 continue
-            if scale_size != 1:
+            if is_block128_scale:
+                if len(new_names) != 1:
+                    self._fp8_e4m3_preserved.discard(weight_name)
+                    channel_scale_fallback.append(weight_name)
+                    continue
+            elif scale_size != 1:
                 transformed = self._transform_fp8_scale(weight_name, scale.reshape(-1, 1)) if weight.ndim == 2 else None
                 if transformed is None or len(transformed) != len(new_names):
                     self._fp8_e4m3_preserved.discard(weight_name)
@@ -814,9 +827,18 @@ class ModelBase:
                         gen = self.model_tensors[name]
                         self.model_tensors[name] = lambda gen=gen: gen().float()
 
-        for weight_name, (scale_name, scale, new_names, shape) in candidates.items():
-            scale = LazyTorchTensor.to_eager(scale).float().flatten()
-            output_scales = tuple(LazyTorchTensor.to_eager(s).float().flatten() for s in channel_scales.get(weight_name, (scale,) * len(new_names)))
+        while candidates:
+            weight_name, (scale_name, scale, new_names, shape) = candidates.popitem()
+            is_b128 = (
+                len(shape) == 2 and scale.ndim == 2
+                and scale.shape[0] == (shape[0] + 127) // 128
+                and scale.shape[1] == (shape[1] + 127) // 128
+                and prod(scale.shape) > 1
+            )
+            scale = LazyTorchTensor.to_eager(scale).float().clone()
+            if not is_b128:
+                scale = scale.flatten()
+            output_scales = tuple(LazyTorchTensor.to_eager(s).float().flatten() for s in channel_scales.get(weight_name, ())) if weight_name in channel_scales else (scale,) * len(new_names)
 
             weight_prefix = weight_name.removesuffix(".weight")
             # Transformers fine-grained FP8 uses activation_scale while ModelOpt uses input_scale.
@@ -868,11 +890,13 @@ class ModelBase:
         for name, values in chain(scale_tensors.items(), input_scale_tensors.items()):
             if isinstance(values, list):
                 values.sort(key=lambda item: item[0])
-                arrays = [np.asarray(item[1], dtype=np.float32).reshape(-1) for item in values]
+                arrays = [np.asarray(item[1], dtype=np.float32) for item in values]
                 if all(a.size == 1 for a in arrays):
-                    scale = np.array([a[0] for a in arrays], dtype=np.float32)
-                else:
+                    scale = np.array([a.reshape(-1)[0] for a in arrays], dtype=np.float32)
+                elif all(a.ndim == 2 for a in arrays):
                     scale = np.stack(arrays, axis=0)
+                else:
+                    scale = np.stack([a.reshape(-1) for a in arrays], axis=0)
             else:
                 scale = values.astype(np.float32)
             if not name.endswith(".input_scale") or not np.allclose(scale, 1.0, atol=1e-6):
@@ -2171,7 +2195,7 @@ class TextModel(ModelBase):
         toktypes: list[int] = []
 
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2995,7 +3019,7 @@ class TextModel(ModelBase):
 
     def _set_vocab_glmedge(self):
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
         assert tokenizer is not None
         special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
         tokens, toktypes, tokpre = self.get_vocab_base()
@@ -3011,7 +3035,7 @@ class TextModel(ModelBase):
 
     def _set_vocab_glm(self):
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        tokenizer = AutoTokenizer.from_pretrained(self.dir_model, trust_remote_code=True)
         assert tokenizer is not None
         special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
         tokens, toktypes, tokpre = self.get_vocab_base()

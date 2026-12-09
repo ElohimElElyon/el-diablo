@@ -3436,7 +3436,11 @@ struct ggml_tensor * ggml_mul_mat_ext(
     result->src[1] = b;
 
     if (scale_a) {
-        GGML_ASSERT(ggml_is_scalar(scale_a) || (ggml_is_vector(scale_a) && scale_a->ne[0] == a->ne[1]));
+        const bool is_block128 = a->type == GGML_TYPE_F8_E4M3 &&
+            scale_a->ne[0] == (a->ne[0] + 127) / 128 &&
+            scale_a->ne[1] == (a->ne[1] + 127) / 128 &&
+            scale_a->ne[2] == 1 && scale_a->ne[3] == 1;
+        GGML_ASSERT(ggml_is_scalar(scale_a) || (ggml_is_vector(scale_a) && scale_a->ne[0] == a->ne[1]) || is_block128);
         result->src[2] = scale_a;
     }
 
@@ -3526,7 +3530,11 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
         const bool per_tensor = ggml_is_scalar(s);
         const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
         const bool per_ch_exp = s->ne[0] == as->ne[1] && s->ne[1] == as->ne[2] && s->ne[2] == 1 && s->ne[3] == 1;
-        GGML_ASSERT(per_tensor || per_expert || per_ch_exp);
+        const bool is_block128 = as->type == GGML_TYPE_F8_E4M3 &&
+            s->ne[0] == (as->ne[0] + 127) / 128 &&
+            s->ne[1] == (as->ne[1] + 127) / 128 &&
+            s->ne[2] == as->ne[2] && s->ne[3] == 1;
+        GGML_ASSERT(per_tensor || per_expert || per_ch_exp || is_block128);
         result->src[3] = s;
     }
 

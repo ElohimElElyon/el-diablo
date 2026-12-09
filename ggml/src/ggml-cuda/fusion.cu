@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "nv130-fp4.cuh"
+#include "nv130-fp8.cuh"
 #include "nv130-norm-fp4.cuh"
 #include "nv130-q-hfma2.cuh"
 #include "gated_delta_net.cuh"
@@ -3184,6 +3185,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     fused_mul_mat_vec = true;
                     fused_node_count  = 3;
                     break;
+                }
+            }
+
+            if (nv_opt_fp8() && nv_is_130(cc_fp4) && ids != nullptr &&
+                    src0->type == GGML_TYPE_F8_E4M3 && gate->src[0]->type == GGML_TYPE_F8_E4M3 &&
+                    glu->src[0] == gate && glu->src[1] == up &&
+                    up->src[1] == gate->src[1] && up->src[2] == gate->src[2]) {
+                const ggml_tensor * up_s   = ggml_get_src_scale(up, 0);
+                const ggml_tensor * gate_s = ggml_get_src_scale(gate, 0);
+                if (ggml_cuda_fp8_is_block128(src0, up_s, true) && ggml_cuda_fp8_is_block128(gate->src[0], gate_s, true)) {
+                    const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+                    const float glu_limit    = ggml_get_op_params_f32(glu, 3);
+                    if (ggml_cuda_mul_mat_id_fp8_block128_nv(*cuda_ctx, src0, src1, ids, glu, up_s, gate->src[0], gate_s, glu_op, glu_limit)) {
+                        fused_mul_mat_vec = true;
+                        fused_node_count  = 3;
+                        break;
+                    }
                 }
             }
 

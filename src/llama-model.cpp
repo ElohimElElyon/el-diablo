@@ -449,7 +449,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
-    // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
+    // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match;
+    // a block128 FP8 scale has shape [ceil(ne0/128), ceil(ne1/128), ne2], so it splits on the same axis as w
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
         const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 6) + ".weight";
         const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
@@ -457,6 +458,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
             if (ws.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[0] == w->ne[1]) {
                 ws.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                return ws;
+            }
+            const bool is_block128 = w->type == GGML_TYPE_F8_E4M3 &&
+                tensor->ne[0] == (w->ne[0] + 127) / 128 &&
+                tensor->ne[1] == (w->ne[1] + 127) / 128 &&
+                tensor->ne[2] == w->ne[2];
+            if (is_block128 && (ws.axis == GGML_BACKEND_SPLIT_AXIS_0 || ws.axis == GGML_BACKEND_SPLIT_AXIS_1)) {
+                for (int i = 0; i < 16 * GGML_BACKEND_META_MAX_DEVICES; ++i) {
+                    if (ws.ne[i] > 0) {
+                        GGML_ASSERT(ws.ne[i] % 128 == 0);
+                        ws.ne[i] /= 128;
+                    }
+                }
                 return ws;
             }
         }
