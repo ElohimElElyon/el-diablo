@@ -2701,6 +2701,39 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Sibling small-M F16 pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1 (e.g. GDN ssm_beta + ssm_alpha).
+    if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            !scaled_mm && node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_F32) {
+        if (i + 2 < cgraph->n_nodes) {
+            const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+            const int out3[] = { i + 1, i + 2 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 2) &&
+                    cgraph->nodes[i + 1]->src[0] == node &&
+                    cgraph->nodes[i + 1]->data == node->data &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 2)) {
+                ggml_tensor * mm_b = cgraph->nodes[i + 2];
+                if (mm_b->src[0]->type == GGML_TYPE_F16 && mm_b->src[1] == node->src[1] &&
+                        ggml_get_src_scale(mm_b, 0) == nullptr &&
+                        ggml_cuda_mul_mat_f16_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1], node, mm_b)) {
+                    return 2;
+                }
+            }
+        }
+        if (i + 1 < cgraph->n_nodes) {
+            const ggml_op ops2[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+            const int out2[] = { i, i + 1 };
+            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2)) {
+                ggml_tensor * mm_b = cgraph->nodes[i + 1];
+                if (mm_b->src[0]->type == GGML_TYPE_F16 && mm_b->src[1] == node->src[1] &&
+                        ggml_get_src_scale(mm_b, 0) == nullptr &&
+                        ggml_cuda_mul_mat_f16_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1], node, mm_b)) {
+                    return 1;
+                }
+            }
+        }
+    }
+
     if (scaled_mm) {
         return 0;
     }
@@ -2943,6 +2976,26 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
                 cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4 &&
                 cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->src[0]->type == GGML_TYPE_NVFP4 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 1]->src[1]) {
+            add_alloc_deps(i, i + 1);
+            i += 1;
+            continue;
+        }
+        // Sibling small-M F16 pair: MUL_MAT(a), [RESHAPE], MUL_MAT(b) (e.g. GDN ssm_beta + ssm_alpha).
+        if (i + 2 < cgraph->n_nodes &&
+                nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F16 &&
+                cgraph->nodes[i]->src[1] == cgraph->nodes[i + 2]->src[1]) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (i + 1 < cgraph->n_nodes &&
+                nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16 &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 1]->src[0]->type == GGML_TYPE_F16 &&
                 cgraph->nodes[i]->src[1] == cgraph->nodes[i + 1]->src[1]) {
             add_alloc_deps(i, i + 1);
             i += 1;

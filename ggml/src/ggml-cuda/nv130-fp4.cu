@@ -324,6 +324,219 @@ static __global__ void fp4_gemv_hfma2_sm60(
 #endif
 }
 
+// Fused N=1 X_PADDED HAS_GATE NVFP4 GEMV + NVFP4 y_eo epilogue pack (16 rows/CTA = 1 sub-block).
+// Eliminates the standalone fp4_pack_y_eo_sm60 launch between ffn_gate+up and ffn_down on NV130.
+__launch_bounds__(256, 3)
+static __global__ void fp4_gemv_gate_pack_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const uint4   * __restrict__ y_q,
+        const float   * __restrict__ y_d,
+        float         * __restrict__ D_ptr,
+        uint4         * __restrict__ out_yq,
+        float         * __restrict__ out_yd,
+        const float   * __restrict__ w_scale_ptr,
+        const float   * __restrict__ g_scale_ptr,
+        int M, int K, int nb01,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    const int warp_id = threadIdx.x >> 5; // 0..7 (8 warps * 2 rows = 16 rows/CTA)
+    const int lane_id = threadIdx.x & 31;
+    const int row0    = blockIdx.x * 16 + warp_id * 2;
+    if (blockIdx.x * 16 >= M) return;
+
+    float acc[2]   = {0.0f, 0.0f};
+    float acc_g[2] = {0.0f, 0.0f};
+
+    const int sup_lane = lane_id >> 3;
+    const int k_grp    = lane_id & 7;
+    const int n_sup    = K >> 8;
+
+    for (int sup_idx = sup_lane; sup_idx < n_sup; sup_idx += 4) {
+        const int sub0 = (sup_idx << 4) + (k_grp << 1);
+        half2 yh0[8], yh1[8];
+        uint4 * y0_u4 = reinterpret_cast<uint4 *>(yh0);
+        uint4 * y1_u4 = reinterpret_cast<uint4 *>(yh1);
+        y0_u4[0] = __ldg(&y_q[sub0 * 2 + 0]);
+        y0_u4[1] = __ldg(&y_q[sub0 * 2 + 1]);
+        y1_u4[0] = __ldg(&y_q[sub0 * 2 + 2]);
+        y1_u4[1] = __ldg(&y_q[sub0 * 2 + 3]);
+        const float2 dy01 = __ldg(reinterpret_cast<const float2 *>(y_d + sub0));
+
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + r;
+            const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(row) * nb01) + sup_idx;
+            const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+            const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
+            const uint32_t d16 = (k_grp & 1) ? (d_pair >> 16) : d_pair;
+            const float dw0 = no_fp4_ue4m3_to_float(d16 & 0xFFu);
+            const float dw1 = no_fp4_ue4m3_to_float((d16 >> 8) & 0xFFu);
+            acc[r] += fp4_dot16_eo(q4.x, q4.y, yh0) * (dw0 * dy01.x)
+                    + fp4_dot16_eo(q4.z, q4.w, yh1) * (dw1 * dy01.y);
+
+            const super_nvfp4_x4 * gsup = reinterpret_cast<const super_nvfp4_x4 *>(G_ptr + int64_t(row) * nb01) + sup_idx;
+            const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(gsup->qs) + k_grp);
+            const uint32_t gd_pair = __ldg(&gsup->d[k_grp >> 1]);
+            const uint32_t gd16 = (k_grp & 1) ? (gd_pair >> 16) : gd_pair;
+            const float dg0 = no_fp4_ue4m3_to_float(gd16 & 0xFFu);
+            const float dg1 = no_fp4_ue4m3_to_float((gd16 >> 8) & 0xFFu);
+            acc_g[r] += fp4_dot16_eo(gq4.x, gq4.y, yh0) * (dg0 * dy01.x)
+                      + fp4_dot16_eo(gq4.z, gq4.w, yh1) * (dg1 * dy01.y);
+        }
+    }
+
+    __shared__ float s_out[16];
+    const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float gs = g_scale_ptr ? __ldg(g_scale_ptr) : 1.0f;
+
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        acc[r]   = warp_reduce_sum<32>(acc[r]);
+        acc_g[r] = warp_reduce_sum<32>(acc_g[r]);
+        if (lane_id == 0) {
+            const float val = fp4_apply_glu(acc[r] * ws, acc_g[r] * gs, glu_op, glu_limit);
+            D_ptr[row0 + r] = val;
+            s_out[warp_id * 2 + r] = val;
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0 && lane_id == 0) {
+        const float4 f0 = *reinterpret_cast<const float4 *>(s_out + 0);
+        const float4 f1 = *reinterpret_cast<const float4 *>(s_out + 4);
+        const float4 f2 = *reinterpret_cast<const float4 *>(s_out + 8);
+        const float4 f3 = *reinterpret_cast<const float4 *>(s_out + 12);
+        float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
+        const float inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+        half2 yh[8];
+        yh[0] = __float22half2_rn(make_float2(f0.x * inv_y, f0.z * inv_y));
+        yh[1] = __float22half2_rn(make_float2(f0.y * inv_y, f0.w * inv_y));
+        yh[2] = __float22half2_rn(make_float2(f2.x * inv_y, f2.z * inv_y));
+        yh[3] = __float22half2_rn(make_float2(f2.y * inv_y, f2.w * inv_y));
+        yh[4] = __float22half2_rn(make_float2(f1.x * inv_y, f1.z * inv_y));
+        yh[5] = __float22half2_rn(make_float2(f1.y * inv_y, f1.w * inv_y));
+        yh[6] = __float22half2_rn(make_float2(f3.x * inv_y, f3.z * inv_y));
+        yh[7] = __float22half2_rn(make_float2(f3.y * inv_y, f3.w * inv_y));
+        const uint4 * src4 = reinterpret_cast<const uint4 *>(yh);
+        out_yq[blockIdx.x * 2 + 0] = src4[0];
+        out_yq[blockIdx.x * 2 + 1] = src4[1];
+        out_yd[blockIdx.x]         = amax * 2.0f;
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, out_yq, out_yd, w_scale_ptr, g_scale_ptr, M, K, nb01, glu_op, glu_limit);
+#endif
+}
+
+struct fp4_glu_pack_cache_entry {
+    uint4 * yq = nullptr;
+    float * yd = nullptr;
+    const ggml_tensor * node = nullptr;
+    const void        * data = nullptr;
+    size_t max_sub = 0;
+};
+static fp4_glu_pack_cache_entry s_fp4_glu_cache[GGML_CUDA_MAX_DEVICES];
+
+static fp4_glu_pack_cache_entry & fp4_get_glu_cache(int device, size_t need_sub) {
+    auto & c = s_fp4_glu_cache[device];
+    if (need_sub > c.max_sub) {
+        if (c.yq) CUDA_CHECK(cudaFree(c.yq));
+        if (c.yd) CUDA_CHECK(cudaFree(c.yd));
+        size_t cap = std::max<size_t>(need_sub, 2048);
+        CUDA_CHECK(cudaMalloc(&c.yq, cap * 2 * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&c.yd, cap * sizeof(float)));
+        c.max_sub = cap;
+    }
+    return c;
+}
+
+// Self-resetting Split-K=2 NVFP4 GEMV on NV130 for severely under-filled grids (grid_x <= 224 on 56 SMs).
+__launch_bounds__(128, 6)
+static __global__ void fp4_gemv_splitk2_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint4   * __restrict__ y_q,
+        const float   * __restrict__ y_d,
+        float         * __restrict__ D_ptr,
+        float         * __restrict__ partial_ptr,
+        unsigned int  * __restrict__ flags_ptr,
+        const float   * __restrict__ w_scale_ptr,
+        int M, int K, int nb01) {
+#if NV130
+    const int warp_id     = threadIdx.x >> 5;
+    const int lane_id     = threadIdx.x & 31;
+    const int global_warp = blockIdx.x * 4 + warp_id;
+    const int row0        = global_warp * 4;
+    if (row0 >= M) return;
+
+    const int sup_lane = lane_id >> 3;
+    const int k_grp    = lane_id & 7;
+    const int n_sup    = K >> 8;
+    const int sk       = blockIdx.y;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int sup_idx = sk * 4 + sup_lane; sup_idx < n_sup; sup_idx += 8) {
+        const int sub0 = (sup_idx << 4) + (k_grp << 1);
+        half2 yh0[8], yh1[8];
+        uint4 * y0_u4 = reinterpret_cast<uint4 *>(yh0);
+        uint4 * y1_u4 = reinterpret_cast<uint4 *>(yh1);
+        y0_u4[0] = __ldg(&y_q[sub0 * 2 + 0]);
+        y0_u4[1] = __ldg(&y_q[sub0 * 2 + 1]);
+        y1_u4[0] = __ldg(&y_q[sub0 * 2 + 2]);
+        y1_u4[1] = __ldg(&y_q[sub0 * 2 + 3]);
+        const float2 dy01 = __ldg(reinterpret_cast<const float2 *>(y_d + sub0));
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(row) * nb01) + sup_idx;
+                const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
+                const uint32_t d16 = (k_grp & 1) ? (d_pair >> 16) : d_pair;
+                const float dw0 = no_fp4_ue4m3_to_float(d16 & 0xFFu);
+                const float dw1 = no_fp4_ue4m3_to_float((d16 >> 8) & 0xFFu);
+                acc[r] += fp4_dot16_eo(q4.x, q4.y, yh0) * (dw0 * dy01.x)
+                        + fp4_dot16_eo(q4.z, q4.w, yh1) * (dw1 * dy01.y);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_reduce_sum<32>(acc[r]);
+
+    if (lane_id == 0) {
+        float * my_p = partial_ptr + int64_t(sk) * M + row0;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) if (row0 + r < M) my_p[r] = acc[r];
+        __threadfence();
+        if (atomicInc(&flags_ptr[global_warp], 1u) == 1u) {
+            const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+            const float * oth = partial_ptr + int64_t(1 - sk) * M + row0;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) if (row0 + r < M) D_ptr[row0 + r] = (acc[r] + oth[r]) * ws;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, y_q, y_d, D_ptr, partial_ptr, flags_ptr, w_scale_ptr, M, K, nb01);
+#endif
+}
+
+static unsigned int * fp4_get_splitk_flags(int device, int n_warps, cudaStream_t stream) {
+    static unsigned int * s_flags[GGML_CUDA_MAX_DEVICES] = {};
+    static int            s_cap  [GGML_CUDA_MAX_DEVICES] = {};
+    if (n_warps > s_cap[device]) {
+        if (s_flags[device]) CUDA_CHECK(cudaFree(s_flags[device]));
+        int cap = std::max(n_warps, 2048);
+        CUDA_CHECK(cudaMalloc(&s_flags[device], (size_t) cap * sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemsetAsync(s_flags[device], 0, (size_t) cap * sizeof(unsigned int), stream));
+        s_cap[device] = cap;
+    }
+    return s_flags[device];
+}
+
 // ---------------------------------------------------------------------------
 // Path 2 (N = 2..8): SMEM-Staged Y + Plain Global 128B Weight Stream HFMA2 GEMM
 // ---------------------------------------------------------------------------
@@ -1621,14 +1834,28 @@ bool ggml_cuda_mul_mat_fp4(
     ggml_cuda_pool_alloc<float> y_d_buf(ctx.pool());
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
-    const bool use_fused_pack = !is_mxfp4 && ctx.curr_stream_no == 0 &&
+    auto & glu_cache = s_fp4_glu_cache[ctx.device];
+    const bool use_glu_cache = !is_mxfp4 && ne11 == 1 && ctx.curr_stream_no == 0 &&
+                               glu_cache.yq != nullptr &&
+                               glu_cache.node == src1 && glu_cache.data == src1->data &&
+                               (size_t) total_sub <= glu_cache.max_sub;
+    const bool use_fused_pack = !use_glu_cache && !is_mxfp4 && ctx.curr_stream_no == 0 &&
                                 ctx.fp4_yq_scratch != nullptr &&
                                 ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
                                 (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
-    if (use_fused_pack) {
+    if (use_glu_cache) {
+        y_q_ptr = glu_cache.yq;
+        y_d_ptr = glu_cache.yd;
+        glu_cache.node = nullptr;
+        glu_cache.data = nullptr;
+    } else if (use_fused_pack) {
         y_q_ptr = ctx.fp4_yq_scratch;
         y_d_ptr = ctx.fp4_yd_scratch;
+        glu_cache.node = nullptr;
+        glu_cache.data = nullptr;
     } else {
+        glu_cache.node = nullptr;
+        glu_cache.data = nullptr;
         y_q_buf.alloc((size_t) total_sub * 2);
         y_d_buf.alloc((size_t) total_sub);
         if (is_mxfp4) {
@@ -1664,8 +1891,28 @@ bool ggml_cuda_mul_mat_fp4(
             }
             return true;
         }
+        if (x_padded && has_gate && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768) {
+            const size_t out_sub = (size_t) (ne01 >> 4);
+            auto & gc = fp4_get_glu_cache(ctx.device, out_sub);
+            fp4_gemv_gate_pack_hfma2_sm60<<<(unsigned int) out_sub, 256, 0, stream>>>(
+                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                y_q_ptr, y_d_ptr, (float *) dst->data, gc.yq, gc.yd,
+                w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne00, (int) nb01, glu_op, glu_limit);
+            gc.node = dst;
+            gc.data = dst->data;
+            return true;
+        }
         const int rows_per_cta = (x_padded && has_gate) ? 8 : 16;
-        const dim3 grid((unsigned int) ((ne01 + rows_per_cta - 1) / rows_per_cta), 1, 1);
+        const int grid_x = (int) ((ne01 + rows_per_cta - 1) / rows_per_cta);
+        if (x_padded && !has_gate && grid_x <= 224 && ne00 >= 5120 && (ne00 % 256) == 0) {
+            ggml_cuda_pool_alloc<float> partial_buf(ctx.pool(), (size_t) 2 * ne01);
+            unsigned int * flags = fp4_get_splitk_flags(ctx.device, grid_x * 4, stream);
+            fp4_gemv_splitk2_hfma2_sm60<<<dim3((unsigned int) grid_x, 2, 1), 128, 0, stream>>>(
+                (const uint8_t *) w_ptr, y_q_ptr, y_d_ptr, (float *) dst->data,
+                partial_buf.get(), flags, w_scale_ptr, (int) ne01, (int) ne00, (int) nb01);
+            return true;
+        }
+        const dim3 grid((unsigned int) grid_x, 1, 1);
         auto launch_gemv = [&](auto pad_tag, auto gate_tag) {
             constexpr bool PAD = decltype(pad_tag)::value;
             constexpr bool GT  = decltype(gate_tag)::value;
