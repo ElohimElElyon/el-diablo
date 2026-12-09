@@ -3,8 +3,7 @@
 # el-diablo Roadmap
 
 ## Tested
-- `[Done]` `01_99860d1` sensenova_loop + MTP + DFlash2
-- `[Kept]` SenseNova-9B: MTP (32.2 t/s) > DFlash2 (30.7/25.1)
+- `[Done]` `01_99860d1` `sensenova_loop` + MTP + DFlash2 (`MTP` `32.2 t/s` > `DFlash2` `30.7/25.1`)
 - `[Done]` `02_1713c3d` merge upstream `b12926` (`NV134` 2-warp `mmvq` +9% TG on `Qwen3.5-4B`)
 - `[Done]` `03_92eb985` `NV168` TU116 no-TC (+214..226% PP), `NV134` `Q8_0->F16` (0 HMUL2), `NV130` `no_dp4a` 2-acc (+4.8..6.7% TG)
 - `[Done]` `04_12ca7c6` `NV168` cuBLAS `PEDANTIC` (+15.1x FP16, +70% BF16 PP), `BF16->F16/F32` (+29..110% PP), wire `no_fp8`/`no_fp4`/`no_bf16`
@@ -23,7 +22,8 @@
 - `[Done]` `17_089ae42` `NV130` wire `fp4_pair` fusion + `add_alloc_deps` + `ggml_backend_meta_graph_optimize` (`2xP100 27B NVFP4` warm ABBA: `pp256` `+0.66%`, `pp1024` `+0.49%`, `tg128` `+0.25%`)
 - `[Done]` `18_acf1657` `NV130`/`NV168` load-time inplace `BF16->F16` weight conversion (`NV130 4B BF16` `pp32` `+26.6%` / `pp256` `+13.0%`; `NV168 0.8B BF16` `pp32` `+33.7%` / `pp1k` `+10.0%`; `NV134` untouched)
 - `[Done]` `19_1ebb99a` `NV130` `F16 mr4` GEMV (`4B BF16->F16` `tg128` `38.0 -> 53.1 t/s`, `+39.8%`) + `Qwen3.5` `graph_mtp kv_only` prefill fast path
-- `[Done]` `20_9ce3557` merge upstream `b12973` (`qwen4exp`, internal ops) + `f8_e4m3` Qwen4 KV + 2-slot LRU `q8_1_cache` + `3:1` `no_dp4a_gemm` (`2a3f323`)
+- `[Done]` `20_9ce3557` merge upstream `b12973` (`qwen4exp`, internal ops) + `f8_e4m3` Qwen4 KV + 2-slot LRU `q8_1_cache`
+- `[Done]` `21_2a3f323` `NV130` `3:1` `no_dp4a_gemm` prefill optimization
 - `[Done]` `22_3c5d9a2` `NV130` Pack A/B/C fused Norm/Act/HC/GDN/shexp pipelines, `Q6_K HFMA2` GEMV (`STACK:0`), 16B `fattn-tile`, flat `im2col` (`Qwen4` `+18%` TG, `27B` `42.5 t/s`)
 - `[Done]` `23_05b130e` `DFlash2` / `DSpark` `-sm tensor` fix + eliminate `200 MiB` (`84.6 ms/step`) `layer_inp_dev` host bounce
 - `[Done]` `24_1fa1d6a` `NV130`/`NV134`/`NV168` Sparse FA + multi-block `top-k-mask` (`Qwen4 128k` PP `+106.8%` / TG `+11.3%`), `q_hfma2` GMEM->SMEM pre-scale + 4-CTA L2 cap (`+4.7..5.8%` PP), `NV134` FP32/`dp4a` unlock (`+6.2%` TG), `Q8_0` KV GQA (`27B 64k` `+25.0%`)
@@ -31,9 +31,9 @@
 - `[Done]` `26_67e2004` `NV130` `flash_attn_tile_hfma2` tile-wide `half2` KQ accumulation (`FLASH_ATTN_EXT` `hsk=256 kv=16384 nb=512` `8.62 -> 9.94 TFLOPS` `+15.3%`, `27B d128k` `151.9 -> 165.5 t/s` `+9%`); proved `4x8`/`8x8` FA tiles `NO-GO` on `sm_60`
 - `[Done]` `27_cf9d53e` `NV130` lean `Q8_0` `HFMA2` (`b=3..4`), fused `F16` `alpha+beta` pair (`-48` launches), fused `fp4_pack_y_eo` epilogue in `ffn_gate+up` (`-64` launches), and surgical `Split-K=2` on `attn_gate` (`grid<=224`): `27B NVFP4` `tg128` `42.51 -> 43.06 t/s` (`+1.3%`), `pp4` `112.47 -> 116.72 t/s` (`+3.8%`)
 - `[Done]` `28_7f97c40` merge `upstream/master` (`2026-12-09`: GDN prologue fusion, `q8_0` sparse FA decode, `f8_e4m3` lightning indexer, `qwen4exp` MTP/QKV fixes, server cache/checkpoint improvements; 0% regression on `27B`)
+- `[Done]` `29_c8866b3` enable `-sm tensor` for `sensenova_loop` (`2x P100 SenseNova-Loop-9B Q4_K_M`: `pp512 346.5 -> 522.8` `+50.9%`, `tg128 29.9 -> 46.0` `+53.6%`, `MTP n=2 32.2 -> 61.0`, `512k` ctx, 100% greedy match)
+- `[Done]` `30_8f4d808` `NV130` native `block128` `F8_E4M3` converter + CPU AVX2/F16C expert-grouped `-ncmoe` + fused CUDA `HFMA2` `gate+up+GLU` (`REG:46-67 STACK:0`): `Qwen4-35B-A3B-FP8` (`-ncmoe 10`, `16k`) `487.6 / 44.6 t/s`, `PPL 6.02` (beats `Q8_0` `6.04`)
 
 ## Queue
-- `NV130`: wire `-sm tensor` for `sensenova_loop` (unlock `2x P100` on `SenseNova-Loop-9B`)
 - `NV130`: `fattn-vec.cuh` `f8_e4m3` decode HBM2 optimization (`49% -> ~75%` BW, `+3-4 t/s` @ 128k TG)
 - `NV130`: `super4 -> 2D tile4` in-place repacking (`LDG.128` + pre-merged `ql+qh` for K-quants)
-- `docs`: refresh `README.md` full sweep on `28_7f97c40`
