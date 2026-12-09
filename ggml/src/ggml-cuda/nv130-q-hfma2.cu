@@ -2021,7 +2021,8 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
 
     const int si1 = (int) (ids->nb[1] / sizeof(int32_t));
     ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn, si1, /*sis1=*/1, /*write_inverse=*/false, stream);
+        (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn, si1, /*sis1=*/1, /*write_inverse=*/false,
+        (float *) dst->data, (int) ne0, (int) (nb1 / sizeof(float)), (int) (nb2 / sizeof(float)), stream);
 
     const int n_b32 = (int) (ne00 >> 5);
     const int64_t total_b32 = (int64_t) ne11 * ne12 * n_b32;
