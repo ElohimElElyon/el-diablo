@@ -1640,7 +1640,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_QWEN3TTS:
         case LLM_ARCH_LIMITE:
-        case LLM_ARCH_SENSENOVA_LOOP:
             return false;
         default:
             return true;
