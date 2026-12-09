@@ -8,8 +8,25 @@ Feel free to turn your nose up at LLM-written code... right after you explain ho
 
 ## Benchmarks
 
-`el-diablo` `8f4d808` (2026-12-09, native `f8_e4m3` KV) vs stock `llama.cpp` `d264076` (2026-12-08, `q8_0` KV) on 2x Tesla P100 16 GB (`-sm tensor`, FA on).  
-Cells show `PP512 / TG128` in tok/s. Lower `PPL` (`wikitext-2`) is better.
+`el-diablo` `8f4d808` (2026-12-09, native `f8_e4m3` KV) vs stock `llama.cpp` `d264076` (2026-12-08, `q8_0` KV) on 2x Tesla P100 16 GB (`-sm tensor`, FA on).
+
+### Real-world (`llama-server`, MTP & Parallel)
+
+Best verified combo per concurrency (`1-slot` vs `2-slot` aggregate tok/s, `-np 2 -c 16384`, `f8_e4m3` KV, coding prompts, `--temp 0`, `n=256`).
+
+| Model | Quant | 1-slot (no MTP) | 1-slot (best) | 2-slot total (best) |
+| :--- | :--- | ---: | ---: | ---: |
+| `Qwen3.8-27B` | `NVFP4` | `42.8 t/s` | **`65.3 t/s`** (`MTP 2`) | **`89.2 t/s`** (`MTP 1`) |
+| `Qwen3.6-35B-A3B` | `NVFP4-Fast` | **`93.0 t/s`** | **`93.0 t/s`** (`no MTP`) | **`119.3 t/s`** (`no MTP`) |
+| `Qwen4-35B-A3B` | `UD-Q4_K_M` | `74.9 t/s` | **`94.3 t/s`** (`MTP 2`) | **`125.8 t/s`** (`MTP 2`) |
+| `Qwen4-35B-A3B` | `UD-Q5_K_XL` | `73.0 t/s` | **`96.6 t/s`** (`MTP 2`) | **`124.6 t/s`** (`MTP 2`) |
+| `Qwen4-35B-A3B` | `UD-Q6_K_XL` | `73.9 t/s` | **`95.2 t/s`** (`MTP 2`) | **`125.5 t/s`** (`MTP 2`) |
+| `Qwen4-35B-A3B` | `Q8_0` `-ncmoe 10` | `53.4 t/s` | **`72.0 t/s`** (`MTP 2`) | **`93.4 t/s`** (`MTP 2`) |
+| `Qwen4-35B-A3B` | `F8_E4M3` `-ncmoe 10` | `36.6 t/s` | **`45.8 t/s`** (`MTP 2`) | **`58.2 t/s`** (`MTP 2`) |
+
+---
+
+Synthetic `llama-bench` (`no MTP`): cells show `PP512 / TG128` in tok/s. Lower `PPL` (`wikitext-2`) is better.
 
 ### Qwen3.8-27B
 
@@ -21,6 +38,22 @@ Cells show `PP512 / TG128` in tok/s. Lower `PPL` (`wikitext-2`) is better.
 | | **el-diablo** | **`222.2 / 28.6`** | **`178.0 / 26.5`** | - | - | **`5.60`** |
 | `UD-Q5_K_M` ([unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)) | stock | `185.6 / 20.5` | `136.8 / 16.4` | - | - | `5.62` |
 | | **el-diablo** | **`224.6 / 25.8`** | **`177.6 / 23.9`** | - | - | **`5.63`** |
+| `Flash-V2-MTP Q4_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.8-27B-Flash-V2-GGUF)) | **el-diablo** | **`221.9 / 29.0`** | - | - | - | **`5.60`** |
+| `Flash-V2-MTP Q5_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.8-27B-Flash-V2-GGUF)) | **el-diablo** | **`220.9 / 25.1`** | - | - | - | **`5.60`** |
+| `Flash-V2-MTP Q6_K` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.8-27B-Flash-V2-GGUF)) | **el-diablo** | **`228.9 / 24.0`** | - | - | - | **`5.58`** |
+| `Coder-Flash Q4_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.8-27B-Coder-Flash-GGUF)) | **el-diablo** | **`220.6 / 28.7`** | - | - | - | **`5.59`** |
+| `Coder-Flash Q5_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.8-27B-Coder-Flash-GGUF)) | **el-diablo** | **`219.6 / 24.9`** | - | - | - | **`5.55`** |
+
+### Qwen3.6-35B-A3B
+
+| Quant | Build | 16k | 64k | 128k | 256k | PPL |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `NVFP4-Fast` ([unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-NVFP4-Fast)) | stock | `778.9 / 48.9` | - | - | - | - |
+| | **el-diablo** | **`1124.8 / 92.3`** | - | - | - | **`5.56`** |
+| `Qwopus-Coder-MTP Q4_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.6-35B-A3B-Coder-MTP-GGUF)) | stock | `838.5 / 60.5` | - | - | - | `5.43` |
+| | **el-diablo** | **`1155.2 / 98.8`** | - | - | - | **`5.44`** |
+| `Qwopus-Coder-MTP Q5_K_M` ([Jackrong](https://huggingface.co/Jackrong/Qwopus3.6-35B-A3B-Coder-MTP-GGUF)) | stock | `822.9 / 58.1` | - | - | - | `5.37` |
+| | **el-diablo** | **`1088.6 / 91.8`** | - | - | - | **`5.37`** |
 
 ### Qwen4-35B-A3B
 
@@ -50,6 +83,27 @@ Cells show `PP512 / TG128` in tok/s. Lower `PPL` (`wikitext-2`) is better.
 |  | **el-diablo** | **`469.9 / 39.9`** | **`356.9 / 37.2`** | - | - | **`13.27`** |
 | `Q8_0` ([sensenova](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF)) | stock | `280.6 / 20.9` | `169.6 / 16.0` | - | - | `13.42` |
 |  | **el-diablo** | **`488.7 / 44.4`** | **`366.5 / 41.1`** | - | - | **`13.38`** |
+
+### P104-100 Sidecar (`sm_61`): PCIe 1.1 x4 vs 2.0 x4 Mod
+
+`Qwen4-35B-A3B` with attention/KV on `P104-100 8 GB` and MoE experts on DDR5 CPU (`MTP 2`, `llama-cli`, identical acceptance length `L`):
+
+| Quant | `PCIe 1.1 x4` | `PCIe 2.0 x4` | Gain |
+| --- | --- | --- | --- |
+| `UD-Q4_K_M` (`L=2.41`) | `35.0 t/s` | **`41.2 t/s`** | **`+17.7%`** |
+| `UD-Q5_K_XL` (`L=2.33`) | `29.2 t/s` | **`37.4 t/s`** | **`+28.1%`** |
+| `UD-Q6_K_XL` (`L=2.38`) | `32.1 t/s` | **`37.3 t/s`** | **`+16.2%`** |
+
+### Qwen3.8-Flash-Next Coder (55.3 GiB, Spillover Test)
+
+`GSQ-RCO-Coder-MTP` (`IQ1_M` mixed, [cleyesode](https://huggingface.co/cleyesode/Qwen3.8-Flash-Next-GSQ-RCO-CODER-GGUF-MTP)), `llama-cli`, `--temp 0`, `n=192`:
+
+| Setup | Mode | PP | TG |
+| --- | --- | ---: | ---: |
+| `2x P100` (`-sm tensor`, `-fit on` CPU, `f8_e4m3` KV) | `no MTP` | `110.2 t/s` | `33.1 t/s` |
+| `2x P100` (`-sm tensor`, `-fit on` CPU, `f8_e4m3` KV) | **`MTP 2`** (`L=2.21`) | `88.6 t/s` | **`38.4 t/s`** |
+| `2x P100 + P104 (2.0 x4)` (`-sm layer`, `-fit on` CPU, `q8_0` KV) | `MTP 2` (`L=2.08`) | `87.4 t/s` | `30.6 t/s` |
+| `P104 (2.0 x4)` solo + all MoE CPU (`q8_0` KV) | `MTP 2` (`L=2.10`) | `9.7 t/s` | `16.3 t/s` |
 
 <details>
 <summary>How it's benchmarked</summary>
