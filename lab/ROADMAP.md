@@ -28,6 +28,12 @@
 - `[Done]` `23_05b130e` `DFlash2` / `DSpark` `-sm tensor` fix + eliminate `200 MiB` (`84.6 ms/step`) `layer_inp_dev` host bounce
 - `[Done]` `24_1fa1d6a` `NV130`/`NV134`/`NV168` Sparse FA + multi-block `top-k-mask` (`Qwen4 128k` PP `+106.8%` / TG `+11.3%`), `q_hfma2` GMEM->SMEM pre-scale + 4-CTA L2 cap (`+4.7..5.8%` PP), `NV134` FP32/`dp4a` unlock (`+6.2%` TG), `Q8_0` KV GQA (`27B 64k` `+25.0%`)
 - `[Done]` `25_f54ee8c` `NV130`/`NV134` paired-row `fp4_gemm_pair_h2_sm60` (`BN=2..8`) + fused `gated_delta_net_small_n_f2_sm60` (`n=1..8`, `REPLAY=1`): `27B NVFP4` `pp2..8` `+9.4..+36.9%`, live `MTP_2` `53.9 -> 59.8 t/s` (`+11.0%` CODE) / `48.7 -> 57.1 t/s` (`+17.3%` CHAT)
+- `[Done]` `26_67e2004` `NV130` `flash_attn_tile_hfma2` tile-wide `half2` KQ accumulation (`FLASH_ATTN_EXT` `hsk=256 kv=16384 nb=512` `8.62 -> 9.94 TFLOPS` `+15.3%`, `27B d128k` `151.9 -> 165.5 t/s` `+9%`); proved `4x8`/`8x8` FA tiles `NO-GO` on `sm_60`
+- `[Done]` `27_cf9d53e` `NV130` lean `Q8_0` `HFMA2` (`b=3..4`), fused `F16` `alpha+beta` pair (`-48` launches), fused `fp4_pack_y_eo` epilogue in `ffn_gate+up` (`-64` launches), and surgical `Split-K=2` on `attn_gate` (`grid<=224`): `27B NVFP4` `tg128` `42.51 -> 43.06 t/s` (`+1.3%`), `pp4` `112.47 -> 116.72 t/s` (`+3.8%`)
+- `[Done]` `28_7f97c40` merge `upstream/master` (`2026-12-09`: GDN prologue fusion, `q8_0` sparse FA decode, `f8_e4m3` lightning indexer, `qwen4exp` MTP/QKV fixes, server cache/checkpoint improvements; 0% regression on `27B`)
 
 ## Queue
+- `NV130`: wire `-sm tensor` for `sensenova_loop` (unlock `2x P100` on `SenseNova-Loop-9B`)
+- `NV130`: `fattn-vec.cuh` `f8_e4m3` decode HBM2 optimization (`49% -> ~75%` BW, `+3-4 t/s` @ 128k TG)
 - `NV130`: `super4 -> 2D tile4` in-place repacking (`LDG.128` + pre-merged `ql+qh` for K-quants)
+- `docs`: refresh `README.md` full sweep on `28_7f97c40`

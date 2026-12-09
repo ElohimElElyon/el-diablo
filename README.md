@@ -23,17 +23,17 @@ Measured on a single machine with two Tesla P100 16 GB cards (`PCIe 3.0 x8` P2P,
 
 Stock `llama.cpp` runs with `q8_0` KV cache; `el-diablo` runs with `f8_e4m3` KV cache. All numbers are single-stream (`-np 1`) in tokens per second.
 
-### Current (`25_f54ee8c`)
+### Current (`28_7f97c40`)
 
 | Model | Quant | Setup | Prompt 512 | Generation | With MTP | Max Context |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
-| `waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF` | `NVFP4` | 2x P100 tensor | 191.7 -> **313.0** (+63%) | 20.5 -> **42.5** (+107%) | **59.8** (`n=2`) | 256k |
+| `waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF` | `NVFP4` | 2x P100 tensor | 191.7 -> **313.3** (+63%) | 20.5 -> **43.0** (+110%) | **59.8** (`n=2`) | 256k |
 | `unsloth/Qwen4-35B-A3B-GGUF` | `UD-Q5_K_XL` | 2x P100 tensor | 705.6 -> **1119.0** (+59%) | 44.9 -> **77.2** (+72%) | **91.1** (`n=2`) | 192k |
 
 Long-context sparse attention on `Qwen4-35B-A3B UD-Q5_K_XL` (`24_1fa1d6a+`, `2x P100`, `f8_e4m3` KV): `64k` `891.2 / 62.9` (`+54%` PP / `+5%` Gen vs `23_05b130e`), `128k` `808.5 / 56.3` (`+107%` PP / `+11%` Gen).
 
 <details>
-<summary>Earlier Sweep (<code>23_05b130e</code>, pending re-bench on <code>25_f54ee8c</code>)</summary>
+<summary>Earlier Sweep (<code>23_05b130e</code>, pending re-bench on <code>28_7f97c40</code>)</summary>
 
 | Model | Quant | Setup | Prompt 512 | Generation | With MTP | Max Context |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -59,4 +59,4 @@ Measured on `23_05b130e`. Format: `PP512 / Gen` in tokens per second at each con
 | `q8_0` | 1088 MiB | `7.32` | `303.7 / 41.2` | `266.2 / 35.2` | `200.9 / 24.7` | `151.5 / 17.0` |
 | **`f8_e4m3`** | **1024 MiB** | **`7.34`** | **`303.7 / 42.0`** | **`267.4 / 39.8`** | **`201.0 / 36.1`** | **`151.9 / 32.1`** |
 
-Since `24_1fa1d6a`, `Q8_0` KV GQA lifts `q8_0` Gen at `64k` from `24.7` to `31.1 t/s` (`128k` re-bench pending).
+Since `24_1fa1d6a`, `Q8_0` KV GQA lifts `q8_0` Gen at `64k` from `24.7` to `31.1 t/s`; since `26_67e2004`, `half2` KQ tile accumulation lifts `f8_e4m3` `PP512` at `128k` from `151.9` to `165.5 t/s` (`+9%`).
