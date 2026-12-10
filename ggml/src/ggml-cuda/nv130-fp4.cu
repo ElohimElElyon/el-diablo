@@ -1147,59 +1147,74 @@ static __global__ void fp4_gemm_hfma2_64x32_sm60(
     const int tn = (tid >> 4) * 4;
     const int n_sub = K >> 4;
 
-    for (int sub_base = 0; sub_base < n_sub; sub_base += 2) {
-        {
-            const int w_row = tid >> 1;
-            const int w_sub = tid & 1;
-            const int g_sub = sub_base + w_sub;
+    const int w_row = tid >> 1;
+    const int w_sub = tid & 1;
+    const bool w_valid = (block_m + w_row < M);
+    const uint8_t * W_row_base = W_ptr + int64_t(block_m + w_row) * nb01;
+
+    const int y_n   = tid >> 1;
+    const int y_sub = tid & 1;
+    const bool y_valid = (tid < 64) && (block_n + y_n < N);
+    const int64_t y_row_base = int64_t(block_n + y_n) * n_sub;
+
+    auto load_w_raw = [&](int g_sub, uint32_t & u0, uint32_t & u1, uint32_t & d_raw) {
+        if (w_valid) {
             const int blk_idx = g_sub >> 2;
             const int sub_in_blk = g_sub & 3;
-            if (block_m + w_row < M) {
-                uint32_t u0 = 0, u1 = 0;
-                float dw = 0.0f;
-                if constexpr (X_PADDED) {
-                    const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(block_m + w_row) * nb01) + (blk_idx >> 2);
-                    const int sb = blk_idx & 3;
-                    const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
-                    u0 = q2.x; u1 = q2.y;
-                    dw = no_fp4_ue4m3_to_float((__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu);
-                } else {
-                    const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_ptr + int64_t(block_m + w_row) * nb01) + blk_idx;
-                    dw = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk]));
-                    u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
-                    u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
-                }
-                half2 tmp[8];
-                fp4_unpack16_eo_exact(u0, u1, tmp);
-                const half2 d2 = __float2half2_rn(dw * ws_f16);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) {
-                    sW[w_row][w_sub * 8 + kk] = __hmul2(tmp[kk], d2);
-                }
+            if constexpr (X_PADDED) {
+                const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_row_base) + (blk_idx >> 2);
+                const int sb = blk_idx & 3;
+                const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
+                u0 = q2.x; u1 = q2.y;
+                d_raw = (__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu;
             } else {
-                const half2 z = make_half2(0.0f, 0.0f);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) sW[w_row][w_sub * 8 + kk] = z;
+                const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_row_base) + blk_idx;
+                d_raw = __ldg(&blk->d[sub_in_blk]);
+                u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
+                u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
             }
+        }
+    };
+
+    uint32_t wu0 = 0, wu1 = 0, wd_raw = 0;
+    uint4 yq0 = make_uint4(0, 0, 0, 0), yq1 = make_uint4(0, 0, 0, 0);
+    float yd_val = 0.0f;
+    if (n_sub > 0) {
+        load_w_raw(w_sub, wu0, wu1, wd_raw);
+        if (y_valid) {
+            const int64_t y_idx = y_row_base + y_sub;
+            yq0 = __ldg(&y_q[y_idx * 2 + 0]);
+            yq1 = __ldg(&y_q[y_idx * 2 + 1]);
+            yd_val = __ldg(&y_d[y_idx]);
+        }
+    }
+
+    for (int sub_base = 0; sub_base < n_sub; sub_base += 2) {
+        if (w_valid) {
+            half2 tmp[8];
+            fp4_unpack16_eo_exact(wu0, wu1, tmp);
+            const half2 d2 = __float2half2_rn(no_fp4_ue4m3_to_float(wd_raw) * ws_f16);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                sW[w_row][w_sub * 8 + kk] = __hmul2(tmp[kk], d2);
+            }
+        } else {
+            const half2 z = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) sW[w_row][w_sub * 8 + kk] = z;
         }
 
         if (tid < 64) {
-            const int y_n = tid >> 1;
-            const int y_sub = tid & 1;
-            const int g_sub = sub_base + y_sub;
-            if (block_n + y_n < N) {
-                const int64_t y_idx = int64_t(block_n + y_n) * n_sub + g_sub;
-                const uint4 q0 = __ldg(&y_q[y_idx * 2 + 0]);
-                const uint4 q1 = __ldg(&y_q[y_idx * 2 + 1]);
-                const half2 dy = __float2half2_rn(__ldg(&y_d[y_idx]) * (1.0f / 16384.0f));
-                sY[y_n][y_sub * 8 + 0] = __hmul2(*reinterpret_cast<const half2 *>(&q0.x), dy);
-                sY[y_n][y_sub * 8 + 1] = __hmul2(*reinterpret_cast<const half2 *>(&q0.y), dy);
-                sY[y_n][y_sub * 8 + 2] = __hmul2(*reinterpret_cast<const half2 *>(&q0.z), dy);
-                sY[y_n][y_sub * 8 + 3] = __hmul2(*reinterpret_cast<const half2 *>(&q0.w), dy);
-                sY[y_n][y_sub * 8 + 4] = __hmul2(*reinterpret_cast<const half2 *>(&q1.x), dy);
-                sY[y_n][y_sub * 8 + 5] = __hmul2(*reinterpret_cast<const half2 *>(&q1.y), dy);
-                sY[y_n][y_sub * 8 + 6] = __hmul2(*reinterpret_cast<const half2 *>(&q1.z), dy);
-                sY[y_n][y_sub * 8 + 7] = __hmul2(*reinterpret_cast<const half2 *>(&q1.w), dy);
+            if (y_valid) {
+                const half2 dy = __float2half2_rn(yd_val * (1.0f / 16384.0f));
+                sY[y_n][y_sub * 8 + 0] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.x), dy);
+                sY[y_n][y_sub * 8 + 1] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.y), dy);
+                sY[y_n][y_sub * 8 + 2] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.z), dy);
+                sY[y_n][y_sub * 8 + 3] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.w), dy);
+                sY[y_n][y_sub * 8 + 4] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.x), dy);
+                sY[y_n][y_sub * 8 + 5] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.y), dy);
+                sY[y_n][y_sub * 8 + 6] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.z), dy);
+                sY[y_n][y_sub * 8 + 7] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.w), dy);
             } else {
                 const half2 z = make_half2(0.0f, 0.0f);
                 #pragma unroll
@@ -1207,6 +1222,16 @@ static __global__ void fp4_gemm_hfma2_64x32_sm60(
             }
         }
         __syncthreads();
+
+        if (sub_base + 2 < n_sub) {
+            load_w_raw(sub_base + 2 + w_sub, wu0, wu1, wd_raw);
+            if (y_valid) {
+                const int64_t y_idx1 = y_row_base + sub_base + 2 + y_sub;
+                yq0 = __ldg(&y_q[y_idx1 * 2 + 0]);
+                yq1 = __ldg(&y_q[y_idx1 * 2 + 1]);
+                yd_val = __ldg(&y_d[y_idx1]);
+            }
+        }
 
         #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
@@ -2454,59 +2479,72 @@ static __global__ void fp4_hfma2_tiled_mmid_sm60(
     const int n_sub = K >> 4;
     const int n_b32 = K >> 5;
 
+    const int r_local = HAS_GATE ? (w_row & 31) : w_row;
+    const bool is_g = HAS_GATE && (w_row >= 32);
+    const bool w_valid = (block_m + r_local < M);
+    const uint8_t * W_row_base = (is_g ? G_exp : W_exp) + int64_t(block_m + r_local) * nb01;
+    const float s_f16 = is_g ? gs_f16 : ws_f16;
+    const int64_t y_row_base = (my_y_vec >= 0) ? (int64_t(my_y_vec) * n_sub) : 0;
+
+    auto load_w_raw = [&](int g_sub, uint32_t & u0, uint32_t & u1, uint32_t & d_raw) {
+        if (w_valid) {
+            const int blk_idx = g_sub >> 2;
+            const int sub_in_blk = g_sub & 3;
+            if constexpr (X_PADDED) {
+                const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_row_base) + (blk_idx >> 2);
+                const int sb = blk_idx & 3;
+                const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
+                u0 = q2.x; u1 = q2.y;
+                d_raw = (__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu;
+            } else {
+                const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_row_base) + blk_idx;
+                d_raw = __ldg(&blk->d[sub_in_blk]);
+                u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
+                u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
+            }
+        }
+    };
+
+    uint32_t wu0 = 0, wu1 = 0, wd_raw = 0;
+    uint4 yq0 = make_uint4(0, 0, 0, 0), yq1 = make_uint4(0, 0, 0, 0);
+    float yd_val = 0.0f;
+    if (n_b32 > 0) {
+        load_w_raw(w_sub, wu0, wu1, wd_raw);
+        if (my_y_vec >= 0) {
+            const int64_t y_idx = y_row_base + y_sub;
+            yq0 = __ldg(&y_q[y_idx * 2 + 0]);
+            yq1 = __ldg(&y_q[y_idx * 2 + 1]);
+            yd_val = __ldg(&y_d[y_idx]);
+        }
+    }
+
     constexpr int FLUSH_B32 = 8;
     for (int b32 = 0; b32 < n_b32; ++b32) {
-        const int g_sub = (b32 << 1) + w_sub;
-        const int blk_idx = g_sub >> 2;
-        const int sub_in_blk = g_sub & 3;
-        {
-            const int r_local = HAS_GATE ? (w_row & 31) : w_row;
-            const bool is_g = HAS_GATE && (w_row >= 32);
-            const uint8_t * mat_base = is_g ? G_exp : W_exp;
-            const float s_f16 = is_g ? gs_f16 : ws_f16;
-            if (block_m + r_local < M) {
-                uint32_t u0 = 0, u1 = 0;
-                float dw = 0.0f;
-                if constexpr (X_PADDED) {
-                    const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(mat_base + int64_t(block_m + r_local) * nb01) + (blk_idx >> 2);
-                    const int sb = blk_idx & 3;
-                    const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
-                    u0 = q2.x; u1 = q2.y;
-                    dw = no_fp4_ue4m3_to_float((__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu);
-                } else {
-                    const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(mat_base + int64_t(block_m + r_local) * nb01) + blk_idx;
-                    dw = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk]));
-                    u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
-                    u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
-                }
-                half2 tmp[8];
-                fp4_unpack16_eo_exact(u0, u1, tmp);
-                const half2 d2 = __float2half2_rn(dw * s_f16);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) {
-                    sW[w_row][w_sub * 8 + kk] = __hmul2(tmp[kk], d2);
-                }
-            } else {
-                const half2 z = make_half2(0.0f, 0.0f);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) sW[w_row][w_sub * 8 + kk] = z;
+        if (w_valid) {
+            half2 tmp[8];
+            fp4_unpack16_eo_exact(wu0, wu1, tmp);
+            const half2 d2 = __float2half2_rn(no_fp4_ue4m3_to_float(wd_raw) * s_f16);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                sW[w_row][w_sub * 8 + kk] = __hmul2(tmp[kk], d2);
             }
+        } else {
+            const half2 z = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) sW[w_row][w_sub * 8 + kk] = z;
         }
 
         if (tid < BN * 2) {
             if (my_y_vec >= 0) {
-                const int64_t y_idx = int64_t(my_y_vec) * n_sub + (b32 << 1) + y_sub;
-                const uint4 q0 = __ldg(&y_q[y_idx * 2 + 0]);
-                const uint4 q1 = __ldg(&y_q[y_idx * 2 + 1]);
-                const half2 dy = __float2half2_rn(__ldg(&y_d[y_idx]) * (1.0f / 16384.0f));
-                sY[y_n][y_sub * 8 + 0] = __hmul2(*reinterpret_cast<const half2 *>(&q0.x), dy);
-                sY[y_n][y_sub * 8 + 1] = __hmul2(*reinterpret_cast<const half2 *>(&q0.y), dy);
-                sY[y_n][y_sub * 8 + 2] = __hmul2(*reinterpret_cast<const half2 *>(&q0.z), dy);
-                sY[y_n][y_sub * 8 + 3] = __hmul2(*reinterpret_cast<const half2 *>(&q0.w), dy);
-                sY[y_n][y_sub * 8 + 4] = __hmul2(*reinterpret_cast<const half2 *>(&q1.x), dy);
-                sY[y_n][y_sub * 8 + 5] = __hmul2(*reinterpret_cast<const half2 *>(&q1.y), dy);
-                sY[y_n][y_sub * 8 + 6] = __hmul2(*reinterpret_cast<const half2 *>(&q1.z), dy);
-                sY[y_n][y_sub * 8 + 7] = __hmul2(*reinterpret_cast<const half2 *>(&q1.w), dy);
+                const half2 dy = __float2half2_rn(yd_val * (1.0f / 16384.0f));
+                sY[y_n][y_sub * 8 + 0] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.x), dy);
+                sY[y_n][y_sub * 8 + 1] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.y), dy);
+                sY[y_n][y_sub * 8 + 2] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.z), dy);
+                sY[y_n][y_sub * 8 + 3] = __hmul2(*reinterpret_cast<const half2 *>(&yq0.w), dy);
+                sY[y_n][y_sub * 8 + 4] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.x), dy);
+                sY[y_n][y_sub * 8 + 5] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.y), dy);
+                sY[y_n][y_sub * 8 + 6] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.z), dy);
+                sY[y_n][y_sub * 8 + 7] = __hmul2(*reinterpret_cast<const half2 *>(&yq1.w), dy);
             } else {
                 const half2 z = make_half2(0.0f, 0.0f);
                 #pragma unroll
@@ -2514,6 +2552,16 @@ static __global__ void fp4_hfma2_tiled_mmid_sm60(
             }
         }
         __syncthreads();
+
+        if (b32 + 1 < n_b32) {
+            load_w_raw(((b32 + 1) << 1) + w_sub, wu0, wu1, wd_raw);
+            if (my_y_vec >= 0) {
+                const int64_t y_idx1 = y_row_base + ((b32 + 1) << 1) + y_sub;
+                yq0 = __ldg(&y_q[y_idx1 * 2 + 0]);
+                yq1 = __ldg(&y_q[y_idx1 * 2 + 1]);
+                yd_val = __ldg(&y_d[y_idx1]);
+            }
+        }
 
         #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {

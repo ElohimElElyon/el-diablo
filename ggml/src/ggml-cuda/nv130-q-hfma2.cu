@@ -2202,39 +2202,49 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     const int tm = (BN == 16) ? ((tid & 31) * TM) : ((tid & 15) * TM);
     const int tn = (BN == 16) ? ((tid >> 5) * 4)  : ((tid >> 4) * 4);
     const int n_b32 = K >> 5;
+    const int r_local = HAS_GATE ? (w_row & 31) : w_row;
+    const uint8_t * mat_base = (HAS_GATE && w_row >= 32) ? G_exp : W_exp;
+    const bool w_valid = (block_m + r_local < M);
+    const int64_t y_row_base = (my_y_vec >= 0) ? (int64_t(my_y_vec) * n_b32) : 0;
+
+    uint4 y_pre = make_uint4(0u, 0u, 0u, 0u);
+    if (n_b32 > 0 && my_y_vec >= 0) {
+        y_pre = __ldg(&y_q[y_row_base * 4 + y_k4]);
+    }
 
     constexpr int FLUSH_B32 = 8;
     for (int b32 = 0; b32 < n_b32; ++b32) {
-        if constexpr (HAS_GATE) {
-            const int r_local = w_row & 31;
-            const uint8_t * mat_base = (w_row < 32) ? W_exp : G_exp;
-            if (block_m + r_local < M) {
-                q_hfma2_load_tile_w<TYPE, X_PADDED>(mat_base, block_m + r_local, nb01, K >> 8, b32, w_h, sW[w_row]);
-            } else {
-                const half2 z = make_half2(0.0f, 0.0f);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) sW[w_row][w_h * 8 + kk] = z;
-            }
+        if (w_valid) {
+            q_hfma2_load_tile_w<TYPE, X_PADDED>(mat_base, block_m + r_local, nb01, K >> 8, b32, w_h, sW[w_row]);
         } else {
-            if (block_m + w_row < M) {
-                q_hfma2_load_tile_w<TYPE, X_PADDED>(W_exp, block_m + w_row, nb01, K >> 8, b32, w_h, sW[w_row]);
-            } else {
-                const half2 z = make_half2(0.0f, 0.0f);
-                #pragma unroll
-                for (int kk = 0; kk < 8; ++kk) sW[w_row][w_h * 8 + kk] = z;
-            }
+            const half2 z = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) sW[w_row][w_h * 8 + kk] = z;
         }
 
         if (tid < BN * 4) {
             uint4 * sy_u4 = reinterpret_cast<uint4 *>(&sY[y_row][0]);
-            if (my_y_vec >= 0) {
-                const int64_t y_idx = int64_t(my_y_vec) * n_b32 + b32;
-                sy_u4[y_k4] = __ldg(&y_q[y_idx * 4 + y_k4]);
-            } else {
-                sy_u4[y_k4] = make_uint4(0u, 0u, 0u, 0u);
-            }
+            sy_u4[y_k4] = y_pre;
         }
         __syncthreads();
+
+        if (b32 + 1 < n_b32) {
+            if (my_y_vec >= 0) {
+                y_pre = __ldg(&y_q[(y_row_base + b32 + 1) * 4 + y_k4]);
+            }
+            if (w_valid) {
+                const uint8_t * w_row_ptr = mat_base + int64_t(block_m + r_local) * nb01;
+                if constexpr (TYPE == GGML_TYPE_Q5_K) {
+                    const block_q5_K * blk = reinterpret_cast<const block_q5_K *>(w_row_ptr) + ((b32 + 1) >> 3);
+                    const uint8_t * p = blk->qs + ((((b32 + 1) & 7) >> 1) << 5) + w_h * 16;
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+                } else if constexpr (TYPE == GGML_TYPE_Q4_K) {
+                    const block_q4_K * blk = reinterpret_cast<const block_q4_K *>(w_row_ptr) + ((b32 + 1) >> 3);
+                    const uint8_t * p = blk->qs + ((((b32 + 1) & 7) >> 1) << 5) + w_h * 16;
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+                }
+            }
+        }
 
         #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
