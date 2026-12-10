@@ -84,6 +84,20 @@ Synthetic `llama-bench` (`no MTP`): cells show `PP512 / TG128` in tok/s. Lower `
 | `Q8_0` ([sensenova](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF)) | stock | `280.6 / 20.9` | `169.6 / 16.0` | - | - | `13.42` |
 |  | **el-diablo** | **`488.7 / 44.4`** | **`366.5 / 41.1`** | - | - | **`13.38`** |
 
+### Gemma-4 & Nemotron-3.5-Bolt (MTP / DFlash)
+
+`llama-cli`, `--temp 0`, `n=192`, `f8_e4m3` KV on `P100` (`q8_0` KV on `P104-100`, full VRAM only):
+
+| Model | Hardware | Raw | Best Draft |
+| :--- | :--- | ---: | ---: |
+| `gemma-4-26B-A4B-it-qat` `UD-Q4_K_XL` ([unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF)) | `2x P100` (`-sm tensor`) | `102.5 t/s` | **`127.3 t/s`** (`MTP 2`, `L=2.47`) |
+| `gemma-4-26B-A4B-it-qat` `UD-Q4_K_XL` | `1x P100` | `93.7 t/s` | **`113.6 t/s`** (`MTP 2`, `L=2.47`) |
+| `gemma-4-31B-it-qat` `UD-Q4_K_XL` ([unsloth](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF)) | `2x P100` (`-sm tensor`) | `37.3 t/s` | **`47.9 t/s`** (`MTP 2`, `L=2.53`) |
+| `Nemotron-3.5-Bolt-E4B` `UD-Q4_K_XL` ([unsloth](https://huggingface.co/unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF)) | `2x P100` (`-sm tensor`) | `80.8 t/s` | **`93.9 t/s`** (`DFlash n=2`, `L=2.38`) |
+| `Nemotron-3.5-Bolt-E4B` `UD-Q8_K_XL` / `BF16` | `2x P100` (`-sm tensor`) | `77.8` / `63.8 t/s` | - |
+| `Nemotron-3.5-Bolt-E4B` `UD-Q4_K_XL` | `1x P100` | `63.4 t/s` | **`77.2 t/s`** (`DFlash n=2`, `L=2.33`) |
+| `Nemotron-3.5-Bolt-E4B` `UD-Q4_K_XL` | `P104-100` (full VRAM) | `42.8 t/s` | **`60.3 t/s`** (`DFlash n=3`, `L=2.75`) |
+
 ### P104-100 Sidecar (`sm_61`): PCIe 1.1 x4 vs 2.0 x4 Mod
 
 `Qwen4-35B-A3B` with attention/KV on `P104-100 8 GB` and MoE experts on DDR5 CPU (`MTP 2`, `llama-cli`, identical acceptance length `L`):
