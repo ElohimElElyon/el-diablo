@@ -325,7 +325,9 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
         return false;
     }
 
-    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
+    const bool f8_set_rows = (set_rows->type == GGML_TYPE_F8_E4M3) &&
+        nv_opt_fa() && rope->type == GGML_TYPE_F32 && rope->src[0]->type == GGML_TYPE_F32;
+    if (!f8_set_rows && set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
         return false;
     }
 

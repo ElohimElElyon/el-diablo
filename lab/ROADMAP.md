@@ -33,7 +33,9 @@
 - `[Done]` `28_7f97c40` merge `upstream/master` (`2026-12-09`: GDN prologue fusion, `q8_0` sparse FA decode, `f8_e4m3` lightning indexer, `qwen4exp` MTP/QKV fixes, server cache/checkpoint improvements; 0% regression on `27B`)
 - `[Done]` `29_c8866b3` enable `-sm tensor` for `sensenova_loop` (`2x P100 SenseNova-Loop-9B Q4_K_M`: `pp512 346.5 -> 522.8` `+50.9%`, `tg128 29.9 -> 46.0` `+53.6%`, `MTP n=2 32.2 -> 61.0`, `512k` ctx, 100% greedy match)
 - `[Done]` `30_8f4d808` `NV130` native `block128` `F8_E4M3` converter + CPU AVX2/F16C expert-grouped `-ncmoe` + fused CUDA `HFMA2` `gate+up+GLU` (`REG:46-67 STACK:0`): `Qwen4-35B-A3B-FP8` (`-ncmoe 10`, `16k`) `487.6 / 44.6 t/s`, `PPL 6.02` (beats `Q8_0` `6.04`)
+- `[Done]` `NV130` `Q5_K` `N=1..8` `HFMA2` + fused `gate+up+GLU` + `ROPE+VIEW+SET_ROWS` `F8_E4M3` KV (`nv130-q-hfma2.cu`, `rope.cu`, `fusion.cu`, `STACK:0`): `2xP100 Qwen4 UD-Q5_K_XL` `pp3 152.1 -> 154.0` (`+1.2%`), `tg128 76.9 -> 77.3` (`+0.6%`), `MTP 2 83.7 -> 87.8 t/s` (`+4.9%`); `Q4_K` `N=1..4` `HFMA2` disabled (no-dp4a MMVQ still faster on `Q4_K`)
+- `[Done]` `NV130`/`NV134` iterative `ggml-backend-meta` `split_state_cache` warmer (fixes `8 MiB` stack overflow on `27B NVFP4 -sm tensor + MTP`), pure-FP32 chunked WY `gdn_chunked_f32_sm60` (`C=16, V=64, REG:124 STACK:0`, `94/94` PASS, `H=48 n=512` `2.70x` on `NV130` / `1.45x` on `NV134`, `2xP100 27B NVFP4` `pp512 313.5 -> 319.2` `+1.8%` / `pp2048 309.7 -> 313.4` `+1.2%`), `Q*` MoE `min_neff 16 -> 4` (`Qwen4 Q5_K_XL` `pp512 1013.8 -> 1144.6` `+12.9%`, `pp256 +9.2%`), and `NV130` `fp4_hfma2_tiled_mmid_sm60` (`REG:70-92 STACK:0`, `102/102` PASS, `Qwen4 NVFP4` `pp64 +40.9%`, `pp256 +33.8%`, `pp512 974.6 -> 1319.7` `+35.4%`)
+- `[Dead-End]` `NV130` `fattn-vec.cuh` `f8_e4m3` GQA `8B/16B` decode (reverted): existing `flash_attn_tile_hfma2` (`26_67e2004`) already routes GQA `f8_e4m3` at `462-492 GB/s` (`gqa=1..4`) and `265-296 GB/s` (`gqa=6..8`), beating `fattn-vec` by `15-27%`
 
 ## Queue
-- `NV130`: `fattn-vec.cuh` `f8_e4m3` decode HBM2 optimization (`49% -> ~75%` BW, `+3-4 t/s` @ 128k TG)
-- `NV130`: `super4 -> 2D tile4` in-place repacking (`LDG.128` + pre-merged `ql+qh` for K-quants)
+- `NV130`/`NV134`: clean-room per-expert VRAM cache + GPU/CPU overlap for spillover MoE models (`Qwen4 Q8_0/FP8`, `Flash-Next`, `P104` `Qwen4`)

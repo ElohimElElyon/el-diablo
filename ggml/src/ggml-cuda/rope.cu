@@ -40,6 +40,15 @@ static __device__ void rope_yarn(
     }
 }
 
+template <typename D, typename S>
+static __device__ __forceinline__ D rope_cast_dst(S x) {
+    if constexpr (std::is_same_v<D, uint8_t>) {
+        return ggml_cuda_fp32_to_f8_e4m3(ggml_cuda_cast<float>(x));
+    } else {
+        return ggml_cuda_cast<D>(x);
+    }
+}
+
 template <bool forward, bool has_ff, typename T, typename D>
 static __global__ void rope_norm(const T *            x,
                                  D *                  dst,
@@ -95,6 +104,9 @@ static __global__ void rope_norm(const T *            x,
         } else if constexpr (std::is_same_v<nv_bfloat16, D>) {
             const __align__(4) nv_bfloat16 v[2] = { ggml_cuda_cast<nv_bfloat16>(x0), ggml_cuda_cast<nv_bfloat16>(x1) };
             ggml_cuda_memcpy_1<sizeof(v)>(dst + idst, v);
+        } else if constexpr (std::is_same_v<uint8_t, D>) {
+            const uint8_t v[2] = { ggml_cuda_fp32_to_f8_e4m3(x0), ggml_cuda_fp32_to_f8_e4m3(x1) };
+            ggml_cuda_memcpy_1<2>(dst + idst, v);
         }
     };
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
@@ -174,8 +186,8 @@ static __global__ void rope_neox(const T *            x,
         if (inplace) {
             return;
         }
-        dst[idst + i0 / 2 + 0] = ggml_cuda_cast<D>(x[ix + i0 / 2 + 0]);
-        dst[idst + i0 / 2 + 1] = ggml_cuda_cast<D>(x[ix + i0 / 2 + 1]);
+        dst[idst + i0 / 2 + 0] = rope_cast_dst<D>(x[ix + i0 / 2 + 0]);
+        dst[idst + i0 / 2 + 1] = rope_cast_dst<D>(x[ix + i0 / 2 + 1]);
 
         return;
     }
@@ -195,8 +207,8 @@ static __global__ void rope_neox(const T *            x,
     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + n_offs/2 + n_dims/2]);
 
-    dst[idst + n_offs/2 + 0]          = ggml_cuda_cast<D>(x0 * cos_theta - x1 * sin_theta);
-    dst[idst + n_offs/2 + n_dims / 2] = ggml_cuda_cast<D>(x0 * sin_theta + x1 * cos_theta);
+    dst[idst + n_offs/2 + 0]          = rope_cast_dst<D>(x0 * cos_theta - x1 * sin_theta);
+    dst[idst + n_offs/2 + n_dims / 2] = rope_cast_dst<D>(x0 * sin_theta + x1 * cos_theta);
 }
 
 static __device__ __forceinline__ int rope_mrope_pos_idx(
@@ -283,8 +295,8 @@ static __global__ void rope_multi(const T *            x,
         if (inplace) {
             return;
         }
-        dst[idst + i0/2 + 0] = ggml_cuda_cast<D>(x[ix + i0/2 + 0]);
-        dst[idst + i0/2 + 1] = ggml_cuda_cast<D>(x[ix + i0/2 + 1]);
+        dst[idst + i0/2 + 0] = rope_cast_dst<D>(x[ix + i0/2 + 0]);
+        dst[idst + i0/2 + 1] = rope_cast_dst<D>(x[ix + i0/2 + 1]);
 
         return;
     }
@@ -304,8 +316,8 @@ static __global__ void rope_multi(const T *            x,
     const float x0 = ggml_cuda_cast<float>(x[ix + n_offs/2 + 0]);
     const float x1 = ggml_cuda_cast<float>(x[ix + n_offs/2 + n_dims/2]);
 
-    dst[idst + n_offs/2 + 0]        = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
-    dst[idst + n_offs/2 + n_dims/2] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
+    dst[idst + n_offs/2 + 0]        = rope_cast_dst<D>(x0*cos_theta - x1*sin_theta);
+    dst[idst + n_offs/2 + n_dims/2] = rope_cast_dst<D>(x0*sin_theta + x1*cos_theta);
 }
 
 template <bool forward, bool has_ff, typename T>
@@ -673,6 +685,11 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
                                                        s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
                                                        ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
                                                        set_rows_stride, inplace, stream);
+        } else if (forward && src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F8_E4M3) {
+            rope_neox_cuda<true, float, uint8_t>((const float *) src0_d, (uint8_t *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                 s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                 ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+                                                 set_rows_stride, inplace, stream);
         } else {
             GGML_ABORT("fatal error");
         }
@@ -702,6 +719,11 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
                                                         s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
                                                         ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
                                                         row_indices, set_rows_stride, inplace, stream);
+        } else if (forward && src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F8_E4M3) {
+            rope_multi_cuda<true, float, uint8_t>((const float *) src0_d, (uint8_t *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                  s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                  ext_factor, attn_factor, corr_dims, freq_factors, sections, is_imrope,
+                                                  row_indices, set_rows_stride, inplace, stream);
         } else {
             GGML_ABORT("fatal error");
         }
@@ -747,6 +769,11 @@ void ggml_cuda_op_rope_impl(ggml_backend_cuda_context & ctx,
                                                        s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
                                                        ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
                                                        set_rows_stride, inplace, stream);
+        } else if (forward && src0->type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F8_E4M3) {
+            rope_norm_cuda<true, float, uint8_t>((const float *) src0_d, (uint8_t *) dst_d, ne00, ne01, ne02, s01, s02,
+                                                 s03, s1, s2, s3, n_dims, n_offs, nr, pos, freq_scale, freq_base,
+                                                 ext_factor, attn_factor, corr_dims, freq_factors, row_indices,
+                                                 set_rows_stride, inplace, stream);
         } else {
             GGML_ABORT("fatal error");
         }
@@ -834,8 +861,8 @@ static __global__ void rms_norm_mul_rope_f32(
                 const float x1 = scale * xc[ix1] * mulc[fastmodulo(ix1, mul_ncols_packed)];
 
                 if (i0 >= n_dims) {
-                    dstc[ix0] = ggml_cuda_cast<D>(x0);
-                    dstc[ix1] = ggml_cuda_cast<D>(x1);
+                    dstc[ix0] = rope_cast_dst<D>(x0);
+                    dstc[ix1] = rope_cast_dst<D>(x1);
                     continue;
                 }
 
@@ -848,8 +875,8 @@ static __global__ void rms_norm_mul_rope_f32(
                 float sin_theta;
                 rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
 
-                dstc[ix0] = ggml_cuda_cast<D>(x0*cos_theta - x1*sin_theta);
-                dstc[ix1] = ggml_cuda_cast<D>(x0*sin_theta + x1*cos_theta);
+                dstc[ix0] = rope_cast_dst<D>(x0*cos_theta - x1*sin_theta);
+                dstc[ix1] = rope_cast_dst<D>(x0*sin_theta + x1*cos_theta);
             }
 
             if constexpr (block_size > WARP_SIZE) {
@@ -1014,6 +1041,13 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
             freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
     } else if (dst_type == GGML_TYPE_F16) {
         rms_norm_mul_rope_cuda((const float *) x->data, (half *) dst_d,
+            x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
+            (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
+            mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+            n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
+            freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
+    } else if (dst_type == GGML_TYPE_F8_E4M3) {
+        rms_norm_mul_rope_cuda((const float *) x->data, (uint8_t *) dst_d,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
             (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
             mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],

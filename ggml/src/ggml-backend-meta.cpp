@@ -522,7 +522,7 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
-static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_impl(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
@@ -964,7 +964,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
                 continue;
             }
-            src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
+            src_ss[i] = ggml_backend_meta_get_split_state_impl(stc, tensor->src[i], /*assume_sync =*/ true);
             GGML_ASSERT(src_ss[i].axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         }
 
@@ -1012,7 +1012,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_NONE: {
                 if (tensor->view_src != nullptr) {
                     // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+                    split_state = ggml_backend_meta_get_split_state_impl(stc, tensor->view_src, assume_sync);
                 } else {
                     split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
                 }
@@ -1318,6 +1318,62 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     }
 #endif // NDEBUG
     return ret;
+}
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+    // Fast path: already cached and fresh.
+    if (tensor != nullptr && tensor->buffer != nullptr && ggml_backend_buffer_is_meta(tensor->buffer)) {
+        ggml_backend_meta_buffer_context * root_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
+        const auto root_it = root_ctx->split_state_cache.find(std::make_pair(tensor, assume_sync));
+        if (root_it != root_ctx->split_state_cache.end() &&
+                memcmp(root_it->second.second, (const char *) tensor, sizeof(root_it->second.second)) == 0) {
+            return root_it->second.first;
+        }
+    }
+
+    // Warm split_state_cache iteratively bottom-up so deep graphs (e.g. 64L + MTP) never overflow default 8 MiB thread stacks.
+    struct frame {
+        const struct ggml_tensor * t;
+        bool                       sync;
+        bool                       expanded;
+    };
+    std::vector<frame> stack;
+    stack.reserve(256);
+    stack.push_back({tensor, assume_sync, false});
+    while (!stack.empty()) {
+        const frame f = stack.back();
+        stack.pop_back();
+        const struct ggml_tensor * t = f.t;
+        if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer) || ggml_nelements(t) == 0) {
+            continue;
+        }
+        ggml_backend_meta_buffer_context * bctx = (ggml_backend_meta_buffer_context *) t->buffer->context;
+        const auto key = std::make_pair(t, f.sync);
+        const auto it  = bctx->split_state_cache.find(key);
+        if (it != bctx->split_state_cache.end()) {
+            if (memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) == 0) {
+                continue;
+            }
+            bctx->split_state_cache.clear();
+        }
+        const bool is_leaf = ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+                             t->view_src == nullptr;
+        if (f.expanded || is_leaf) {
+            (void) ggml_backend_meta_get_split_state_impl(stc, t, f.sync);
+            continue;
+        }
+        stack.push_back({t, f.sync, true});
+        if (t->op == GGML_OP_NONE && t->view_src != nullptr && t->view_src != t) {
+            stack.push_back({t->view_src, f.sync, false});
+        }
+        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            if (t->src[i] != nullptr && t->src[i] != t) {
+                stack.push_back({t->src[i], true, false});
+            }
+        }
+    }
+    return ggml_backend_meta_get_split_state_impl(stc, tensor, assume_sync);
 }
 
 static bool ggml_backend_meta_is_host_view(const struct ggml_tensor * tensor) {

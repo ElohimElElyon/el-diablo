@@ -768,6 +768,425 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
 #endif
 }
 
+// NV130 (sm_60) & NV134 (sm_61) pure-FP32 chunked WY prefill kernel for S_v=128, !KDA, !keep_rs.
+// Processes C=16 tokens per chunk over V=64 value columns per block (2 blocks/head -> 1 wave up to H=48)
+// using 4-pass D_tile=32 staging (31,616 B smem -> 2 blocks/SM) and register-resident base_out.
+static __global__ void __launch_bounds__(256, 2)
+gdn_chunked_f32_sm60(const float * __restrict__ q,
+                     const float * __restrict__ k,
+                     const float * __restrict__ v,
+                     const float * __restrict__ g,
+                     const float * __restrict__ beta,
+                     const float * __restrict__ curr_state,
+                     float * __restrict__       dst,
+                     float * __restrict__       state_out,
+                     int64_t                    H,
+                     int64_t                    n_tokens,
+                     int64_t                    sq1,
+                     int64_t                    sq2,
+                     int64_t                    sq3,
+                     int64_t                    sv1,
+                     int64_t                    sv2,
+                     int64_t                    sv3,
+                     int64_t                    sb1,
+                     int64_t                    sb2,
+                     int64_t                    sb3,
+                     const uint3                neqk1_magic,
+                     const uint3                rq3_magic,
+                     float                      scale) {
+#if NV130 || NV134
+    constexpr int D = 128;
+    constexpr int C = 16;
+    constexpr int V = 64;
+
+    struct alignas(16) smem_t {
+        float Q_f[C][130]; // float2-aligned, stride 130 (2 mod 32) -> bank-conflict-free LDS.64
+        float K_f[C][130];
+        union {
+            float S_f[V][34]; // 64*34*4 = 8704 B, stride 34 (2 mod 32) -> bank-conflict-free LDS.64
+            struct {
+                float W[C][C];
+                float U[C][V];
+            } post;
+        } scratch;
+        float A[C][C];
+        float P[C][C];
+        float delta[C][V];
+        float prefix[C];
+        float beta_s[C];
+    };
+    __shared__ smem_t s;
+
+    const int lane = threadIdx.x; // 0..31
+    const int warp = threadIdx.y; // 0..7
+
+    const int slice = blockIdx.x; // 0..1
+    const int h     = blockIdx.y;
+    const int seq   = blockIdx.z;
+    const int v0    = slice * V;
+
+    const uint32_t iq1 = fastmodulo((uint32_t) h, neqk1_magic);
+    const uint32_t iq3 = fastdiv((uint32_t) seq, rq3_magic);
+
+    const int64_t soff   = ((int64_t) seq * H + h) * D * D;
+    const float * q_base = q + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1 + lane * 4;
+    const float * k_base = k + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1 + lane * 4;
+    const float * v_base = v + (int64_t) seq * sv3 + (int64_t) h * sv1 + v0;
+    const float * g_base = g + (int64_t) seq * sb3 + (int64_t) h * sb1;
+    const float * b_base = beta + (int64_t) seq * sb3 + (int64_t) h * sb1;
+    float *       out    = dst + ((int64_t) seq * n_tokens * H + h) * D + v0;
+
+    // Persistent 4x8 FP32 state tile: d = lane*4..lane*4+3, vc = warp*8..warp*8+7.
+    const int sd = lane * 4;
+    const int sv = warp * 8;
+    float st[8][4];
+    {
+        const float * s_in = curr_state + soff;
+        const bool s_in_aligned = ((((uintptr_t) s_in) & 15) == 0);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const float * p = s_in + (v0 + sv + c) * D + sd;
+            if (s_in_aligned) {
+                const float4 f4 = *reinterpret_cast<const float4 *>(p);
+                st[c][0] = f4.x; st[c][1] = f4.y; st[c][2] = f4.z; st[c][3] = f4.w;
+            } else {
+                st[c][0] = p[0]; st[c][1] = p[1]; st[c][2] = p[2]; st[c][3] = p[3];
+            }
+        }
+    }
+
+    const bool is_q = (warp >= 4);
+    const int  w4   = warp & 3;
+    const int  pt0  = 2 * (w4 * 2 + (lane >> 4));
+    const int  pt1  = pt0 + 1;
+    const int  vc0  = lane & 15;
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += C) {
+        const int valid = (int) min((int64_t) C, n_tokens - t0);
+
+        // 1. Load Q[16, 128] and K[16, 128] into FP32 smem.
+#pragma unroll 1
+        for (int j = 0; j < 2; ++j) {
+            const int t = warp + j * 8;
+            float4 fq = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 fk = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (t < valid) {
+                const float * qp = q_base + (t0 + t) * sq2;
+                const float * kp = k_base + (t0 + t) * sq2;
+                if (((((uintptr_t) qp) | ((uintptr_t) kp)) & 15) == 0) {
+                    fq = *reinterpret_cast<const float4 *>(qp);
+                    fk = *reinterpret_cast<const float4 *>(kp);
+                } else {
+                    fq = make_float4(qp[0], qp[1], qp[2], qp[3]);
+                    fk = make_float4(kp[0], kp[1], kp[2], kp[3]);
+                }
+            }
+            *reinterpret_cast<float2 *>(&s.Q_f[t][sd + 0]) = make_float2(fq.x, fq.y);
+            *reinterpret_cast<float2 *>(&s.Q_f[t][sd + 2]) = make_float2(fq.z, fq.w);
+            *reinterpret_cast<float2 *>(&s.K_f[t][sd + 0]) = make_float2(fk.x, fk.y);
+            *reinterpret_cast<float2 *>(&s.K_f[t][sd + 2]) = make_float2(fk.z, fk.w);
+        }
+
+        // Prefix sum of g and load beta (warp 0, lanes 0..15).
+        if (warp == 0) {
+            float gv = (lane < valid) ? g_base[(t0 + lane) * sb2] : 0.0f;
+            const float bv = (lane < valid) ? b_base[(t0 + lane) * sb2] : 0.0f;
+#pragma unroll
+            for (int off = 1; off < 16; off <<= 1) {
+                const float prev = __shfl_up_sync(0xffffffff, gv, off);
+                if (lane >= off && lane < 16) {
+                    gv += prev;
+                }
+            }
+            if (lane < 16) {
+                s.prefix[lane] = gv;
+                s.beta_s[lane] = bv;
+            }
+        }
+        __syncthreads();
+
+        // 2a. Gram matrices A (warps 0..3) and P (warps 4..7): 2x2 tile/thread + split-D (32 iters, zero bank conflicts).
+        {
+            const int d_half = lane >> 4; // 0 -> d=0..63, 1 -> d=64..127
+            const int tile   = w4 * 16 + (lane & 15);
+            const int r0     = 2 * (tile >> 3);
+            const int c0     = 2 * (tile & 7);
+            const float2 * a0 = reinterpret_cast<const float2 *>(is_q ? s.Q_f[r0]     : s.K_f[r0])     + d_half * 32;
+            const float2 * a1 = reinterpret_cast<const float2 *>(is_q ? s.Q_f[r0 + 1] : s.K_f[r0 + 1]) + d_half * 32;
+            const float2 * b0 = reinterpret_cast<const float2 *>(s.K_f[c0])     + d_half * 32;
+            const float2 * b1 = reinterpret_cast<const float2 *>(s.K_f[c0 + 1]) + d_half * 32;
+            float g00 = 0.0f, g01 = 0.0f, g10 = 0.0f, g11 = 0.0f;
+            if (c0 <= r0 + 1) {
+#pragma unroll 4
+                for (int i = 0; i < 32; ++i) {
+                    const float2 av0 = a0[i];
+                    const float2 av1 = a1[i];
+                    const float2 bv0 = b0[i];
+                    const float2 bv1 = b1[i];
+                    g00 = fmaf(av0.x, bv0.x, g00); g00 = fmaf(av0.y, bv0.y, g00);
+                    g01 = fmaf(av0.x, bv1.x, g01); g01 = fmaf(av0.y, bv1.y, g01);
+                    g10 = fmaf(av1.x, bv0.x, g10); g10 = fmaf(av1.y, bv0.y, g10);
+                    g11 = fmaf(av1.x, bv1.x, g11); g11 = fmaf(av1.y, bv1.y, g11);
+                }
+            }
+            g00 += __shfl_xor_sync(0xffffffff, g00, 16);
+            g01 += __shfl_xor_sync(0xffffffff, g01, 16);
+            g10 += __shfl_xor_sync(0xffffffff, g10, 16);
+            g11 += __shfl_xor_sync(0xffffffff, g11, 16);
+            if (d_half == 0 && c0 <= r0 + 1) {
+                const float pr0 = s.prefix[r0];
+                const float pr1 = s.prefix[r0 + 1];
+                const float pc0 = s.prefix[c0];
+                const float pc1 = s.prefix[c0 + 1];
+                if (is_q) {
+                    if (c0 <= r0) {
+                        s.P[r0][c0] = (r0 < valid) ? (g00 * scale * expf(pr0 - pc0)) : 0.0f;
+                    }
+                    if (c0 + 1 <= r0) {
+                        s.P[r0][c0 + 1] = (r0 < valid) ? (g01 * scale * expf(pr0 - pc1)) : 0.0f;
+                    }
+                    s.P[r0 + 1][c0] = (r0 + 1 < valid) ? (g10 * scale * expf(pr1 - pc0)) : 0.0f;
+                    if (c0 + 1 <= r0 + 1) {
+                        s.P[r0 + 1][c0 + 1] = (r0 + 1 < valid) ? (g11 * scale * expf(pr1 - pc1)) : 0.0f;
+                    }
+                } else {
+                    const float br0 = s.beta_s[r0];
+                    const float br1 = s.beta_s[r0 + 1];
+                    if (c0 < r0) {
+                        s.A[r0][c0] = (r0 < valid) ? (br0 * g00 * expf(pr0 - pc0)) : 0.0f;
+                    }
+                    if (c0 + 1 < r0) {
+                        s.A[r0][c0 + 1] = (r0 < valid) ? (br0 * g01 * expf(pr0 - pc1)) : 0.0f;
+                    }
+                    if (c0 < r0 + 1) {
+                        s.A[r0 + 1][c0] = (r0 + 1 < valid) ? (br1 * g10 * expf(pr1 - pc0)) : 0.0f;
+                    }
+                    if (c0 + 1 < r0 + 1) {
+                        s.A[r0 + 1][c0 + 1] = (r0 + 1 < valid) ? (br1 * g11 * expf(pr1 - pc1)) : 0.0f;
+                    }
+                }
+            }
+        }
+
+        // 2b. Project KS = K@S (warps 0..3) and QS = Q@S (warps 4..7) in 4 D_tile=32 passes, 2x4 tile/thread.
+        float f00 = 0.0f, f01 = 0.0f, f02 = 0.0f, f03 = 0.0f;
+        float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f, f13 = 0.0f;
+        {
+            const float2 * m0p = reinterpret_cast<const float2 *>(is_q ? s.Q_f[pt0] : s.K_f[pt0]);
+            const float2 * m1p = reinterpret_cast<const float2 *>(is_q ? s.Q_f[pt1] : s.K_f[pt1]);
+            const float2 * s0p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 +  0]);
+            const float2 * s1p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 16]);
+            const float2 * s2p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 32]);
+            const float2 * s3p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 48]);
+
+#pragma unroll 1
+            for (int pass = 0; pass < 4; ++pass) {
+                if ((lane >> 3) == pass) {
+                    const int sd_lo = (lane & 7) * 4;
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        *reinterpret_cast<float2 *>(&s.scratch.S_f[sv + c][sd_lo + 0]) = make_float2(st[c][0], st[c][1]);
+                        *reinterpret_cast<float2 *>(&s.scratch.S_f[sv + c][sd_lo + 2]) = make_float2(st[c][2], st[c][3]);
+                    }
+                }
+                __syncthreads();
+
+                const int m_off = pass * 16;
+#pragma unroll 4
+                for (int i = 0; i < 16; ++i) {
+                    const float2 m0 = m0p[m_off + i];
+                    const float2 m1 = m1p[m_off + i];
+                    const float2 sv0 = s0p[i];
+                    const float2 sv1 = s1p[i];
+                    const float2 sv2 = s2p[i];
+                    const float2 sv3 = s3p[i];
+                    f00 = fmaf(m0.x, sv0.x, f00); f00 = fmaf(m0.y, sv0.y, f00);
+                    f01 = fmaf(m0.x, sv1.x, f01); f01 = fmaf(m0.y, sv1.y, f01);
+                    f02 = fmaf(m0.x, sv2.x, f02); f02 = fmaf(m0.y, sv2.y, f02);
+                    f03 = fmaf(m0.x, sv3.x, f03); f03 = fmaf(m0.y, sv3.y, f03);
+                    f10 = fmaf(m1.x, sv0.x, f10); f10 = fmaf(m1.y, sv0.y, f10);
+                    f11 = fmaf(m1.x, sv1.x, f11); f11 = fmaf(m1.y, sv1.y, f11);
+                    f12 = fmaf(m1.x, sv2.x, f12); f12 = fmaf(m1.y, sv2.y, f12);
+                    f13 = fmaf(m1.x, sv3.x, f13); f13 = fmaf(m1.y, sv3.y, f13);
+                }
+                __syncthreads();
+            }
+        }
+
+        // Convert KS -> delta in smem; keep QS * decay * scale (base_out) in f00..f13 registers for warps 4..7.
+        {
+            const float d0 = expf(s.prefix[pt0]);
+            const float d1 = expf(s.prefix[pt1]);
+            if (!is_q) {
+                const float b0 = s.beta_s[pt0];
+                const float b1 = s.beta_s[pt1];
+                const float * vp0 = v_base + (t0 + pt0) * sv2 + vc0;
+                const float * vp1 = v_base + (t0 + pt1) * sv2 + vc0;
+                const bool vld0 = (pt0 < valid);
+                const bool vld1 = (pt1 < valid);
+                s.delta[pt0][vc0 +  0] = vld0 ? (b0 * (vp0[ 0] - d0 * f00)) : 0.0f;
+                s.delta[pt0][vc0 + 16] = vld0 ? (b0 * (vp0[16] - d0 * f01)) : 0.0f;
+                s.delta[pt0][vc0 + 32] = vld0 ? (b0 * (vp0[32] - d0 * f02)) : 0.0f;
+                s.delta[pt0][vc0 + 48] = vld0 ? (b0 * (vp0[48] - d0 * f03)) : 0.0f;
+                s.delta[pt1][vc0 +  0] = vld1 ? (b1 * (vp1[ 0] - d1 * f10)) : 0.0f;
+                s.delta[pt1][vc0 + 16] = vld1 ? (b1 * (vp1[16] - d1 * f11)) : 0.0f;
+                s.delta[pt1][vc0 + 32] = vld1 ? (b1 * (vp1[32] - d1 * f12)) : 0.0f;
+                s.delta[pt1][vc0 + 48] = vld1 ? (b1 * (vp1[48] - d1 * f13)) : 0.0f;
+            } else {
+                const float s0 = (pt0 < valid) ? (d0 * scale) : 0.0f;
+                const float s1 = (pt1 < valid) ? (d1 * scale) : 0.0f;
+                f00 *= s0; f01 *= s0; f02 *= s0; f03 *= s0;
+                f10 *= s1; f11 *= s1; f12 *= s1; f13 *= s1;
+            }
+        }
+
+        // 3. Forward substitution W = (I + A)^-1 (all 16 rows in parallel across 16 half-warps).
+        // S_f is dead after Step 2b's final __syncthreads(), so scratch.post.W is safe to write now.
+        {
+            const int row = warp * 2 + (lane >> 4);
+            const int col = lane & 15;
+            float x = (col == row) ? 1.0f : ((col < row) ? -s.A[row][col] : 0.0f);
+#pragma unroll 1
+            for (int pivot = 15; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffff, x, (lane & 16) | pivot);
+                if (pivot < row && col < pivot) {
+                    x -= xp * s.A[pivot][col];
+                }
+            }
+            s.scratch.post.W[row][col] = x;
+        }
+        __syncthreads();
+
+        // 4. U = W @ delta (256 threads x 4 outputs/thread).
+#pragma unroll 1
+        for (int j = 0; j < 2; ++j) {
+            const int t = warp * 2 + j;
+            float u0 = 0.0f, u1 = 0.0f;
+            for (int i = 0; i <= t; ++i) {
+                const float wti = s.scratch.post.W[t][i];
+                u0 = fmaf(wti, s.delta[i][lane],      u0);
+                u1 = fmaf(wti, s.delta[i][lane + 32], u1);
+            }
+            s.scratch.post.U[t][lane]      = u0;
+            s.scratch.post.U[t][lane + 32] = u1;
+        }
+        __syncthreads();
+
+        // 5. Output out = base_out + P @ U (warps 4..7 already hold base_out in f00..f13).
+        if (is_q) {
+            if (pt0 < valid) {
+                for (int i = 0; i <= pt0; ++i) {
+                    const float pti = s.P[pt0][i];
+                    f00 = fmaf(pti, s.scratch.post.U[i][vc0 +  0], f00);
+                    f01 = fmaf(pti, s.scratch.post.U[i][vc0 + 16], f01);
+                    f02 = fmaf(pti, s.scratch.post.U[i][vc0 + 32], f02);
+                    f03 = fmaf(pti, s.scratch.post.U[i][vc0 + 48], f03);
+                }
+                float * op0 = out + (t0 + pt0) * H * D + vc0;
+                op0[ 0] = f00; op0[16] = f01; op0[32] = f02; op0[48] = f03;
+            }
+            if (pt1 < valid) {
+                for (int i = 0; i <= pt1; ++i) {
+                    const float pti = s.P[pt1][i];
+                    f10 = fmaf(pti, s.scratch.post.U[i][vc0 +  0], f10);
+                    f11 = fmaf(pti, s.scratch.post.U[i][vc0 + 16], f11);
+                    f12 = fmaf(pti, s.scratch.post.U[i][vc0 + 32], f12);
+                    f13 = fmaf(pti, s.scratch.post.U[i][vc0 + 48], f13);
+                }
+                float * op1 = out + (t0 + pt1) * H * D + vc0;
+                op1[ 0] = f10; op1[16] = f11; op1[32] = f12; op1[48] = f13;
+            }
+        }
+        __syncthreads();
+
+        // In-place scale U -> U_dec = U * exp(prefix[valid-1] - prefix[t]).
+        const float g_end = s.prefix[valid - 1];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int t = warp * 2 + j;
+            const float dec = (t < valid) ? expf(g_end - s.prefix[t]) : 0.0f;
+            s.scratch.post.U[t][lane]      *= dec;
+            s.scratch.post.U[t][lane + 32] *= dec;
+        }
+        __syncthreads();
+
+        // 6. State update S = exp(g_end) * S + K^T @ U_dec (4x8 FP32 outer product).
+        const float chunk_decay = expf(g_end);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            st[c][0] *= chunk_decay;
+            st[c][1] *= chunk_decay;
+            st[c][2] *= chunk_decay;
+            st[c][3] *= chunk_decay;
+        }
+#pragma unroll 4
+        for (int t = 0; t < C; ++t) {
+            const float2 k0 = *reinterpret_cast<const float2 *>(&s.K_f[t][sd + 0]);
+            const float2 k1 = *reinterpret_cast<const float2 *>(&s.K_f[t][sd + 2]);
+            const float4 u0 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 0]);
+            const float4 u1 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 4]);
+            st[0][0] = fmaf(k0.x, u0.x, st[0][0]); st[0][1] = fmaf(k0.y, u0.x, st[0][1]);
+            st[0][2] = fmaf(k1.x, u0.x, st[0][2]); st[0][3] = fmaf(k1.y, u0.x, st[0][3]);
+            st[1][0] = fmaf(k0.x, u0.y, st[1][0]); st[1][1] = fmaf(k0.y, u0.y, st[1][1]);
+            st[1][2] = fmaf(k1.x, u0.y, st[1][2]); st[1][3] = fmaf(k1.y, u0.y, st[1][3]);
+            st[2][0] = fmaf(k0.x, u0.z, st[2][0]); st[2][1] = fmaf(k0.y, u0.z, st[2][1]);
+            st[2][2] = fmaf(k1.x, u0.z, st[2][2]); st[2][3] = fmaf(k1.y, u0.z, st[2][3]);
+            st[3][0] = fmaf(k0.x, u0.w, st[3][0]); st[3][1] = fmaf(k0.y, u0.w, st[3][1]);
+            st[3][2] = fmaf(k1.x, u0.w, st[3][2]); st[3][3] = fmaf(k1.y, u0.w, st[3][3]);
+            st[4][0] = fmaf(k0.x, u1.x, st[4][0]); st[4][1] = fmaf(k0.y, u1.x, st[4][1]);
+            st[4][2] = fmaf(k1.x, u1.x, st[4][2]); st[4][3] = fmaf(k1.y, u1.x, st[4][3]);
+            st[5][0] = fmaf(k0.x, u1.y, st[5][0]); st[5][1] = fmaf(k0.y, u1.y, st[5][1]);
+            st[5][2] = fmaf(k1.x, u1.y, st[5][2]); st[5][3] = fmaf(k1.y, u1.y, st[5][3]);
+            st[6][0] = fmaf(k0.x, u1.z, st[6][0]); st[6][1] = fmaf(k0.y, u1.z, st[6][1]);
+            st[6][2] = fmaf(k1.x, u1.z, st[6][2]); st[6][3] = fmaf(k1.y, u1.z, st[6][3]);
+            st[7][0] = fmaf(k0.x, u1.w, st[7][0]); st[7][1] = fmaf(k0.y, u1.w, st[7][1]);
+            st[7][2] = fmaf(k1.x, u1.w, st[7][2]); st[7][3] = fmaf(k1.y, u1.w, st[7][3]);
+        }
+        __syncthreads();
+    }
+
+    float * s_out = state_out + soff;
+    const bool s_out_aligned = ((((uintptr_t) s_out) & 15) == 0);
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        float * p = s_out + (v0 + sv + c) * D + sd;
+        if (s_out_aligned) {
+            *reinterpret_cast<float4 *>(p) = make_float4(st[c][0], st[c][1], st[c][2], st[c][3]);
+        } else {
+            p[0] = st[c][0]; p[1] = st[c][1]; p[2] = st[c][2]; p[3] = st[c][3];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, g, beta, curr_state, dst, state_out, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool nv_gdn_chunked_sm60_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+    if (!nv_opt_gdn()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!nv_is_130(cc) && !nv_is_134(cc)) {
+        return false;
+    }
+    const ggml_tensor * src_v = dst->src[2];
+    const ggml_tensor * src_g = dst->src[3];
+    if (src_v->ne[0] != 128 || src_g->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
+        return false;
+    }
+    if (src_v->ne[2] < 64 || src_v->ne[1] < 8) {
+        return false;
+    }
+    if (dst->src[6] != nullptr) {
+        const bool keep = ggml_get_op_params_i32(dst, 2) != 0;
+        if (keep || (cache != nullptr && cache->in_dst[0] != nullptr)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
                                           const ggml_tensor *               gdn,
                                           const ggml_cuda_gated_delta_net_fused_cache * cache) {
@@ -833,6 +1252,9 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
+    }
+    if (nv_gdn_chunked_sm60_supported(device, dst, &cache)) {
+        return false;
     }
     ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
     args.state_out = cache.data;
@@ -996,6 +1418,24 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (gates == nullptr && nv_gdn_chunked_sm60_supported(ctx.device, dst, cache)) {
+        const float * chunk_state_in = s_d;
+        if (src_pend != nullptr) {
+            gdn_replay_args rep_only = rep;
+            rep_only.keep = true;
+            GDN_LAUNCH_N(false, false, true, 0, rep_only);
+            chunk_state_in = state_d;
+        }
+        const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+        const uint3 rq3_magic   = init_fastdiv_values(rq3);
+        const dim3 grid_dims(2, H, n_seqs);
+        const dim3 block_dims(32, 8, 1);
+        gdn_chunked_f32_sm60<<<grid_dims, block_dims, 0, stream>>>(
+            q_d, k_d, v_d, g_d, b_d, chunk_state_in, dst_d, state_d,
+            H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+            neqk1_magic, rq3_magic, scale);
+        return;
+    }
     if (nv_opt_gdn() && (nv_is_130(cc) || nv_is_134(cc)) && S_v == 128 && !kda && !keep_rs) {
         if (n_tokens == 1 && !src_pend && gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3)) {
             const uint3 neqk1_magic = init_fastdiv_values(neqk1);

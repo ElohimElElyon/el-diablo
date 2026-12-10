@@ -55,6 +55,7 @@ inline bool nv_opt_bf16() { static const bool v = nv_opt_global() && nv_env_enab
 inline bool nv_opt_fp8()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP8");      return v; }
 inline bool nv_opt_pad()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_PAD");      return v; }
 inline bool nv_opt_q6_hfma2() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q6_HFMA2"); return v; }
+inline bool nv_opt_qk_hfma2() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_QK_HFMA2"); return v; }
 
 // Centralized crossover thresholds for L1-L4 dispatch hooks.
 namespace nv_thresh {

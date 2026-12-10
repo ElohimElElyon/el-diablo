@@ -1324,6 +1324,384 @@ static bool q6k_try_gemv_n1_sm60(
 }
 
 #if NV130
+static __device__ __forceinline__ void qk_decode_hdr_sm60(
+        uint4 hdr, int il, float & d, float & dmin, float & sc0, float & m0, float & sc1, float & m1) {
+    const float2 dmf = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
+    d    = dmf.x;
+    dmin = dmf.y;
+
+    const int sh16 = (il & 1) << 4;
+    const uint32_t sy = hdr.y >> sh16;
+    const uint32_t sz = hdr.z >> sh16;
+    if (il < 2) {
+        sc0 = (float) ( sy       & 63u);
+        sc1 = (float) ((sy >> 8) & 63u);
+        m0  = (float) ( sz       & 63u);
+        m1  = (float) ((sz >> 8) & 63u);
+    } else {
+        const uint32_t sw = hdr.w >> sh16;
+        sc0 = (float) (( sw        & 0xFu) | ((sy >>  2) & 0x30u));
+        sc1 = (float) (((sw >>  8) & 0xFu) | ((sy >> 10) & 0x30u));
+        m0  = (float) (((sw >>  4) & 0xFu) | ((sz >>  2) & 0x30u));
+        m1  = (float) (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u));
+    }
+}
+
+static __device__ __forceinline__ void qk_load_y_sb_sm60(
+        const float * yp, int y0_off, float scale_mul,
+        half2 yh0[4], half2 yh1[4], float & amax_s, float & sum_y0, float & sum_y1) {
+    const float4 f00 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off +  0));
+    const float4 f01 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off +  4));
+    const float4 f10 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 32));
+    const float4 f11 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 36));
+
+    const float amax0 = fmaxf(
+        fmaxf(fmaxf(fabsf(f00.x), fabsf(f00.y)), fmaxf(fabsf(f00.z), fabsf(f00.w))),
+        fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f01.z), fabsf(f01.w))));
+    const float amax1 = fmaxf(
+        fmaxf(fmaxf(fabsf(f10.x), fabsf(f10.y)), fmaxf(fabsf(f10.z), fabsf(f10.w))),
+        fmaxf(fmaxf(fabsf(f11.x), fabsf(f11.y)), fmaxf(fabsf(f11.z), fabsf(f11.w))));
+    const float amax = fmaxf(amax0, amax1);
+    const float inv  = (amax > 1e-30f) ? __fdividef(32768.0f, amax) : 0.0f;
+    amax_s = scale_mul * amax;
+    sum_y0 = (f00.x + f00.y + f00.z + f00.w) + (f01.x + f01.y + f01.z + f01.w);
+    sum_y1 = (f10.x + f10.y + f10.z + f10.w) + (f11.x + f11.y + f11.z + f11.w);
+
+    yh0[0] = __float22half2_rn(make_float2(f00.x * inv, f00.z * inv));
+    yh0[1] = __float22half2_rn(make_float2(f00.y * inv, f00.w * inv));
+    yh0[2] = __float22half2_rn(make_float2(f01.x * inv, f01.z * inv));
+    yh0[3] = __float22half2_rn(make_float2(f01.y * inv, f01.w * inv));
+
+    yh1[0] = __float22half2_rn(make_float2(f10.x * inv, f10.z * inv));
+    yh1[1] = __float22half2_rn(make_float2(f10.y * inv, f10.w * inv));
+    yh1[2] = __float22half2_rn(make_float2(f11.x * inv, f11.z * inv));
+    yh1[3] = __float22half2_rn(make_float2(f11.y * inv, f11.w * inv));
+}
+#endif
+
+// Lean N=1 Q5_K HFMA2 GEMV on NV130: bypasses Q8_1 quantize and fuses gate+up+GLU.
+template <int ROWS_PER_WARP, bool HAS_GATE>
+#if NV130
+__launch_bounds__(64, 16)
+#endif
+static __global__ void q5k_gemv_n1_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const float   * __restrict__ Y_ptr,
+        const int32_t * __restrict__ ids_ptr,
+        float         * __restrict__ D_ptr,
+        int M, int n_sb, int stride_blk, int n_experts, int ne11,
+        int64_t nb02, int64_t nb11_f, int64_t nb12_f, int64_t s1, int64_t s2, int64_t ids_s1,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int row0    = (blockIdx.x * 2 + warp_id) * ROWS_PER_WARP;
+    if (row0 >= M) return;
+
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    float * D_exp = D_ptr + int64_t(slot) * s1 + int64_t(tok) * s2;
+    int expert_id = 0;
+    if (ids_ptr != nullptr) {
+        expert_id = ids_ptr[slot + int64_t(tok) * ids_s1];
+        if (expert_id < 0 || expert_id >= n_experts) {
+            if (lane_id == 0) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (row0 + r < M) D_exp[row0 + r] = 0.0f;
+                }
+            }
+            return;
+        }
+    }
+
+    const int y_slot = (ids_ptr == nullptr || ne11 == 1)
+        ? 0
+        : (slot < ne11 ? slot : (slot % ne11));
+    const block_q5_K * W_exp = reinterpret_cast<const block_q5_K *>(W_ptr + int64_t(expert_id) * nb02);
+    const block_q5_K * G_exp = HAS_GATE
+        ? reinterpret_cast<const block_q5_K *>(G_ptr + int64_t(expert_id) * nb02)
+        : nullptr;
+    const float * Y_exp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f;
+
+    const int sb_in_warp  = lane_id >> 4;
+    const int t16         = lane_id & 15;
+    const int il          = t16 >> 2;
+    const int q4          = t16 & 3;
+    const int qs_byte_off = t16 << 3;
+    const int qh_byte_off = q4 << 3;
+    const int h_shift     = il << 1;
+    const int y0_off      = (il << 6) | (q4 << 3);
+
+    int row_blk0[ROWS_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        row_blk0[r] = min(row0 + r, M - 1) * stride_blk;
+    }
+
+    float acc[ROWS_PER_WARP]   = {0.0f};
+    float acc_g[ROWS_PER_WARP] = {0.0f};
+
+    for (int sb = sb_in_warp; sb < n_sb; sb += 2) {
+        half2 yh0[4], yh1[4];
+        float amax_s, sum_y0, sum_y1;
+        qk_load_y_sb_sm60(Y_exp + (sb << 8), y0_off, 16.0f, yh0, yh1, amax_s, sum_y0, sum_y1);
+
+        auto eval_row = [&](const block_q5_K * mat_blk, int g_blk, float & dst_acc) {
+            const block_q5_K * blk = mat_blk + g_blk;
+            const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+            const uint2 qs2 = __ldg(reinterpret_cast<const uint2 *>(blk->qs + qs_byte_off));
+            const uint2 qh2 = __ldg(reinterpret_cast<const uint2 *>(blk->qh + qh_byte_off));
+
+            float d, dmin, sc0, m0, sc1, m1;
+            qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
+
+            half2 le, lo, he, ho;
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.x, qh2.x >> h_shift, le, lo, he, ho);
+            half2 h0 = __hfma2(lo, yh0[1], __hmul2(le, yh0[0]));
+            half2 h1 = __hfma2(ho, yh1[1], __hmul2(he, yh1[0]));
+
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.y, qh2.y >> h_shift, le, lo, he, ho);
+            h0 = __hfma2(le, yh0[2], h0);
+            h1 = __hfma2(he, yh1[2], h1);
+            h0 = __hfma2(lo, yh0[3], h0);
+            h1 = __hfma2(ho, yh1[3], h1);
+
+            const float dot0 = __low2float(h0) + __high2float(h0);
+            const float dot1 = __low2float(h1) + __high2float(h1);
+            dst_acc += (d * amax_s) * (sc0 * dot0 + sc1 * dot1) - dmin * (m0 * sum_y0 + m1 * sum_y1);
+        };
+
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int g_blk = row_blk0[r] + sb;
+            eval_row(W_exp, g_blk, acc[r]);
+            if constexpr (HAS_GATE) {
+                eval_row(G_exp, g_blk, acc_g[r]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const float v  = warp_reduce_sum<32>(acc[r]);
+        const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[r]) : 0.0f;
+        if (lane_id == 0 && row0 + r < M) {
+            D_exp[row0 + r] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, ids_ptr, D_ptr,
+                     M, n_sb, stride_blk, n_experts, ne11, nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+#endif
+}
+
+// Lean small-N (BN=2..4) Q4_K/Q5_K dense HFMA2 GEMM on NV130: reads/unpacks weights once per BN tokens, fuses GLU.
+template <bool IS_Q5, int BN, bool HAS_GATE>
+#if NV130
+__launch_bounds__(64, (HAS_GATE && BN >= 3) ? 12 : 16)
+#endif
+static __global__ void qk_gemm_small_n_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const float   * __restrict__ Y_ptr,
+        float         * __restrict__ D_ptr,
+        int M, int n_sb, int stride_blk,
+        int64_t nb11_f, int64_t s1,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int row     = blockIdx.x * 2 + warp_id;
+    if (row >= M) return;
+
+    const int sb_in_warp  = lane_id >> 4;
+    const int t16         = lane_id & 15;
+    const int il          = t16 >> 2;
+    const int q4          = t16 & 3;
+    const int qs_byte_off = t16 << 3;
+    const int qh_byte_off = q4 << 3;
+    const int h_shift     = il << 1;
+    const int y0_off      = (il << 6) | (q4 << 3);
+
+    const int row_blk0 = row * stride_blk;
+    float acc[BN]   = {0.0f};
+    float acc_g[BN] = {0.0f};
+
+    using blk_t = std::conditional_t<IS_Q5, block_q5_K, block_q4_K>;
+    const blk_t * W_blk = reinterpret_cast<const blk_t *>(W_ptr);
+    const blk_t * G_blk = HAS_GATE ? reinterpret_cast<const blk_t *>(G_ptr) : nullptr;
+    constexpr float y_scale = IS_Q5 ? 16.0f : 8.0f;
+
+    auto eval_mat = [&](const blk_t * mat, int sb, float (&dst_acc)[BN]) {
+        const blk_t * blk = mat + row_blk0 + sb;
+        const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+        const uint2 qs2 = __ldg(reinterpret_cast<const uint2 *>(blk->qs + qs_byte_off));
+        float d, dmin, sc0, m0, sc1, m1;
+        qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
+
+        half2 le0, lo0, he0, ho0, le1, lo1, he1, ho1;
+        if constexpr (IS_Q5) {
+            const uint2 qh2 = __ldg(reinterpret_cast<const uint2 *>(blk->qh + qh_byte_off));
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.x, qh2.x >> h_shift, le0, lo0, he0, ho0);
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.y, qh2.y >> h_shift, le1, lo1, he1, ho1);
+        } else {
+            no_int4x8_to_half2x4_sub_raw(qs2.x, le0, lo0, he0, ho0);
+            no_int4x8_to_half2x4_sub_raw(qs2.y, le1, lo1, he1, ho1);
+        }
+
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            half2 yh0[4], yh1[4];
+            float amax_s, sum_y0, sum_y1;
+            qk_load_y_sb_sm60(Y_ptr + int64_t(t) * nb11_f + (sb << 8), y0_off, y_scale, yh0, yh1, amax_s, sum_y0, sum_y1);
+            half2 h0 = __hfma2(lo0, yh0[1], __hmul2(le0, yh0[0]));
+            half2 h1 = __hfma2(ho0, yh1[1], __hmul2(he0, yh1[0]));
+            h0 = __hfma2(le1, yh0[2], h0);
+            h1 = __hfma2(he1, yh1[2], h1);
+            h0 = __hfma2(lo1, yh0[3], h0);
+            h1 = __hfma2(ho1, yh1[3], h1);
+            const float dot0 = __low2float(h0) + __high2float(h0);
+            const float dot1 = __low2float(h1) + __high2float(h1);
+            dst_acc[t] += (d * amax_s) * (sc0 * dot0 + sc1 * dot1) - dmin * (m0 * sum_y0 + m1 * sum_y1);
+        }
+    };
+
+    for (int sb = sb_in_warp; sb < n_sb; sb += 2) {
+        eval_mat(W_blk, sb, acc);
+        if constexpr (HAS_GATE) {
+            eval_mat(G_blk, sb, acc_g);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        const float v  = warp_reduce_sum<32>(acc[t]);
+        const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[t]) : 0.0f;
+        if (lane_id == 0) {
+            D_ptr[int64_t(t) * s1 + row] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, D_ptr, M, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
+#endif
+}
+
+static bool qk_try_gemm_small_n_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
+    // Only Q5_K beats no-dp4a MMVQ at small-N (Q4_K's simpler nibble unpack is faster in MMVQ).
+    if (!nv_opt_qk_hfma2() || src0->type != GGML_TYPE_Q5_K) {
+        return false;
+    }
+    const bool has_gate = gate != nullptr;
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    if (ne11 < 2 || ne11 > 4 || ne00 <= 0 || (ne00 % 256) != 0 || ne01 <= 0) {
+        return false;
+    }
+    const size_t blk_sz = sizeof(block_q5_K);
+    if (!ggml_cuda_is_aligned(src0, 16) || (nb01 % blk_sz) != 0) {
+        return false;
+    }
+    if (has_gate) {
+        if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) ||
+                !ggml_are_same_stride(gate, src0) || !ggml_cuda_is_aligned(gate, 16)) {
+            return false;
+        }
+    }
+    const int64_t m_blocks = (ne01 + 1) / 2;
+    if (m_blocks <= 0 || m_blocks > 65535) {
+        return false;
+    }
+    cudaStream_t stream  = ctx.stream();
+    const int n_sb       = (int) (ne00 >> 8);
+    const int stride_blk = (int) (nb01 / blk_sz);
+    const int64_t nb11_f = nb11 / sizeof(float);
+    const int64_t s1     = dst->nb[1] / sizeof(float);
+
+    auto launch = [&](auto bn_tag) {
+        constexpr int BN = decltype(bn_tag)::value;
+        if (has_gate) {
+            qk_gemm_small_n_hfma2_sm60<true, BN, true><<<(unsigned int) m_blocks, 64, 0, stream>>>(
+                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
+                (const float *) src1->data, (float *) dst->data,
+                (int) ne01, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
+        } else {
+            qk_gemm_small_n_hfma2_sm60<true, BN, false><<<(unsigned int) m_blocks, 64, 0, stream>>>(
+                (const uint8_t *) src0->data, nullptr,
+                (const float *) src1->data, (float *) dst->data,
+                (int) ne01, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
+        }
+    };
+    if (ne11 == 2)      launch(std::integral_constant<int, 2>{});
+    else if (ne11 == 3) launch(std::integral_constant<int, 3>{});
+    else                launch(std::integral_constant<int, 4>{});
+    return true;
+}
+
+static bool qk_try_gemv_n1_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
+    // Only Q5_K beats no-dp4a MMVQ (Q5_K avoids extra qh bit-stitching in MMVQ).
+    if (!nv_opt_qk_hfma2() || src0->type != GGML_TYPE_Q5_K) {
+        return false;
+    }
+    const bool has_gate = gate != nullptr;
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    const size_t blk_sz = sizeof(block_q5_K);
+    if (ne00 <= 0 || (ne00 % 256) != 0 || ne01 <= 0) {
+        return false;
+    }
+    if (!ggml_cuda_is_aligned(src0, 16) || (nb01 % blk_sz) != 0 || (nb02 % 16) != 0) {
+        return false;
+    }
+    if (has_gate) {
+        if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) ||
+                !ggml_are_same_stride(gate, src0) || !ggml_cuda_is_aligned(gate, 16)) {
+            return false;
+        }
+    }
+
+    const int64_t n_slots  = ids ? ids->ne[0] : 1;
+    const int64_t n_tok    = ids ? dst->ne[2] : 1;
+    constexpr int rows_per_cta = 4; // 2 warps/CTA * 2 rows/warp
+    const int64_t m_blocks = (ne01 + rows_per_cta - 1) / rows_per_cta;
+    if (m_blocks <= 0 || m_blocks > 65535 || n_slots <= 0 || n_slots > 65535 || n_tok <= 0 || n_tok > 65535) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
+    const int n_sb       = (int) (ne00 >> 8);
+    const int stride_blk = (int) (nb01 / blk_sz);
+    const int64_t nb11_f = nb11 / sizeof(float);
+    const int64_t nb12_f = nb12 / sizeof(float);
+    const int64_t s1     = dst->nb[1] / sizeof(float);
+    const int64_t s2     = dst->nb[2] / sizeof(float);
+    const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
+
+    if (has_gate) {
+        q5k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
+            (const uint8_t *) src0->data, (const uint8_t *) gate->data,
+            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            (float *) dst->data,
+            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+            (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+    } else {
+        q5k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
+            (const uint8_t *) src0->data, nullptr,
+            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            (float *) dst->data,
+            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+            (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+    }
+    return true;
+}
+
+#if NV130
 // Unpack 4 signed int8 in u -> 2 half2 via biased FP16 exponent 0x6400 (1024 + (q+128) - 1152 = q).
 static __device__ __forceinline__ void q8_0_int8x4_to_h2x2_sm60(uint32_t u, half2 & h0, half2 & h1) {
     const uint32_t u_bias = u ^ 0x80808080u;
@@ -1677,6 +2055,16 @@ bool ggml_cuda_mul_mat_q_hfma2(
             return true;
         }
     }
+    if (ne11 == 1 && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+        if (qk_try_gemv_n1_sm60(ctx, src0, src1, nullptr, dst, gate, glu_op, glu_limit)) {
+            return true;
+        }
+    }
+    if (ne11 >= 2 && ne11 <= 4 && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+        if (qk_try_gemm_small_n_sm60(ctx, src0, src1, dst, gate, glu_op, glu_limit)) {
+            return true;
+        }
+    }
     if (gate == nullptr && src0->type == GGML_TYPE_Q8_0 && ne11 >= 3 && ne11 <= 4) {
         if (q8_0_try_gemm_small_n_sm60(ctx, src0, src1, dst)) {
             return true;
@@ -1976,11 +2364,17 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
             return true;
         }
     }
+    if ((src0->type == GGML_TYPE_Q4_K && n_tokens == 1) ||
+        (src0->type == GGML_TYPE_Q5_K && n_tokens >= 1 && n_tokens <= 8)) {
+        if (qk_try_gemv_n1_sm60(ctx, src0, src1, ids, dst, gate, glu_op, glu_limit)) {
+            return true;
+        }
+    }
 
     if (env_max_n >= 0 && n_tokens > env_max_n) return false;
 
     const int64_t n_eff    = (n_tokens * n_expert_used + ne02 - 1) / ne02;
-    const int64_t min_neff = (env_min_neff >= 0) ? env_min_neff : 16;
+    const int64_t min_neff = (env_min_neff >= 0) ? env_min_neff : 4;
     if (n_eff < min_neff) return false;
 
     const bool has_gate = gate != nullptr;
