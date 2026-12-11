@@ -274,6 +274,15 @@ static int ggml_cuda_parse_id(const char * devName) {
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
+#if !defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Scale CUDA per-stream launch queue (default ~1024) so deep -sm layer ubatches
+    // (>1024 kernels/GPU on sm_60 without CUDA Graphs) do not block the host dispatch
+    // thread inside cudaLaunchKernel and starve peer GPUs.
+    if (nv_opt_global()) {
+        setenv("CUDA_SCALE_LAUNCH_QUEUES", "4x", 0);
+    }
+#endif
+
     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
