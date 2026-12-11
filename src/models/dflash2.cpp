@@ -222,7 +222,19 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
+    // single block: the anchor row (pos 0) logits are never used, so skip it in lm_head
+    const bool skip_anchor = ubatch.n_seqs_unq == 1 && n_tokens > 1 && cur->ne[1] == n_tokens;
+    if (skip_anchor) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens - 1, cur->nb[1], cur->nb[1]);
+    }
     build_logits(cur);
+    if (skip_anchor) {
+        ggml_tensor * lg   = res->t_logits;
+        ggml_tensor * zero = ggml_scale(ctx0, ggml_view_2d(ctx0, lg, lg->ne[0], 1, lg->nb[1], 0), 0.0f);
+        lg = ggml_concat(ctx0, zero, lg, 1);
+        cb(lg, "result_output", -1);
+        res->t_logits = lg;
+    }
 
     build_dflash2_selector(*this, model, inp_tokens);
 }
