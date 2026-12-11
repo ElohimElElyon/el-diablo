@@ -715,7 +715,7 @@ static __device__ __forceinline__ float fp4_safe_ws_f16_sm(float ws) {
 // Halves LDS.128 reads per row, eliminates per-subblock H2F/FADD/FFMA, and
 // doubles occupancy on BN=5..8 (8 warps share one sY tile).
 // ---------------------------------------------------------------------------
-template <int BN, int RPW, bool HAS_GATE, bool PF1>
+template <int BN, int RPW, bool HAS_GATE, bool PF1, bool PACK_GLU = false>
 __launch_bounds__(256)
 static __global__ void fp4_gemm_pair_h2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -723,6 +723,8 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         const uint4   * __restrict__ y_q,
         const float   * __restrict__ y_d,
         float         * __restrict__ D_ptr,
+        uint4         * __restrict__ out_yq,
+        float         * __restrict__ out_yd,
         const float   * __restrict__ w_scale_ptr,
         const float   * __restrict__ g_scale_ptr,
         int M, int N, int K, int nb01, int ldc,
@@ -883,6 +885,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
     }
 
     auto hsum = [](half2 h) { return __low2float(h) + __high2float(h); };
+    __shared__ float s_glu_out[BN][16];
     #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if constexpr (BN == 2) {
@@ -892,6 +895,9 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 float val = v * ws_rem;
                 if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
                 D_ptr[int64_t(lane_id) * ldc + row0 + r] = val;
+                if constexpr (PACK_GLU) {
+                    s_glu_out[lane_id][warp_id * 2 + r] = val;
+                }
             }
         } else {
             #pragma unroll
@@ -911,12 +917,43 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     float val = v * ws_rem;
                     if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
                     D_ptr[int64_t(j) * ldc + row0 + r] = val;
+                    if constexpr (PACK_GLU) {
+                        s_glu_out[j][warp_id * 2 + r] = val;
+                    }
                 }
             }
         }
     }
+    if constexpr (PACK_GLU) {
+        __syncthreads();
+        if (warp_id < N && lane_id == 0) {
+            const float4 f0 = *reinterpret_cast<const float4 *>(s_glu_out[warp_id] + 0);
+            const float4 f1 = *reinterpret_cast<const float4 *>(s_glu_out[warp_id] + 4);
+            const float4 f2 = *reinterpret_cast<const float4 *>(s_glu_out[warp_id] + 8);
+            const float4 f3 = *reinterpret_cast<const float4 *>(s_glu_out[warp_id] + 12);
+            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w))));
+            const float inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+            half2 yh[8];
+            yh[0] = __float22half2_rn(make_float2(f0.x * inv_y, f0.z * inv_y));
+            yh[1] = __float22half2_rn(make_float2(f0.y * inv_y, f0.w * inv_y));
+            yh[2] = __float22half2_rn(make_float2(f2.x * inv_y, f2.z * inv_y));
+            yh[3] = __float22half2_rn(make_float2(f2.y * inv_y, f2.w * inv_y));
+            yh[4] = __float22half2_rn(make_float2(f1.x * inv_y, f1.z * inv_y));
+            yh[5] = __float22half2_rn(make_float2(f1.y * inv_y, f1.w * inv_y));
+            yh[6] = __float22half2_rn(make_float2(f3.x * inv_y, f3.z * inv_y));
+            yh[7] = __float22half2_rn(make_float2(f3.y * inv_y, f3.w * inv_y));
+            const int64_t out_idx = int64_t(warp_id) * (M >> 4) + blockIdx.x;
+            const uint4 * src4 = reinterpret_cast<const uint4 *>(yh);
+            out_yq[out_idx * 2 + 0] = src4[0];
+            out_yq[out_idx * 2 + 1] = src4[1];
+            out_yd[out_idx]         = amax * 2.0f;
+        }
+    }
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, out_yq, out_yd, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit);
 #endif
 }
 
@@ -2045,7 +2082,7 @@ bool ggml_cuda_mul_mat_fp4(
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
     auto & glu_cache = s_fp4_glu_cache[ctx.device];
-    const bool use_glu_cache = !is_mxfp4 && ne11 == 1 && ctx.curr_stream_no == 0 &&
+    const bool use_glu_cache = !is_mxfp4 && ne11 <= 4 && ctx.curr_stream_no == 0 &&
                                glu_cache.yq != nullptr &&
                                glu_cache.node == src1 && glu_cache.data == src1->data &&
                                (size_t) total_sub <= glu_cache.max_sub;
@@ -2193,35 +2230,53 @@ bool ggml_cuda_mul_mat_fp4(
             const bool need_split_k = !has_gate && h2_m_tiles < 56 && k_steps >= 4;
             if (!need_split_k) {
                 const dim3 grid_h2((unsigned int) h2_m_tiles, 1, 1);
-                auto launch_h2 = [&](auto bn_tag, auto rpw_tag, auto gate_tag, auto pf_tag) {
+                const bool pack_glu = has_gate && ne11 <= 4 && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
+                uint4 * out_yq = nullptr;
+                float * out_yd = nullptr;
+                if (pack_glu) {
+                    const size_t out_sub = (size_t) (ne01 >> 4) * (size_t) ne11;
+                    auto & gc = fp4_get_glu_cache(ctx.device, out_sub);
+                    out_yq = gc.yq;
+                    out_yd = gc.yd;
+                    gc.node = dst;
+                    gc.data = dst->data;
+                }
+                auto launch_h2 = [&](auto bn_tag, auto rpw_tag, auto gate_tag, auto pf_tag, auto pack_tag) {
                     constexpr int  BN_H = decltype(bn_tag)::value;
                     constexpr int  RPW  = decltype(rpw_tag)::value;
                     constexpr bool GT   = decltype(gate_tag)::value;
                     constexpr bool PF   = decltype(pf_tag)::value;
-                    fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF><<<grid_h2, 256, 0, stream>>>(
+                    constexpr bool PG   = decltype(pack_tag)::value;
+                    fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG><<<grid_h2, 256, 0, stream>>>(
                         (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
-                        y_q_ptr, y_d_ptr, (float *) dst->data,
+                        y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                         w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
                         (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
                 };
                 if (has_gate) {
-                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
-                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{});
-                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
-                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
-                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
-                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{});
+                    if (pack_glu) {
+                        if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{}, std::true_type{});
+                        else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{}, std::true_type{});
+                        else                launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::true_type{});
+                    } else {
+                        if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{}, std::false_type{});
+                        else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::true_type{}, std::false_type{});
+                        else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::false_type{});
+                        else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::false_type{});
+                        else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::false_type{});
+                        else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::false_type{}, std::false_type{});
+                    }
                 } else if (h2_rpw == 4) {
-                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
-                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
-                    else                launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{});
+                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else                launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, std::false_type{}, std::true_type{}, std::false_type{});
                 } else {
-                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
-                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{});
+                    if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
+                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::false_type{}, std::true_type{}, std::false_type{});
                 }
                 return true;
             }
