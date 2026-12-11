@@ -1649,150 +1649,6 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
 #endif
 }
 
-// Lean small-N (BN=2..4) Q4_K/Q5_K dense HFMA2 GEMM on NV130: reads/unpacks weights once per BN tokens, fuses GLU.
-template <bool IS_Q5, int BN, bool HAS_GATE>
-#if NV130
-__launch_bounds__(64, (HAS_GATE && BN >= 3) ? 12 : 16)
-#endif
-static __global__ void qk_gemm_small_n_hfma2_sm60(
-        const uint8_t * __restrict__ W_ptr,
-        const uint8_t * __restrict__ G_ptr,
-        const float   * __restrict__ Y_ptr,
-        float         * __restrict__ D_ptr,
-        int M, int n_sb, int stride_blk,
-        int64_t nb11_f, int64_t s1,
-        ggml_glu_op glu_op, float glu_limit) {
-#if NV130
-    const int warp_id = threadIdx.x >> 5;
-    const int lane_id = threadIdx.x & 31;
-    const int row     = blockIdx.x * 2 + warp_id;
-    if (row >= M) return;
-
-    const int sb_in_warp  = lane_id >> 4;
-    const int t16         = lane_id & 15;
-    const int il          = t16 >> 2;
-    const int q4          = t16 & 3;
-    const int qs_byte_off = t16 << 3;
-    const int qh_byte_off = q4 << 3;
-    const int h_shift     = il << 1;
-    const int y0_off      = (il << 6) | (q4 << 3);
-
-    const int row_blk0 = row * stride_blk;
-    float acc[BN]   = {0.0f};
-    float acc_g[BN] = {0.0f};
-
-    using blk_t = std::conditional_t<IS_Q5, block_q5_K, block_q4_K>;
-    const blk_t * W_blk = reinterpret_cast<const blk_t *>(W_ptr);
-    const blk_t * G_blk = HAS_GATE ? reinterpret_cast<const blk_t *>(G_ptr) : nullptr;
-    constexpr float y_scale = IS_Q5 ? 16.0f : 8.0f;
-
-    auto eval_mat = [&](const blk_t * mat, int sb, float (&dst_acc)[BN]) {
-        const blk_t * blk = mat + row_blk0 + sb;
-        const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
-        const uint2 qs2 = __ldg(reinterpret_cast<const uint2 *>(blk->qs + qs_byte_off));
-        float d, dmin, sc0, m0, sc1, m1;
-        qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
-
-        half2 le0, lo0, he0, ho0, le1, lo1, he1, ho1;
-        if constexpr (IS_Q5) {
-            const uint2 qh2 = __ldg(reinterpret_cast<const uint2 *>(blk->qh + qh_byte_off));
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.x, qh2.x >> h_shift, le0, lo0, he0, ho0);
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.y, qh2.y >> h_shift, le1, lo1, he1, ho1);
-        } else {
-            no_int4x8_to_half2x4_sub_raw(qs2.x, le0, lo0, he0, ho0);
-            no_int4x8_to_half2x4_sub_raw(qs2.y, le1, lo1, he1, ho1);
-        }
-
-        #pragma unroll
-        for (int t = 0; t < BN; ++t) {
-            half2 yh0[4], yh1[4];
-            float amax_s, sum_y0, sum_y1;
-            qk_load_y_sb_sm60(Y_ptr + int64_t(t) * nb11_f + (sb << 8), y0_off, y_scale, yh0, yh1, amax_s, sum_y0, sum_y1);
-            half2 h0 = __hfma2(lo0, yh0[1], __hmul2(le0, yh0[0]));
-            half2 h1 = __hfma2(ho0, yh1[1], __hmul2(he0, yh1[0]));
-            h0 = __hfma2(le1, yh0[2], h0);
-            h1 = __hfma2(he1, yh1[2], h1);
-            h0 = __hfma2(lo1, yh0[3], h0);
-            h1 = __hfma2(ho1, yh1[3], h1);
-            const float dot0 = __low2float(h0) + __high2float(h0);
-            const float dot1 = __low2float(h1) + __high2float(h1);
-            dst_acc[t] += (d * amax_s) * (sc0 * dot0 + sc1 * dot1) - dmin * (m0 * sum_y0 + m1 * sum_y1);
-        }
-    };
-
-    for (int sb = sb_in_warp; sb < n_sb; sb += 2) {
-        eval_mat(W_blk, sb, acc);
-        if constexpr (HAS_GATE) {
-            eval_mat(G_blk, sb, acc_g);
-        }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < BN; ++t) {
-        const float v  = warp_reduce_sum<32>(acc[t]);
-        const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[t]) : 0.0f;
-        if (lane_id == 0) {
-            D_ptr[int64_t(t) * s1 + row] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
-        }
-    }
-#else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, D_ptr, M, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
-#endif
-}
-
-static bool qk_try_gemm_small_n_sm60(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
-        const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
-    // Only Q5_K beats no-dp4a MMVQ at small-N (Q4_K's simpler nibble unpack is faster in MMVQ).
-    if (!nv_opt_qk_hfma2() || src0->type != GGML_TYPE_Q5_K) {
-        return false;
-    }
-    const bool has_gate = gate != nullptr;
-    GGML_TENSOR_BINARY_OP_LOCALS;
-    if (ne11 < 2 || ne11 > 4 || ne00 <= 0 || (ne00 % 256) != 0 || ne01 <= 0) {
-        return false;
-    }
-    const size_t blk_sz = sizeof(block_q5_K);
-    if (!ggml_cuda_is_aligned(src0, 16) || (nb01 % blk_sz) != 0) {
-        return false;
-    }
-    if (has_gate) {
-        if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) ||
-                !ggml_are_same_stride(gate, src0) || !ggml_cuda_is_aligned(gate, 16)) {
-            return false;
-        }
-    }
-    const int64_t m_blocks = (ne01 + 1) / 2;
-    if (m_blocks <= 0 || m_blocks > 65535) {
-        return false;
-    }
-    cudaStream_t stream  = ctx.stream();
-    const int n_sb       = (int) (ne00 >> 8);
-    const int stride_blk = (int) (nb01 / blk_sz);
-    const int64_t nb11_f = nb11 / sizeof(float);
-    const int64_t s1     = dst->nb[1] / sizeof(float);
-
-    auto launch = [&](auto bn_tag) {
-        constexpr int BN = decltype(bn_tag)::value;
-        if (has_gate) {
-            qk_gemm_small_n_hfma2_sm60<true, BN, true><<<(unsigned int) m_blocks, 64, 0, stream>>>(
-                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-                (const float *) src1->data, (float *) dst->data,
-                (int) ne01, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
-        } else {
-            qk_gemm_small_n_hfma2_sm60<true, BN, false><<<(unsigned int) m_blocks, 64, 0, stream>>>(
-                (const uint8_t *) src0->data, nullptr,
-                (const float *) src1->data, (float *) dst->data,
-                (int) ne01, n_sb, stride_blk, nb11_f, s1, glu_op, glu_limit);
-        }
-    };
-    if (ne11 == 2)      launch(std::integral_constant<int, 2>{});
-    else if (ne11 == 3) launch(std::integral_constant<int, 3>{});
-    else                launch(std::integral_constant<int, 4>{});
-    return true;
-}
-
 static bool qk_try_gemv_n1_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -2471,6 +2327,27 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
                     const block_q4_K * blk = reinterpret_cast<const block_q4_K *>(w_row_ptr) + ((b32 + 1) >> 3);
                     const uint8_t * p = blk->qs + ((((b32 + 1) & 7) >> 1) << 5) + w_h * 16;
                     asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+                } else if constexpr (TYPE == GGML_TYPE_Q6_K) {
+                    const int nb32 = b32 + 1;
+                    const int sb_n = nb32 >> 3;
+                    const int b_in_sb_n = nb32 & 7;
+                    const int ip_n = b_in_sb_n >> 2;
+                    const int b_pair_n = b_in_sb_n & 1;
+                    const uint8_t * p_ql;
+                    const uint8_t * p_qh;
+                    if constexpr (X_PADDED) {
+                        const int g_blk_n = (block_m + r_local) * (K >> 8) + sb_n;
+                        const super_q6_K_x4 * sup = reinterpret_cast<const super_q6_K_x4 *>(mat_base) + (g_blk_n >> 2);
+                        const int sub_n = g_blk_n & 3;
+                        p_ql = sup->ql[sub_n] + 64 * ip_n + 32 * b_pair_n + w_h * 16;
+                        p_qh = sup->qh[sub_n] + 32 * ip_n + w_h * 16;
+                    } else {
+                        const block_q6_K * blk = reinterpret_cast<const block_q6_K *>(w_row_ptr) + sb_n;
+                        p_ql = blk->ql + 64 * ip_n + 32 * b_pair_n + w_h * 16;
+                        p_qh = blk->qh + 32 * ip_n + w_h * 16;
+                    }
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p_ql));
+                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p_qh));
                 }
             }
         }
