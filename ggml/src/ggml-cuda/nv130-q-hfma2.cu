@@ -1477,8 +1477,8 @@ static __device__ __forceinline__ void qk_load_y_sb_sm60(
 }
 #endif
 
-// Lean N=1 Q5_K HFMA2 GEMV on NV130: pre-packed Y16, 8 lanes/sb, 128-bit LDGs, fuses gate+up+GLU.
-template <int ROWS_PER_WARP, bool HAS_GATE>
+// Lean N=1 Q4_K/Q5_K HFMA2 GEMV on NV130: pre-packed Y16, 8 lanes/sb, 128-bit LDGs, fuses gate+up+GLU.
+template <int ROWS_PER_WARP, bool HAS_GATE, bool IS_Q4_K = false>
 __launch_bounds__(64, 12)
 static __global__ void q5k_gemv_n1_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -1519,7 +1519,10 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
     const int y_row = tok * ne11 + y_slot;
     const int n_b16 = n_sb << 4;
 
-    const block_q5_K * W_exp = reinterpret_cast<const block_q5_K *>(W_ptr + int64_t(expert_id) * nb02);
+    using blk_t = std::conditional_t<IS_Q4_K, block_q4_K, block_q5_K>;
+    constexpr float y_scale = IS_Q4_K ? 8.0f : 16.0f;
+
+    const blk_t * W_exp = reinterpret_cast<const blk_t *>(W_ptr + int64_t(expert_id) * nb02);
     const uintptr_t g_diff = HAS_GATE
         ? (reinterpret_cast<uintptr_t>(G_ptr + int64_t(expert_id) * nb02) - reinterpret_cast<uintptr_t>(W_exp))
         : 0;
@@ -1536,7 +1539,7 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
     const uint4  * Yh_p  = Yh_ptr  + (int64_t(y_row) * n_b16 + b16_0) * 2;
     const float2 * Yds_p = Yds_ptr +  int64_t(y_row) * n_b16 + b16_0;
 
-    const block_q5_K * w_ptr_r[ROWS_PER_WARP];
+    const blk_t * w_ptr_r[ROWS_PER_WARP];
     #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
         w_ptr_r[r] = W_exp + int64_t(min(row0 + r, M - 1)) * stride_blk + sb_in_warp;
@@ -1567,48 +1570,60 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
 
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            const block_q5_K * blk = w_ptr_r[r];
+            const blk_t * blk = w_ptr_r[r];
             w_hdr[r] = __ldg(reinterpret_cast<const uint4 *>(blk));
             w_qs4[r] = __ldg(reinterpret_cast<const uint4 *>(blk->qs + qs_byte_off));
-            w_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(blk->qh + qh_byte_off));
+            if constexpr (!IS_Q4_K) {
+                w_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(blk->qh + qh_byte_off));
+            }
             if constexpr (HAS_GATE) {
-                const block_q5_K * gblk = reinterpret_cast<const block_q5_K *>(reinterpret_cast<uintptr_t>(blk) + g_diff);
+                const blk_t * gblk = reinterpret_cast<const blk_t *>(reinterpret_cast<uintptr_t>(blk) + g_diff);
                 g_hdr[r] = __ldg(reinterpret_cast<const uint4 *>(gblk));
                 g_qs4[r] = __ldg(reinterpret_cast<const uint4 *>(gblk->qs + qs_byte_off));
-                g_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(gblk->qh + qh_byte_off));
+                if constexpr (!IS_Q4_K) {
+                    g_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(gblk->qh + qh_byte_off));
+                }
             }
             w_ptr_r[r] = blk + 4;
         }
+
+        auto unpack4 = [&](uint32_t qs_u, uint32_t qh_u, half2 & le, half2 & lo, half2 & he, half2 & ho) {
+            if constexpr (IS_Q4_K) {
+                no_int4x8_to_half2x4_sub_raw(qs_u, le, lo, he, ho);
+            } else {
+                no_uint5x8_q5k_to_half2x4_sub_raw(qs_u, qh_u >> h_shift, le, lo, he, ho);
+            }
+        };
 
         auto eval_loaded = [&](uint4 hdr, uint4 qs4, uint4 qh4, float & dst_acc) {
             float d, dmin, sc0, m0, sc1, m1;
             qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
 
             half2 le, lo, he, ho;
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.x, qh4.x >> h_shift, le, lo, he, ho);
+            unpack4(qs4.x, qh4.x, le, lo, he, ho);
             half2 h0 = __hfma2(lo, yh0_0[1], __hmul2(le, yh0_0[0]));
             half2 h1 = __hfma2(ho, yh1_0[1], __hmul2(he, yh1_0[0]));
 
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.y, qh4.y >> h_shift, le, lo, he, ho);
+            unpack4(qs4.y, qh4.y, le, lo, he, ho);
             h0 = __hfma2(le, yh0_0[2], h0);
             h1 = __hfma2(he, yh1_0[2], h1);
             h0 = __hfma2(lo, yh0_0[3], h0);
             h1 = __hfma2(ho, yh1_0[3], h1);
 
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.z, qh4.z >> h_shift, le, lo, he, ho);
+            unpack4(qs4.z, qh4.z, le, lo, he, ho);
             h0 = __hfma2(le, yh0_1[0], h0);
             h1 = __hfma2(he, yh1_1[0], h1);
             h0 = __hfma2(lo, yh0_1[1], h0);
             h1 = __hfma2(ho, yh1_1[1], h1);
 
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.w, qh4.w >> h_shift, le, lo, he, ho);
+            unpack4(qs4.w, qh4.w, le, lo, he, ho);
             h0 = __hfma2(le, yh0_1[2], h0);
             h1 = __hfma2(he, yh1_1[2], h1);
             h0 = __hfma2(lo, yh0_1[3], h0);
             h1 = __hfma2(ho, yh1_1[3], h1);
 
             const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
-            dst_acc += d * 16.0f * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
+            dst_acc += d * y_scale * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
         };
 
         #pragma unroll
@@ -1782,13 +1797,14 @@ static bool qk_try_gemv_n1_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
-    // Only Q5_K beats no-dp4a MMVQ (Q5_K avoids extra qh bit-stitching in MMVQ).
-    if (!nv_opt_qk_hfma2() || src0->type != GGML_TYPE_Q5_K) {
+    const bool is_q4k = (src0->type == GGML_TYPE_Q4_K);
+    const bool is_q5k = (src0->type == GGML_TYPE_Q5_K);
+    if (!nv_opt_qk_hfma2() || (!is_q4k && !is_q5k)) {
         return false;
     }
     const bool has_gate = gate != nullptr;
     GGML_TENSOR_BINARY_OP_LOCALS;
-    const size_t blk_sz = sizeof(block_q5_K);
+    const size_t blk_sz = is_q4k ? sizeof(block_q4_K) : sizeof(block_q5_K);
     if (ne00 <= 0 || (ne00 % 256) != 0 || ne01 <= 0) {
         return false;
     }
@@ -1830,28 +1846,33 @@ static bool qk_try_gemv_n1_sm60(
         (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
         n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
 
-    if (has_gate) {
-        q5k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
-            (float *) dst->data,
-            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
-            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
-    } else if (rows_per_warp == 4) {
-        q5k_gemv_n1_hfma2_sm60<4, false><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) src0->data, nullptr,
-            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
-            (float *) dst->data,
-            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
-            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
-    } else {
-        q5k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) src0->data, nullptr,
-            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
-            (float *) dst->data,
-            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
-            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
-    }
+    auto launch_gemv = [&](auto is_q4k_tag) {
+        constexpr bool IS_Q4_K = decltype(is_q4k_tag)::value;
+        if (has_gate) {
+            q5k_gemv_n1_hfma2_sm60<2, true, IS_Q4_K><<<grid, 64, 0, stream>>>(
+                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
+                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                (float *) dst->data,
+                (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+                (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+        } else if (rows_per_warp == 4) {
+            q5k_gemv_n1_hfma2_sm60<4, false, IS_Q4_K><<<grid, 64, 0, stream>>>(
+                (const uint8_t *) src0->data, nullptr,
+                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                (float *) dst->data,
+                (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+                (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+        } else {
+            q5k_gemv_n1_hfma2_sm60<2, false, IS_Q4_K><<<grid, 64, 0, stream>>>(
+                (const uint8_t *) src0->data, nullptr,
+                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                (float *) dst->data,
+                (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+                (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+        }
+    };
+    if (is_q4k) launch_gemv(std::integral_constant<bool, true>{});
+    else        launch_gemv(std::integral_constant<bool, false>{});
     return true;
 }
 
