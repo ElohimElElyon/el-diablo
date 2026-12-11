@@ -880,7 +880,11 @@ class ModelBase:
                     )
                     # Packed expert weights need one scale value per expert.
                     n_scales = shape[0] if is_packed_expert else 1
-                    scale_tensors[new_name.replace(".weight", ".scale")] = np.repeat(target_scale.numpy(), n_scales)
+                    scale_np = target_scale.numpy()
+                    # keep a dense 128x128 block scale 2D, np.repeat would flatten it
+                    scale_tensors[new_name.replace(".weight", ".scale")] = (
+                        scale_np if (n_scales == 1 and scale_np.ndim == 2) else np.repeat(scale_np, n_scales)
+                    )
                     if input_scale is not None:
                         input_scale_tensors[new_name.replace(".weight", ".input_scale")] = np.repeat(input_scale.numpy(), n_scales)
 
