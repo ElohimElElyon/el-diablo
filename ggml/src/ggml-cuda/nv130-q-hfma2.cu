@@ -1101,20 +1101,84 @@ static bool q_hfma2_dispatch_type(
 // 16 lanes per Q6_K superblock (2 superblocks = 512 elems per warp iter).
 // Per-16-elem register-local FP16 subnormal HFMA2 dot; zero SMEM, zero barriers.
 // ---------------------------------------------------------------------------
+#if NV130
+static __device__ __forceinline__ float u2f_nocvt(uint32_t v) {
+    return __uint_as_float(v | 0x4B000000u) - 8388608.0f;
+}
+
+static __device__ __forceinline__ float s2f_nocvt(int v) {
+    return __int_as_float(0x4B400000 + v) - 12582912.0f;
+}
+#endif
+
+// Pack Y [n_y_rows, K] FP32 -> 16-element blocks (2x uint4 half2 + float2(amax16, sum16))
+// shared by Q5_K and Q6_K N=1 HFMA2 GEMV on sm_60.
+__launch_bounds__(128, 8)
+static __global__ void q_pack_y16_sm60(
+        const float * __restrict__ Y_ptr,
+        uint4       * __restrict__ Yh_ptr,
+        float2      * __restrict__ Yds_ptr,
+        int n_y_rows, int n_b16, int ne11, int64_t nb11_f, int64_t nb12_f) {
+#if NV130
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_y_rows * n_b16) return;
+
+    const int row = idx / n_b16;
+    const int b16 = idx - row * n_b16;
+    const int tok = row / ne11;
+    const int y_slot = row - tok * ne11;
+    const float * yp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f + (int64_t(b16) << 4);
+
+    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(yp +  0));
+    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(yp +  4));
+    const float4 f2 = __ldg(reinterpret_cast<const float4 *>(yp +  8));
+    const float4 f3 = __ldg(reinterpret_cast<const float4 *>(yp + 12));
+
+    const float amax0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+    const float amax1 = fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w)));
+    const float amax2 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w)));
+    const float amax3 = fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w)));
+    const float amax16 = fmaxf(fmaxf(amax0, amax1), fmaxf(amax2, amax3));
+    const float inv = (amax16 > 1e-30f) ? __fdividef(32768.0f, amax16) : 0.0f;
+    const float sum16 = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w))
+                      + ((f2.x + f2.y) + (f2.z + f2.w)) + ((f3.x + f3.y) + (f3.z + f3.w));
+
+    uint4 u0, u1;
+    half2 * h0 = reinterpret_cast<half2 *>(&u0);
+    h0[0] = __float22half2_rn(make_float2(f0.x * inv, f0.z * inv));
+    h0[1] = __float22half2_rn(make_float2(f0.y * inv, f0.w * inv));
+    h0[2] = __float22half2_rn(make_float2(f1.x * inv, f1.z * inv));
+    h0[3] = __float22half2_rn(make_float2(f1.y * inv, f1.w * inv));
+
+    half2 * h1 = reinterpret_cast<half2 *>(&u1);
+    h1[0] = __float22half2_rn(make_float2(f2.x * inv, f2.z * inv));
+    h1[1] = __float22half2_rn(make_float2(f2.y * inv, f2.w * inv));
+    h1[2] = __float22half2_rn(make_float2(f3.x * inv, f3.z * inv));
+    h1[3] = __float22half2_rn(make_float2(f3.y * inv, f3.w * inv));
+
+    Yh_ptr[int64_t(idx) * 2 + 0] = u0;
+    Yh_ptr[int64_t(idx) * 2 + 1] = u1;
+    Yds_ptr[idx] = make_float2(amax16, sum16);
+#else
+    GGML_UNUSED_VARS(Y_ptr, Yh_ptr, Yds_ptr, n_y_rows, n_b16, ne11, nb11_f, nb12_f);
+#endif
+}
+
 template <int ROWS_PER_WARP, bool HAS_GATE>
 #if NV130
-__launch_bounds__(64, HAS_GATE ? 16 : 20)
+__launch_bounds__(64, 12)
 #else
-__launch_bounds__(64, 16)
+__launch_bounds__(64, 12)
 #endif
 static __global__ void q6k_gemv_n1_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
-        const float   * __restrict__ Y_ptr,
+        const uint4   * __restrict__ Yh_ptr,
+        const float2  * __restrict__ Yds_ptr,
         const int32_t * __restrict__ ids_ptr,
         float         * __restrict__ D_ptr,
         int M, int n_sb, int n_experts, int ne11,
-        int64_t nb02, int64_t nb11_f, int64_t s1,
+        int64_t nb02, int64_t s1,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
     const int warp_id = threadIdx.x >> 5;
@@ -1123,10 +1187,19 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
     if (row0 >= M) return;
 
     const int slot = blockIdx.y;
+    float * D_exp = D_ptr + int64_t(slot) * s1;
     int expert_id = 0;
     if (ids_ptr != nullptr) {
         expert_id = ids_ptr[slot];
-        if (expert_id < 0 || expert_id >= n_experts) return;
+        if (expert_id < 0 || expert_id >= n_experts) {
+            if (lane_id == 0) {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (row0 + r < M) D_exp[row0 + r] = 0.0f;
+                }
+            }
+            return;
+        }
     }
 
     const int y_slot = (ids_ptr == nullptr || ne11 == 1)
@@ -1136,21 +1209,20 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
     const super_q6_K_x4 * G_exp = HAS_GATE
         ? reinterpret_cast<const super_q6_K_x4 *>(G_ptr + int64_t(expert_id) * nb02)
         : nullptr;
-    const float * Y_exp = Y_ptr + int64_t(y_slot) * nb11_f;
-    float       * D_exp = D_ptr + int64_t(slot) * s1;
+    const int n_b16 = n_sb << 4;
+    const uint4  * Yh_exp  = Yh_ptr  + int64_t(y_slot) * n_b16 * 2;
+    const float2 * Yds_exp = Yds_ptr + int64_t(y_slot) * n_b16;
 
-    const int sb_in_warp  = lane_id >> 4;
-    const int t16         = lane_id & 15;
-    const int ip          = t16 >> 3;
-    const int b_pair      = (t16 >> 2) & 1;
-    const int q4          = t16 & 3;
-    const int ql_byte_off = t16 << 3;
-    const int qh_byte_off = (ip << 5) | (q4 << 3);
+    const int sb_in_warp  = lane_id >> 3;
+    const int t8          = lane_id & 7;
+    const int ip          = t8 >> 2;
+    const int b_pair      = (t8 >> 1) & 1;
+    const int half16      = t8 & 1;
+    const int ql_byte_off = t8 << 4;
+    const int qh_byte_off = (ip << 5) | (half16 << 4);
     const int qh_shift    = b_pair << 1;
-    const int sc0_idx     = (t16 >> 1) + (ip << 2);
-    const int sc1_idx     = sc0_idx + 4;
-    const int y0_off      = (t16 << 3) + (ip << 6);
-    const int y1_off      = y0_off + 64;
+    const int sc_u2_off   = ip << 3;
+    const int sc_byte     = (b_pair << 1) | half16;
 
     int row_blk0[ROWS_PER_WARP];
     #pragma unroll
@@ -1161,44 +1233,65 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
     float acc[ROWS_PER_WARP]   = {0.0f};
     float acc_g[ROWS_PER_WARP] = {0.0f};
 
-    for (int sb = sb_in_warp; sb < n_sb; sb += 2) {
-        const float * yp = Y_exp + (sb << 8);
-        const float4 f00 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 0));
-        const float4 f01 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 4));
-        const float4 f10 = __ldg(reinterpret_cast<const float4 *>(yp + y1_off + 0));
-        const float4 f11 = __ldg(reinterpret_cast<const float4 *>(yp + y1_off + 4));
+    for (int sb = sb_in_warp; sb < n_sb; sb += 4) {
+        const int b16_0 = (sb << 4) + (ip << 3) + (b_pair << 1) + half16;
+        const int b16_1 = b16_0 + 4;
 
-        const float amax0 = fmaxf(
-            fmaxf(fmaxf(fabsf(f00.x), fabsf(f00.y)), fmaxf(fabsf(f00.z), fabsf(f00.w))),
-            fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f01.z), fabsf(f01.w))));
-        const float amax1 = fmaxf(
-            fmaxf(fmaxf(fabsf(f10.x), fabsf(f10.y)), fmaxf(fabsf(f10.z), fabsf(f10.w))),
-            fmaxf(fmaxf(fabsf(f11.x), fabsf(f11.y)), fmaxf(fabsf(f11.z), fabsf(f11.w))));
-        const float amax   = fmaxf(amax0, amax1);
-        const float inv    = (amax > 0.0f) ? __fdividef(32768.0f, amax) : 0.0f;
-        const float sum_y0 = (f00.x + f00.y + f00.z + f00.w) + (f01.x + f01.y + f01.z + f01.w);
-        const float sum_y1 = (f10.x + f10.y + f10.z + f10.w) + (f11.x + f11.y + f11.z + f11.w);
+        const uint4  y0_u0 = __ldg(&Yh_exp[b16_0 * 2 + 0]);
+        const uint4  y0_u1 = __ldg(&Yh_exp[b16_0 * 2 + 1]);
+        const float2 ds0   = __ldg(&Yds_exp[b16_0]);
 
-        half2 yh0[4], yh1[4];
-        yh0[0] = __float22half2_rn(make_float2(f00.x * inv, f00.z * inv));
-        yh0[1] = __float22half2_rn(make_float2(f00.y * inv, f00.w * inv));
-        yh0[2] = __float22half2_rn(make_float2(f01.x * inv, f01.z * inv));
-        yh0[3] = __float22half2_rn(make_float2(f01.y * inv, f01.w * inv));
+        const uint4  y1_u0 = __ldg(&Yh_exp[b16_1 * 2 + 0]);
+        const uint4  y1_u1 = __ldg(&Yh_exp[b16_1 * 2 + 1]);
+        const float2 ds1   = __ldg(&Yds_exp[b16_1]);
 
-        yh1[0] = __float22half2_rn(make_float2(f10.x * inv, f10.z * inv));
-        yh1[1] = __float22half2_rn(make_float2(f10.y * inv, f10.w * inv));
-        yh1[2] = __float22half2_rn(make_float2(f11.x * inv, f11.z * inv));
-        yh1[3] = __float22half2_rn(make_float2(f11.y * inv, f11.w * inv));
+        const half2 * yh0_0 = reinterpret_cast<const half2 *>(&y0_u0);
+        const half2 * yh0_1 = reinterpret_cast<const half2 *>(&y0_u1);
+        const half2 * yh1_0 = reinterpret_cast<const half2 *>(&y1_u0);
+        const half2 * yh1_1 = reinterpret_cast<const half2 *>(&y1_u1);
 
-        auto eval_row = [&](const super_q6_K_x4 * mat_sup, int g_blk, float & dst_acc) {
-            const super_q6_K_x4 * sup = mat_sup + (g_blk >> 2);
+        uint4  w_ql4[ROWS_PER_WARP], w_qh4[ROWS_PER_WARP];
+        uint2  w_sc2[ROWS_PER_WARP];
+        half   w_d[ROWS_PER_WARP];
+        uint4  g_ql4[ROWS_PER_WARP], g_qh4[ROWS_PER_WARP];
+        uint2  g_sc2[ROWS_PER_WARP];
+        half   g_d[ROWS_PER_WARP];
+
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int g_blk = row_blk0[r] + sb;
+            const super_q6_K_x4 * sup = W_exp + (g_blk >> 2);
             const int sub = g_blk & 3;
+            // super_q6_K_x4 is 840B (8 mod 16), so ql/qh are 8-byte aligned (uint2).
+            const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
+            const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
+            const uint2 ql_a = __ldg(&ql2p[0]);
+            const uint2 ql_b = __ldg(&ql2p[1]);
+            const uint2 qh_a = __ldg(&qh2p[0]);
+            const uint2 qh_b = __ldg(&qh2p[1]);
+            w_ql4[r] = make_uint4(ql_a.x, ql_a.y, ql_b.x, ql_b.y);
+            w_qh4[r] = make_uint4(qh_a.x, qh_a.y, qh_b.x, qh_b.y);
+            w_sc2[r] = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
+            w_d[r]   = __ldg(&sup->d[sub]);
+            if constexpr (HAS_GATE) {
+                const super_q6_K_x4 * gsup = G_exp + (g_blk >> 2);
+                const uint2 * gql2p = reinterpret_cast<const uint2 *>(gsup->ql[sub] + ql_byte_off);
+                const uint2 * gqh2p = reinterpret_cast<const uint2 *>(gsup->qh[sub] + qh_byte_off);
+                const uint2 gql_a = __ldg(&gql2p[0]);
+                const uint2 gql_b = __ldg(&gql2p[1]);
+                const uint2 gqh_a = __ldg(&gqh2p[0]);
+                const uint2 gqh_b = __ldg(&gqh2p[1]);
+                g_ql4[r] = make_uint4(gql_a.x, gql_a.y, gql_b.x, gql_b.y);
+                g_qh4[r] = make_uint4(gqh_a.x, gqh_a.y, gqh_b.x, gqh_b.y);
+                g_sc2[r] = __ldg(reinterpret_cast<const uint2 *>(gsup->scales[sub] + sc_u2_off));
+                g_d[r]   = __ldg(&gsup->d[sub]);
+            }
+        }
 
-            const uint2 ql2 = __ldg(reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off));
-            const uint2 qh2 = __ldg(reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off));
-            const float d   = __half2float(__ldg(&sup->d[sub]));
-            const float sc0 = (float) __ldg(&sup->scales[sub][sc0_idx]);
-            const float sc1 = (float) __ldg(&sup->scales[sub][sc1_idx]);
+        auto eval_loaded = [&](uint4 ql4, uint4 qh4, uint2 sc2, half d_h, float & dst_acc) {
+            const float d   = __half2float(d_h);
+            const float sc0 = s2f_nocvt((int)(int8_t)(sc2.x >> (sc_byte << 3)));
+            const float sc1 = s2f_nocvt((int)(int8_t)(sc2.y >> (sc_byte << 3)));
 
             auto unpack_dot = [&](uint32_t ql, uint32_t qh,
                                   half2 y0_ev, half2 y0_od, half2 y1_ev, half2 y1_od,
@@ -1224,35 +1317,35 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
             };
 
             half2 h0, h1;
-            unpack_dot(ql2.x, qh2.x, yh0[0], yh0[1], yh1[0], yh1[1], h0, h1, true);
-            unpack_dot(ql2.y, qh2.y, yh0[2], yh0[3], yh1[2], yh1[3], h0, h1, false);
+            unpack_dot(ql4.x, qh4.x, yh0_0[0], yh0_0[1], yh1_0[0], yh1_0[1], h0, h1, true);
+            unpack_dot(ql4.y, qh4.y, yh0_0[2], yh0_0[3], yh1_0[2], yh1_0[3], h0, h1, false);
+            unpack_dot(ql4.z, qh4.z, yh0_1[0], yh0_1[1], yh1_1[0], yh1_1[1], h0, h1, false);
+            unpack_dot(ql4.w, qh4.w, yh0_1[2], yh0_1[3], yh1_1[2], yh1_1[3], h0, h1, false);
 
-            const float dot0 = __low2float(h0) + __high2float(h0);
-            const float dot1 = __low2float(h1) + __high2float(h1);
-            dst_acc += d * (sc0 * (dot0 * amax - sum_y0) + sc1 * (dot1 * amax - sum_y1));
+            const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
+            dst_acc += d * 32.0f * (sc0 * (ds0.x * dd.x - ds0.y) + sc1 * (ds1.x * dd.y - ds1.y));
         };
 
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            const int g_blk = row_blk0[r] + sb;
-            eval_row(W_exp, g_blk, acc[r]);
+            eval_loaded(w_ql4[r], w_qh4[r], w_sc2[r], w_d[r], acc[r]);
             if constexpr (HAS_GATE) {
-                eval_row(G_exp, g_blk, acc_g[r]);
+                eval_loaded(g_ql4[r], g_qh4[r], g_sc2[r], g_d[r], acc_g[r]);
             }
         }
     }
 
     #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        const float v  = 32.0f * warp_reduce_sum<32>(acc[r]);
-        const float gv = HAS_GATE ? (32.0f * warp_reduce_sum<32>(acc_g[r])) : 0.0f;
+        const float v  = warp_reduce_sum<32>(acc[r]);
+        const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[r]) : 0.0f;
         if (lane_id == 0 && row0 + r < M) {
             D_exp[row0 + r] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
         }
     }
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, ids_ptr, D_ptr,
-                     M, n_sb, n_experts, ne11, nb02, nb11_f, s1, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, ids_ptr, D_ptr,
+                     M, n_sb, n_experts, ne11, nb02, s1, glu_op, glu_limit);
 #endif
 }
 
@@ -1301,24 +1394,34 @@ static bool q6k_try_gemv_n1_sm60(
         }
     }
 
-    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, 1);
-    const int n_sb = (int) (ne00 >> 8);
+    const int n_sb       = (int) (ne00 >> 8);
+    const int n_b16      = n_sb << 4;
+    const int n_y_rows   = ids ? (int) ne11 : 1;
     const int64_t nb11_f = nb11 / sizeof(float);
     const int64_t s1     = dst->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
+    const int pack_total = n_y_rows * n_b16;
+    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
+        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
+        n_y_rows, n_b16, n_y_rows, nb11_f, 0);
+
+    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, 1);
     if (has_gate) {
         q6k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
             (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
-            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
             (float *) dst->data,
             (int) ne01, n_sb, (int) ne02, (int) ne11,
-            (int64_t) nb02, nb11_f, s1, glu_op, glu_limit);
+            (int64_t) nb02, s1, glu_op, glu_limit);
     } else {
         q6k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
             (const uint8_t *) w_ptr, nullptr,
-            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
             (float *) dst->data,
             (int) ne01, n_sb, (int) ne02, (int) ne11,
-            (int64_t) nb02, nb11_f, s1, glu_op, glu_limit);
+            (int64_t) nb02, s1, glu_op, glu_limit);
     }
     return true;
 }
@@ -1333,18 +1436,13 @@ static __device__ __forceinline__ void qk_decode_hdr_sm60(
     const int sh16 = (il & 1) << 4;
     const uint32_t sy = hdr.y >> sh16;
     const uint32_t sz = hdr.z >> sh16;
-    if (il < 2) {
-        sc0 = (float) ( sy       & 63u);
-        sc1 = (float) ((sy >> 8) & 63u);
-        m0  = (float) ( sz       & 63u);
-        m1  = (float) ((sz >> 8) & 63u);
-    } else {
-        const uint32_t sw = hdr.w >> sh16;
-        sc0 = (float) (( sw        & 0xFu) | ((sy >>  2) & 0x30u));
-        sc1 = (float) (((sw >>  8) & 0xFu) | ((sy >> 10) & 0x30u));
-        m0  = (float) (((sw >>  4) & 0xFu) | ((sz >>  2) & 0x30u));
-        m1  = (float) (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u));
-    }
+    const uint32_t sw = hdr.w >> sh16;
+    const uint32_t hi = -static_cast<uint32_t>(il >> 1);
+    const uint32_t lo = ~hi;
+    sc0 = u2f_nocvt((lo & ( sy       & 63u)) | (hi & (( sw        & 0xFu) | ((sy >>  2) & 0x30u))));
+    sc1 = u2f_nocvt((lo & ((sy >> 8) & 63u)) | (hi & (((sw >>  8) & 0xFu) | ((sy >> 10) & 0x30u))));
+    m0  = u2f_nocvt((lo & ( sz       & 63u)) | (hi & (((sw >>  4) & 0xFu) | ((sz >>  2) & 0x30u))));
+    m1  = u2f_nocvt((lo & ((sz >> 8) & 63u)) | (hi & (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u))));
 }
 
 static __device__ __forceinline__ void qk_load_y_sb_sm60(
@@ -1379,19 +1477,18 @@ static __device__ __forceinline__ void qk_load_y_sb_sm60(
 }
 #endif
 
-// Lean N=1 Q5_K HFMA2 GEMV on NV130: bypasses Q8_1 quantize and fuses gate+up+GLU.
+// Lean N=1 Q5_K HFMA2 GEMV on NV130: pre-packed Y16, 8 lanes/sb, 128-bit LDGs, fuses gate+up+GLU.
 template <int ROWS_PER_WARP, bool HAS_GATE>
-#if NV130
-__launch_bounds__(64, 16)
-#endif
+__launch_bounds__(64, 12)
 static __global__ void q5k_gemv_n1_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
-        const float   * __restrict__ Y_ptr,
+        const uint4   * __restrict__ Yh_ptr,
+        const float2  * __restrict__ Yds_ptr,
         const int32_t * __restrict__ ids_ptr,
         float         * __restrict__ D_ptr,
         int M, int n_sb, int stride_blk, int n_experts, int ne11,
-        int64_t nb02, int64_t nb11_f, int64_t nb12_f, int64_t s1, int64_t s2, int64_t ids_s1,
+        int64_t nb02, int64_t s1, int64_t s2, int64_t ids_s1,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
     const int warp_id = threadIdx.x >> 5;
@@ -1419,66 +1516,106 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
     const int y_slot = (ids_ptr == nullptr || ne11 == 1)
         ? 0
         : (slot < ne11 ? slot : (slot % ne11));
+    const int y_row = tok * ne11 + y_slot;
+    const int n_b16 = n_sb << 4;
+
     const block_q5_K * W_exp = reinterpret_cast<const block_q5_K *>(W_ptr + int64_t(expert_id) * nb02);
-    const block_q5_K * G_exp = HAS_GATE
-        ? reinterpret_cast<const block_q5_K *>(G_ptr + int64_t(expert_id) * nb02)
-        : nullptr;
-    const float * Y_exp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f;
+    const uintptr_t g_diff = HAS_GATE
+        ? (reinterpret_cast<uintptr_t>(G_ptr + int64_t(expert_id) * nb02) - reinterpret_cast<uintptr_t>(W_exp))
+        : 0;
 
-    const int sb_in_warp  = lane_id >> 4;
-    const int t16         = lane_id & 15;
-    const int il          = t16 >> 2;
-    const int q4          = t16 & 3;
-    const int qs_byte_off = t16 << 3;
-    const int qh_byte_off = q4 << 3;
+    const int sb_in_warp  = lane_id >> 3;
+    const int t8          = lane_id & 7;
+    const int il          = t8 >> 1;
+    const int half16      = t8 & 1;
+    const int qs_byte_off = t8 << 4;
+    const int qh_byte_off = half16 << 4;
     const int h_shift     = il << 1;
-    const int y0_off      = (il << 6) | (q4 << 3);
 
-    int row_blk0[ROWS_PER_WARP];
+    const int b16_0 = (sb_in_warp << 4) + (il << 2) + half16;
+    const uint4  * Yh_p  = Yh_ptr  + (int64_t(y_row) * n_b16 + b16_0) * 2;
+    const float2 * Yds_p = Yds_ptr +  int64_t(y_row) * n_b16 + b16_0;
+
+    const block_q5_K * w_ptr_r[ROWS_PER_WARP];
     #pragma unroll
     for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        row_blk0[r] = min(row0 + r, M - 1) * stride_blk;
+        w_ptr_r[r] = W_exp + int64_t(min(row0 + r, M - 1)) * stride_blk + sb_in_warp;
     }
 
     float acc[ROWS_PER_WARP]   = {0.0f};
     float acc_g[ROWS_PER_WARP] = {0.0f};
 
-    for (int sb = sb_in_warp; sb < n_sb; sb += 2) {
-        half2 yh0[4], yh1[4];
-        float amax_s, sum_y0, sum_y1;
-        qk_load_y_sb_sm60(Y_exp + (sb << 8), y0_off, 16.0f, yh0, yh1, amax_s, sum_y0, sum_y1);
+    for (int sb = sb_in_warp; sb < n_sb; sb += 4) {
+        const uint4  y0_u0 = __ldg(Yh_p + 0);
+        const uint4  y0_u1 = __ldg(Yh_p + 1);
+        const float2 ds0   = __ldg(Yds_p + 0);
 
-        auto eval_row = [&](const block_q5_K * mat_blk, int g_blk, float & dst_acc) {
-            const block_q5_K * blk = mat_blk + g_blk;
-            const uint4 hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
-            const uint2 qs2 = __ldg(reinterpret_cast<const uint2 *>(blk->qs + qs_byte_off));
-            const uint2 qh2 = __ldg(reinterpret_cast<const uint2 *>(blk->qh + qh_byte_off));
+        const uint4  y1_u0 = __ldg(Yh_p + 4);
+        const uint4  y1_u1 = __ldg(Yh_p + 5);
+        const float2 ds1   = __ldg(Yds_p + 2);
 
+        Yh_p  += 128;
+        Yds_p += 64;
+
+        const half2 * yh0_0 = reinterpret_cast<const half2 *>(&y0_u0);
+        const half2 * yh0_1 = reinterpret_cast<const half2 *>(&y0_u1);
+        const half2 * yh1_0 = reinterpret_cast<const half2 *>(&y1_u0);
+        const half2 * yh1_1 = reinterpret_cast<const half2 *>(&y1_u1);
+
+        uint4 w_hdr[ROWS_PER_WARP], w_qs4[ROWS_PER_WARP], w_qh4[ROWS_PER_WARP];
+        uint4 g_hdr[ROWS_PER_WARP], g_qs4[ROWS_PER_WARP], g_qh4[ROWS_PER_WARP];
+
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const block_q5_K * blk = w_ptr_r[r];
+            w_hdr[r] = __ldg(reinterpret_cast<const uint4 *>(blk));
+            w_qs4[r] = __ldg(reinterpret_cast<const uint4 *>(blk->qs + qs_byte_off));
+            w_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(blk->qh + qh_byte_off));
+            if constexpr (HAS_GATE) {
+                const block_q5_K * gblk = reinterpret_cast<const block_q5_K *>(reinterpret_cast<uintptr_t>(blk) + g_diff);
+                g_hdr[r] = __ldg(reinterpret_cast<const uint4 *>(gblk));
+                g_qs4[r] = __ldg(reinterpret_cast<const uint4 *>(gblk->qs + qs_byte_off));
+                g_qh4[r] = __ldg(reinterpret_cast<const uint4 *>(gblk->qh + qh_byte_off));
+            }
+            w_ptr_r[r] = blk + 4;
+        }
+
+        auto eval_loaded = [&](uint4 hdr, uint4 qs4, uint4 qh4, float & dst_acc) {
             float d, dmin, sc0, m0, sc1, m1;
             qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
 
             half2 le, lo, he, ho;
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.x, qh2.x >> h_shift, le, lo, he, ho);
-            half2 h0 = __hfma2(lo, yh0[1], __hmul2(le, yh0[0]));
-            half2 h1 = __hfma2(ho, yh1[1], __hmul2(he, yh1[0]));
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.x, qh4.x >> h_shift, le, lo, he, ho);
+            half2 h0 = __hfma2(lo, yh0_0[1], __hmul2(le, yh0_0[0]));
+            half2 h1 = __hfma2(ho, yh1_0[1], __hmul2(he, yh1_0[0]));
 
-            no_uint5x8_q5k_to_half2x4_sub_raw(qs2.y, qh2.y >> h_shift, le, lo, he, ho);
-            h0 = __hfma2(le, yh0[2], h0);
-            h1 = __hfma2(he, yh1[2], h1);
-            h0 = __hfma2(lo, yh0[3], h0);
-            h1 = __hfma2(ho, yh1[3], h1);
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.y, qh4.y >> h_shift, le, lo, he, ho);
+            h0 = __hfma2(le, yh0_0[2], h0);
+            h1 = __hfma2(he, yh1_0[2], h1);
+            h0 = __hfma2(lo, yh0_0[3], h0);
+            h1 = __hfma2(ho, yh1_0[3], h1);
 
-            const float dot0 = __low2float(h0) + __high2float(h0);
-            const float dot1 = __low2float(h1) + __high2float(h1);
-            dst_acc += (d * amax_s) * (sc0 * dot0 + sc1 * dot1) - dmin * (m0 * sum_y0 + m1 * sum_y1);
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.z, qh4.z >> h_shift, le, lo, he, ho);
+            h0 = __hfma2(le, yh0_1[0], h0);
+            h1 = __hfma2(he, yh1_1[0], h1);
+            h0 = __hfma2(lo, yh0_1[1], h0);
+            h1 = __hfma2(ho, yh1_1[1], h1);
+
+            no_uint5x8_q5k_to_half2x4_sub_raw(qs4.w, qh4.w >> h_shift, le, lo, he, ho);
+            h0 = __hfma2(le, yh0_1[2], h0);
+            h1 = __hfma2(he, yh1_1[2], h1);
+            h0 = __hfma2(lo, yh0_1[3], h0);
+            h1 = __hfma2(ho, yh1_1[3], h1);
+
+            const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
+            dst_acc += d * 16.0f * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
         };
 
         #pragma unroll
         for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            const int g_blk = row_blk0[r] + sb;
-            eval_row(W_exp, g_blk, acc[r]);
+            eval_loaded(w_hdr[r], w_qs4[r], w_qh4[r], acc[r]);
             if constexpr (HAS_GATE) {
-                eval_row(G_exp, g_blk, acc_g[r]);
+                eval_loaded(g_hdr[r], g_qs4[r], g_qh4[r], acc_g[r]);
             }
         }
     }
@@ -1492,8 +1629,8 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
         }
     }
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, ids_ptr, D_ptr,
-                     M, n_sb, stride_blk, n_experts, ne11, nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, ids_ptr, D_ptr,
+                     M, n_sb, stride_blk, n_experts, ne11, nb02, s1, s2, ids_s1, glu_op, glu_limit);
 #endif
 }
 
@@ -1667,7 +1804,8 @@ static bool qk_try_gemv_n1_sm60(
 
     const int64_t n_slots  = ids ? ids->ne[0] : 1;
     const int64_t n_tok    = ids ? dst->ne[2] : 1;
-    constexpr int rows_per_cta = 4; // 2 warps/CTA * 2 rows/warp
+    const int rows_per_warp = (!has_gate && ne01 >= 1024) ? 4 : 2;
+    const int rows_per_cta  = 2 * rows_per_warp;
     const int64_t m_blocks = (ne01 + rows_per_cta - 1) / rows_per_cta;
     if (m_blocks <= 0 || m_blocks > 65535 || n_slots <= 0 || n_slots > 65535 || n_tok <= 0 || n_tok > 65535) {
         return false;
@@ -1676,6 +1814,8 @@ static bool qk_try_gemv_n1_sm60(
     cudaStream_t stream = ctx.stream();
     const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
     const int n_sb       = (int) (ne00 >> 8);
+    const int n_b16      = n_sb << 4;
+    const int n_y_rows   = (int) (n_tok * ne11);
     const int stride_blk = (int) (nb01 / blk_sz);
     const int64_t nb11_f = nb11 / sizeof(float);
     const int64_t nb12_f = nb12 / sizeof(float);
@@ -1683,20 +1823,34 @@ static bool qk_try_gemv_n1_sm60(
     const int64_t s2     = dst->nb[2] / sizeof(float);
     const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
 
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
+    const int pack_total = n_y_rows * n_b16;
+    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
+        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
+        n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
+
     if (has_gate) {
         q5k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
             (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
             (float *) dst->data,
             (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
-            (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+    } else if (rows_per_warp == 4) {
+        q5k_gemv_n1_hfma2_sm60<4, false><<<grid, 64, 0, stream>>>(
+            (const uint8_t *) src0->data, nullptr,
+            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+            (float *) dst->data,
+            (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
+            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
     } else {
         q5k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
             (const uint8_t *) src0->data, nullptr,
-            (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
             (float *) dst->data,
             (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
-            (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
     }
     return true;
 }
