@@ -71,7 +71,15 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
                                             const ggml_cgraph *         cgraph,
                                             int                         i);
 
-// All chips: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1) + DSV4_HC_PRE (gated) (+ optional Q8_1).
+// NV130 (sm_60): Fused hc_down_inject (Q8_0 super4 MUL_MAT, M<=512, K>=4096, N=1..4) + SCALE + VIEWs + SILU(lo).
+// Uses subnormal HFMA2 (zero software dp4a) and eliminates 81 standalone scale_silu launches/tok.
+// Returns nodes_to_skip (> 0) on hit, or 0 on fallback.
+int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
+                                          const ggml_cgraph *         cgraph,
+                                          int                         i);
+
+// All chips: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1..4 on NV130 / N=1 on NV134/NV168)
+// + DSV4_HC_PRE (gated) (+ optional Q8_1 and/or NVFP4 scratch pack).
 // Eliminates intermediate gate VRAM write/read and DSV4_HC_PRE launch.
 // Returns nodes_to_skip (> 0) on hit, or 0 on fallback.
 int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,

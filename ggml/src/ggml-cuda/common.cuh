@@ -1521,19 +1521,40 @@ struct ggml_backend_cuda_context {
     q8_1_cache_slot q8_1_cache[Q8_1_CACHE_SLOTS];
     uint64_t        q8_1_cache_tick = 0;
 
+    // 1-slot lazy cache for NV130 Path 4 FP16-converted src1 across shared-input projections.
+    static constexpr size_t FP4_X_F16_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+    half *       fp4_x_f16_buf        = nullptr;
+    size_t       fp4_x_f16_cap_bytes  = 0;
+    const void * fp4_x_f16_src_data   = nullptr;
+    size_t       fp4_x_f16_src_nbytes = 0;
+    int          fp4_x_f16_nc         = 0;
+    int          fp4_x_f16_k          = 0;
+    int          fp4_x_f16_lds        = 0;
+
     void q8_1_cache_clear() {
+        fp4_x_f16_src_data = nullptr;
         for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
             q8_1_cache[s].src_data = nullptr;
         }
     }
 
     void q8_1_cache_invalidate_tensor(const ggml_tensor * t) {
-        if (q8_1_cache_buf == nullptr || t == nullptr || t->data == nullptr) {
+        if ((q8_1_cache_buf == nullptr && fp4_x_f16_src_data == nullptr) || t == nullptr || t->data == nullptr) {
             return;
         }
         const ggml_tensor * base = t->view_src ? t->view_src : t;
         const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
         const uintptr_t b1 = b0 + ggml_nbytes(base);
+        if (fp4_x_f16_src_data != nullptr) {
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(fp4_x_f16_src_data);
+            const uintptr_t a1 = a0 + fp4_x_f16_src_nbytes;
+            if (a0 < b1 && b0 < a1) {
+                fp4_x_f16_src_data = nullptr;
+            }
+        }
+        if (q8_1_cache_buf == nullptr) {
+            return;
+        }
         for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
             if (q8_1_cache[s].src_data != nullptr) {
                 const uintptr_t a0 = reinterpret_cast<uintptr_t>(q8_1_cache[s].src_data);

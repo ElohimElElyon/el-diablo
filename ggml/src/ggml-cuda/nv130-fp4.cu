@@ -1436,6 +1436,23 @@ static __global__ void fp4_f32_to_f16_sm60(
     dst[idx] = __float22half2_rn(v);
 }
 
+__launch_bounds__(256)
+static __global__ void fp4_f32_to_f16_vec4_sm60(
+        const float * __restrict__ src,
+        uint2       * __restrict__ dst,
+        int K4, int lds) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= K4) return;
+    const int n = blockIdx.y;
+    const float4 v = reinterpret_cast<const float4 *>(src + int64_t(n) * lds)[c4];
+    const half2 h0 = __float22half2_rn(make_float2(v.x, v.y));
+    const half2 h1 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out.y = *reinterpret_cast<const uint32_t *>(&h1);
+    dst[int64_t(n) * K4 + c4] = out;
+}
+
 template <bool X_PADDED>
 __launch_bounds__(256)
 static __global__ void nvfp4_to_fp16_sm60(
@@ -1443,43 +1460,70 @@ static __global__ void nvfp4_to_fp16_sm60(
         half2         * __restrict__ W_f16,
         const float   * __restrict__ w_scale_ptr,
         int M_chunk, int K, int nb01) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ uint4 smem_out[8][64];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int warp_base = (blockIdx.x * 8 + warp_id) * 32;
+    const int idx = warp_base + lane_id;
     const int n_sub = K >> 4;
     const int total_subs = M_chunk * n_sub;
-    if (idx >= total_subs) return;
-    const int m = idx / n_sub;
-    const int g_sub = idx % n_sub;
-    const int blk_idx = g_sub >> 2;
-    const int sub_in_blk = g_sub & 3;
-    const float ws_f16 = fp4_safe_ws_f16(w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f);
-    uint32_t u0 = 0, u1 = 0;
-    float dw = 0.0f;
-    if constexpr (X_PADDED) {
-        const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(m) * nb01) + (blk_idx >> 2);
-        const int sb = blk_idx & 3;
-        const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
-        u0 = q2.x; u1 = q2.y;
-        dw = no_fp4_ue4m3_to_float((__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu);
-    } else {
-        const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_ptr + int64_t(m) * nb01) + blk_idx;
-        dw = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk]));
-        u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
-        u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
+    if (warp_base >= total_subs) return;
+
+    if (idx < total_subs) {
+        const int m = idx / n_sub;
+        const int g_sub = idx - m * n_sub;
+        const int blk_idx = g_sub >> 2;
+        const int sub_in_blk = g_sub & 3;
+        const float ws_f16 = fp4_safe_ws_f16(w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f);
+        uint32_t u0 = 0, u1 = 0;
+        float dw = 0.0f;
+        if constexpr (X_PADDED) {
+            const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(m) * nb01) + (blk_idx >> 2);
+            const int sb = blk_idx & 3;
+            const uint2 q2 = __ldg(reinterpret_cast<const uint2 *>(sup->qs[sb]) + sub_in_blk);
+            u0 = q2.x; u1 = q2.y;
+            dw = no_fp4_ue4m3_to_float((__ldg(&sup->d[sb]) >> (sub_in_blk * 8)) & 0xFFu);
+        } else {
+            const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_ptr + int64_t(m) * nb01) + blk_idx;
+            dw = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk]));
+            u0 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 0));
+            u1 = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + sub_in_blk * 8 + 4));
+        }
+        half2 lo01, lo23, hi01, hi23;
+        no_fp4_e2m1x8_to_half2x4(u0, lo01, lo23, hi01, hi23);
+        half2 lo45, lo67, hi45, hi67;
+        no_fp4_e2m1x8_to_half2x4(u1, lo45, lo67, hi45, hi67);
+        const half2 d2 = __float2half2_rn(dw * ws_f16);
+        const half2 o0 = __hmul2(lo01, d2);
+        const half2 o1 = __hmul2(lo23, d2);
+        const half2 o2 = __hmul2(lo45, d2);
+        const half2 o3 = __hmul2(lo67, d2);
+        const half2 o4 = __hmul2(hi01, d2);
+        const half2 o5 = __hmul2(hi23, d2);
+        const half2 o6 = __hmul2(hi45, d2);
+        const half2 o7 = __hmul2(hi67, d2);
+        uint4 v0, v1;
+        v0.x = *reinterpret_cast<const uint32_t *>(&o0);
+        v0.y = *reinterpret_cast<const uint32_t *>(&o1);
+        v0.z = *reinterpret_cast<const uint32_t *>(&o2);
+        v0.w = *reinterpret_cast<const uint32_t *>(&o3);
+        v1.x = *reinterpret_cast<const uint32_t *>(&o4);
+        v1.y = *reinterpret_cast<const uint32_t *>(&o5);
+        v1.z = *reinterpret_cast<const uint32_t *>(&o6);
+        v1.w = *reinterpret_cast<const uint32_t *>(&o7);
+        smem_out[warp_id][lane_id * 2 + 0] = v0;
+        smem_out[warp_id][lane_id * 2 + 1] = v1;
     }
-    half2 lo01, lo23, hi01, hi23;
-    no_fp4_e2m1x8_to_half2x4(u0, lo01, lo23, hi01, hi23);
-    half2 lo45, lo67, hi45, hi67;
-    no_fp4_e2m1x8_to_half2x4(u1, lo45, lo67, hi45, hi67);
-    const half2 d2 = __float2half2_rn(dw * ws_f16);
-    half2 * out = W_f16 + int64_t(m) * (K >> 1) + g_sub * 8;
-    out[0] = __hmul2(lo01, d2);
-    out[1] = __hmul2(lo23, d2);
-    out[2] = __hmul2(lo45, d2);
-    out[3] = __hmul2(lo67, d2);
-    out[4] = __hmul2(hi01, d2);
-    out[5] = __hmul2(hi23, d2);
-    out[6] = __hmul2(hi45, d2);
-    out[7] = __hmul2(hi67, d2);
+    __syncwarp();
+    uint4 * dst_u4 = reinterpret_cast<uint4 *>(W_f16) + int64_t(warp_base) * 2;
+    if (warp_base + 32 <= total_subs) {
+        dst_u4[lane_id]      = smem_out[warp_id][lane_id];
+        dst_u4[lane_id + 32] = smem_out[warp_id][lane_id + 32];
+    } else {
+        const int valid_u4 = (total_subs - warp_base) * 2;
+        if (lane_id < valid_u4)      dst_u4[lane_id]      = smem_out[warp_id][lane_id];
+        if (lane_id + 32 < valid_u4) dst_u4[lane_id + 32] = smem_out[warp_id][lane_id + 32];
+    }
 }
 
 __launch_bounds__(256)
@@ -1496,6 +1540,24 @@ static __global__ void fp4_f16_to_f32_scale_sm60(
     const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
     const float ws_rem = ws / fp4_safe_ws_f16(ws);
     D_f32[int64_t(n) * ldd + m] = __half2float(D_f16[idx]) * ws_rem;
+}
+
+__launch_bounds__(256)
+static __global__ void fp4_f16_to_f32_scale_vec4_sm60(
+        const half  * __restrict__ D_f16,
+        float       * __restrict__ D_f32,
+        const float * __restrict__ w_scale_ptr,
+        int M_chunk, int ldd) {
+    const int m4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m4 >= (M_chunk >> 2)) return;
+    const int n = blockIdx.y;
+    const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float ws_rem = ws / fp4_safe_ws_f16(ws);
+    const uint2 d2 = reinterpret_cast<const uint2 *>(D_f16 + int64_t(n) * M_chunk)[m4];
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2 *>(&d2.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2 *>(&d2.y));
+    reinterpret_cast<float4 *>(D_f32 + int64_t(n) * ldd)[m4] =
+        make_float4(f0.x * ws_rem, f0.y * ws_rem, f1.x * ws_rem, f1.y * ws_rem);
 }
 
 __launch_bounds__(256)
@@ -1517,6 +1579,35 @@ static __global__ void fp4_f16_glu_to_f32_sm60(
     const float x = __half2float(D_f16[idx]) * (ws / fp4_safe_ws_f16(ws));
     const float g = __half2float(G_f16[idx]) * (gs / fp4_safe_ws_f16(gs));
     D_f32[int64_t(n) * ldd + m] = fp4_apply_glu(x, g, glu_op, glu_limit);
+}
+
+__launch_bounds__(256)
+static __global__ void fp4_f16_glu_to_f32_vec4_sm60(
+        const half  * __restrict__ D_f16,
+        const half  * __restrict__ G_f16,
+        float       * __restrict__ D_f32,
+        const float * __restrict__ w_scale_ptr,
+        const float * __restrict__ g_scale_ptr,
+        int M_chunk, int ldd,
+        ggml_glu_op glu_op, float glu_limit) {
+    const int m4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m4 >= (M_chunk >> 2)) return;
+    const int n = blockIdx.y;
+    const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float gs = g_scale_ptr ? __ldg(g_scale_ptr) : 1.0f;
+    const float ws_rem = ws / fp4_safe_ws_f16(ws);
+    const float gs_rem = gs / fp4_safe_ws_f16(gs);
+    const uint2 d2 = reinterpret_cast<const uint2 *>(D_f16 + int64_t(n) * M_chunk)[m4];
+    const uint2 g2 = reinterpret_cast<const uint2 *>(G_f16 + int64_t(n) * M_chunk)[m4];
+    const float2 fx0 = __half22float2(*reinterpret_cast<const half2 *>(&d2.x));
+    const float2 fx1 = __half22float2(*reinterpret_cast<const half2 *>(&d2.y));
+    const float2 fg0 = __half22float2(*reinterpret_cast<const half2 *>(&g2.x));
+    const float2 fg1 = __half22float2(*reinterpret_cast<const half2 *>(&g2.y));
+    reinterpret_cast<float4 *>(D_f32 + int64_t(n) * ldd)[m4] = make_float4(
+        fp4_apply_glu(fx0.x * ws_rem, fg0.x * gs_rem, glu_op, glu_limit),
+        fp4_apply_glu(fx0.y * ws_rem, fg0.y * gs_rem, glu_op, glu_limit),
+        fp4_apply_glu(fx1.x * ws_rem, fg1.x * gs_rem, glu_op, glu_limit),
+        fp4_apply_glu(fx1.y * ws_rem, fg1.y * gs_rem, glu_op, glu_limit));
 }
 
 // ---------------------------------------------------------------------------
@@ -1776,10 +1867,56 @@ bool ggml_cuda_mul_mat_fp4(
         const int lds = (int) (nb11 / sizeof(float));
         const int N_chunk = 2048;
         const int nc_max  = std::min(N, N_chunk);
-        const int M_chunk = (nc_max <= 512) ? 2048 : 1024;
+        // Adaptive balanced M_chunk to eliminate tiny tail chunks and reduce x_f16 L2-miss re-reads.
+        // On sm_60 cuBLAS CUDA_R_16F:
+        //   - For N <= 1024: severe heuristic cliff at M >= 5120 (14.25 TF @ 4352 vs 8.85 TF @ 5120).
+        //   - For N >  1024: cliff at M == 2560 (10.82 TF), while M == 4352..5120 hits 15.0..15.7 TF.
+        const size_t bytes_per_m = ((size_t) K + (size_t) (has_gate ? 2 : 1) * nc_max) * sizeof(half);
+        const size_t chunk_budget = (nc_max <= 1024) ? (64ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
+        int max_m_raw = std::max<int>(128, (int) (chunk_budget / std::max<size_t>(1, bytes_per_m)));
+        if (nc_max <= 1024) {
+            max_m_raw = std::min<int>(max_m_raw, 4352);
+        }
+        const int max_m = std::max<int>(128, max_m_raw & ~127);
+        const int n_mchunks = (M + max_m - 1) / max_m;
+        const int M_chunk = std::min(M, ((M + n_mchunks - 1) / n_mchunks + 127) & ~127);
         const int mc_max  = std::min(M, M_chunk);
 
-        ggml_cuda_pool_alloc<half> x_f16(ctx.pool(), (size_t) nc_max * K);
+        // 1-slot lazy x_f16 cache for single-N-chunk sibling ops (e.g. wqkv+wqkv_gate, wq+wk+wv).
+        const size_t x_f16_bytes = (size_t) nc_max * K * sizeof(half);
+        const bool can_cache_x = (N <= N_chunk) && (ctx.curr_stream_no == 0) &&
+                                 (x_f16_bytes <= ggml_backend_cuda_context::FP4_X_F16_CACHE_MAX_BYTES);
+        bool x_cache_hit = false;
+        half * x_f16_ptr = nullptr;
+        ggml_cuda_pool_alloc<half> x_f16_pool(ctx.pool());
+        if (can_cache_x) {
+            if (ctx.fp4_x_f16_buf != nullptr &&
+                ctx.fp4_x_f16_src_data == src1->data &&
+                ctx.fp4_x_f16_nc == N && ctx.fp4_x_f16_k == K && ctx.fp4_x_f16_lds == lds) {
+                x_cache_hit = true;
+                x_f16_ptr = ctx.fp4_x_f16_buf;
+            } else {
+                if (x_f16_bytes > ctx.fp4_x_f16_cap_bytes) {
+                    if (ctx.fp4_x_f16_buf != nullptr) {
+                        CUDA_CHECK(cudaFree(ctx.fp4_x_f16_buf));
+                        ctx.fp4_x_f16_buf = nullptr;
+                        ctx.fp4_x_f16_cap_bytes = 0;
+                    }
+                    CUDA_CHECK(cudaMalloc(&ctx.fp4_x_f16_buf, x_f16_bytes));
+                    ctx.fp4_x_f16_cap_bytes = x_f16_bytes;
+                }
+                x_f16_ptr = ctx.fp4_x_f16_buf;
+                ctx.fp4_x_f16_src_data   = src1->data;
+                ctx.fp4_x_f16_src_nbytes = ggml_nbytes(src1);
+                ctx.fp4_x_f16_nc         = N;
+                ctx.fp4_x_f16_k          = K;
+                ctx.fp4_x_f16_lds        = lds;
+            }
+        } else {
+            x_f16_pool.alloc((size_t) nc_max * K);
+            x_f16_ptr = x_f16_pool.ptr;
+        }
+
         ggml_cuda_pool_alloc<half> w_f16(ctx.pool(), (size_t) mc_max * K);
         ggml_cuda_pool_alloc<half> d_f16(ctx.pool(), (size_t) mc_max * nc_max);
         ggml_cuda_pool_alloc<half> g_f16(ctx.pool());
@@ -1794,10 +1931,19 @@ bool ggml_cuda_mul_mat_fp4(
 
         for (int n0 = 0; n0 < N; n0 += N_chunk) {
             const int nc = std::min(N_chunk, N - n0);
-            const int total_x2 = nc * (K >> 1);
-            fp4_f32_to_f16_sm60<<<(unsigned int) ((total_x2 + 255) / 256), 256, 0, stream>>>(
-                (const float *) src1->data + int64_t(n0) * lds,
-                reinterpret_cast<half2 *>(x_f16.ptr), nc, K, lds);
+            if (!x_cache_hit) {
+                const float * src_n = (const float *) src1->data + int64_t(n0) * lds;
+                if ((K & 3) == 0 && (lds & 3) == 0 && ((reinterpret_cast<uintptr_t>(src_n) & 15) == 0)) {
+                    const int K4 = K >> 2;
+                    dim3 grid_x((unsigned int) ((K4 + 255) / 256), (unsigned int) nc);
+                    fp4_f32_to_f16_vec4_sm60<<<grid_x, 256, 0, stream>>>(
+                        src_n, reinterpret_cast<uint2 *>(x_f16_ptr), K4, lds);
+                } else {
+                    const int total_x2 = nc * (K >> 1);
+                    fp4_f32_to_f16_sm60<<<(unsigned int) ((total_x2 + 255) / 256), 256, 0, stream>>>(
+                        src_n, reinterpret_cast<half2 *>(x_f16_ptr), nc, K, lds);
+                }
+            }
 
             for (int m0 = 0; m0 < M; m0 += M_chunk) {
                 const int mc = std::min(M_chunk, M - m0);
@@ -1816,13 +1962,15 @@ bool ggml_cuda_mul_mat_fp4(
                     mc, nc, K,
                     &h_alpha,
                     w_f16.ptr, CUDA_R_16F, K,
-                    x_f16.ptr, CUDA_R_16F, K,
+                    x_f16_ptr, CUDA_R_16F, K,
                     &h_beta,
                     d_f16.ptr, CUDA_R_16F, mc,
                     CUDA_R_16F, CUBLAS_GEMM_DEFAULT));
 
                 const int total_out = mc * nc;
                 float * dst_ptr = (float *) dst->data + int64_t(n0) * ldd + m0;
+                const bool vec4_out = ((mc & 3) == 0) && ((ldd & 3) == 0) &&
+                                      ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0);
                 if (has_gate) {
                     if (x_padded) {
                         nvfp4_to_fp16_sm60<true><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
@@ -1838,15 +1986,27 @@ bool ggml_cuda_mul_mat_fp4(
                         mc, nc, K,
                         &h_alpha,
                         w_f16.ptr, CUDA_R_16F, K,
-                        x_f16.ptr, CUDA_R_16F, K,
+                        x_f16_ptr, CUDA_R_16F, K,
                         &h_beta,
                         g_f16.ptr, CUDA_R_16F, mc,
                         CUDA_R_16F, CUBLAS_GEMM_DEFAULT));
-                    fp4_f16_glu_to_f32_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
-                        d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, nc, ldd, glu_op, glu_limit);
+                    if (vec4_out) {
+                        dim3 grid_o((unsigned int) (((mc >> 2) + 255) / 256), (unsigned int) nc);
+                        fp4_f16_glu_to_f32_vec4_sm60<<<grid_o, 256, 0, stream>>>(
+                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, ldd, glu_op, glu_limit);
+                    } else {
+                        fp4_f16_glu_to_f32_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
+                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, nc, ldd, glu_op, glu_limit);
+                    }
                 } else {
-                    fp4_f16_to_f32_scale_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
-                        d_f16.ptr, dst_ptr, w_scale_ptr, mc, nc, ldd);
+                    if (vec4_out) {
+                        dim3 grid_o((unsigned int) (((mc >> 2) + 255) / 256), (unsigned int) nc);
+                        fp4_f16_to_f32_scale_vec4_sm60<<<grid_o, 256, 0, stream>>>(
+                            d_f16.ptr, dst_ptr, w_scale_ptr, mc, ldd);
+                    } else {
+                        fp4_f16_to_f32_scale_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
+                            d_f16.ptr, dst_ptr, w_scale_ptr, mc, nc, ldd);
+                    }
                 }
             }
         }
@@ -1867,7 +2027,11 @@ bool ggml_cuda_mul_mat_fp4(
                                (size_t) total_sub <= glu_cache.max_sub;
     const bool use_fused_pack = !use_glu_cache && !is_mxfp4 && ctx.curr_stream_no == 0 &&
                                 ctx.fp4_yq_scratch != nullptr &&
-                                ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
+                                ctx.fp4_packed_node != nullptr &&
+                                (ctx.fp4_packed_node == src1 || src1->view_src == ctx.fp4_packed_node) &&
+                                ctx.fp4_packed_data == src1->data &&
+                                ctx.fp4_packed_node->ne[0] == src1->ne[0] &&
+                                ggml_nelements(ctx.fp4_packed_node) == ggml_nelements(src1) &&
                                 (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
     if (use_glu_cache) {
         y_q_ptr = glu_cache.yq;
@@ -2714,16 +2878,36 @@ bool ggml_cuda_mul_mat_id_fp4(
 
     const int n_sub = (int) (ne00 >> 4);
     const int64_t total_sub = (int64_t) ne11 * ne12 * n_sub;
-    ggml_cuda_pool_alloc<uint4> y_q_buf(ctx.pool(), (size_t) total_sub * 2);
-    ggml_cuda_pool_alloc<float> y_d_buf(ctx.pool(), (size_t) total_sub);
-    if (is_mxfp4) {
-        fp4_pack_y_eo_sm60<true><<<(unsigned int) ((total_sub + 127) / 128), 128, 0, stream>>>(
-            (const float *) src1->data, y_q_buf.ptr, y_d_buf.ptr, n_sub, (int) ne11, (int) ne12,
-            (int) (nb11 / sizeof(float)), (int) (nb12 / sizeof(float)));
+    ggml_cuda_pool_alloc<uint4> y_q_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float> y_d_buf(ctx.pool());
+    const uint4 * y_q_ptr = nullptr;
+    const float * y_d_ptr = nullptr;
+    const bool use_fused_pack = !is_mxfp4 && ctx.curr_stream_no == 0 &&
+                                ctx.fp4_yq_scratch != nullptr &&
+                                ctx.fp4_packed_node != nullptr &&
+                                (ctx.fp4_packed_node == src1 || src1->view_src == ctx.fp4_packed_node) &&
+                                ctx.fp4_packed_data == src1->data &&
+                                ggml_is_contiguous(src1) &&
+                                ctx.fp4_packed_node->ne[0] == src1->ne[0] &&
+                                ggml_nelements(ctx.fp4_packed_node) == ggml_nelements(src1) &&
+                                (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    if (use_fused_pack) {
+        y_q_ptr = ctx.fp4_yq_scratch;
+        y_d_ptr = ctx.fp4_yd_scratch;
     } else {
-        fp4_pack_y_eo_sm60<false><<<(unsigned int) ((total_sub + 127) / 128), 128, 0, stream>>>(
-            (const float *) src1->data, y_q_buf.ptr, y_d_buf.ptr, n_sub, (int) ne11, (int) ne12,
-            (int) (nb11 / sizeof(float)), (int) (nb12 / sizeof(float)));
+        y_q_buf.alloc((size_t) total_sub * 2);
+        y_d_buf.alloc((size_t) total_sub);
+        if (is_mxfp4) {
+            fp4_pack_y_eo_sm60<true><<<(unsigned int) ((total_sub + 127) / 128), 128, 0, stream>>>(
+                (const float *) src1->data, y_q_buf.ptr, y_d_buf.ptr, n_sub, (int) ne11, (int) ne12,
+                (int) (nb11 / sizeof(float)), (int) (nb12 / sizeof(float)));
+        } else {
+            fp4_pack_y_eo_sm60<false><<<(unsigned int) ((total_sub + 127) / 128), 128, 0, stream>>>(
+                (const float *) src1->data, y_q_buf.ptr, y_d_buf.ptr, n_sub, (int) ne11, (int) ne12,
+                (int) (nb11 / sizeof(float)), (int) (nb12 / sizeof(float)));
+        }
+        y_q_ptr = y_q_buf.ptr;
+        y_d_ptr = y_d_buf.ptr;
     }
 
     const float * w_scale_ptr = weight_scale ? (const float *) weight_scale->data : nullptr;
@@ -2759,7 +2943,7 @@ bool ggml_cuda_mul_mat_id_fp4(
                 constexpr bool GT   = decltype(gate_tag)::value;
                 fp4_hfma2_tiled_mmid_sm60<BN_T, PAD, GT><<<grid_t, 128, dyn_smem, stream>>>(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
-                    y_q_buf.ptr, y_d_buf.ptr, ids_dst.get(), tile_spec.get(), (float *) dst->data,
+                    y_q_ptr, y_d_ptr, ids_dst.get(), tile_spec.get(), (float *) dst->data,
                     w_scale_ptr, g_scale_ptr,
                     (int) ne01, (int) ne00, (int) ne02, (int) n_expert_used, (int) ne11,
                     (int64_t) nb01, (int64_t) nb02, s1, s2, glu_op, glu_limit);
@@ -2792,7 +2976,7 @@ bool ggml_cuda_mul_mat_id_fp4(
         constexpr bool GT  = decltype(gate_tag)::value;
         fp4_mul_mat_id_sm60<MX, PAD, GT><<<grid, 128, 0, stream>>>(
             (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
-            y_q_buf.ptr, y_d_buf.ptr, (const int32_t *) ids->data, (float *) dst->data,
+            y_q_ptr, y_d_ptr, (const int32_t *) ids->data, (float *) dst->data,
             w_scale_ptr, g_scale_ptr,
             (int) ne01, (int) ne00, (int) ne02, (int) ne11,
             (int64_t) nb01, (int64_t) nb02, s1, s2, ids_stride, glu_op, glu_limit);

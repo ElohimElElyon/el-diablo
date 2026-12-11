@@ -1024,7 +1024,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
-    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr) {
+    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr || fp4_x_f16_buf != nullptr) {
         ggml_cuda_set_device(device);
         if (fp4_yq_scratch != nullptr) {
             CUDA_CHECK(cudaFree(fp4_yq_scratch));
@@ -1034,6 +1034,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
         if (q8_1_cache_buf != nullptr) {
             CUDA_CHECK(cudaFree(q8_1_cache_buf));
+        }
+        if (fp4_x_f16_buf != nullptr) {
+            CUDA_CHECK(cudaFree(fp4_x_f16_buf));
         }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
@@ -3798,7 +3801,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                auto invalidate_fp4_packed = [&](const ggml_tensor * t) {
+                    if (cuda_ctx->fp4_packed_node == nullptr || t == nullptr || t->data == nullptr) {
+                        return;
+                    }
+                    const ggml_tensor * base = t->view_src ? t->view_src : t;
+                    const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+                    const uintptr_t b1 = b0 + ggml_nbytes(base);
+                    const uintptr_t a0 = reinterpret_cast<uintptr_t>(cuda_ctx->fp4_packed_data);
+                    const uintptr_t a1 = a0 + ggml_nbytes(cuda_ctx->fp4_packed_node);
+                    if (a0 < b1 && b0 < a1) {
+                        cuda_ctx->fp4_packed_node = nullptr;
+                    }
+                };
                 const uint64_t q8c_tick_before = cuda_ctx->q8_1_cache_tick;
+                const ggml_tensor * fp4_node_before = cuda_ctx->fp4_packed_node;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -3809,10 +3826,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             last_op == GGML_OP_MUL) ||
                          (node->op == GGML_OP_SCALE && last_op == GGML_OP_UNARY) ||
                          (node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE));
+                    const bool wrote_fp4_pack = (cuda_ctx->fp4_packed_node != fp4_node_before && cuda_ctx->fp4_packed_node != nullptr);
                     if (!keep_last_q8c) {
                         for (int k = i; k <= i + nodes_to_skip; ++k) {
                             if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
                                 cuda_ctx->q8_1_cache_invalidate_tensor(cgraph->nodes[k]);
+                                if (!wrote_fp4_pack) {
+                                    invalidate_fp4_packed(cgraph->nodes[k]);
+                                }
                             }
                         }
                     }
@@ -3855,6 +3876,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!fused_act_q8) {
                     cuda_ctx->q8_1_cache_invalidate_tensor(node);
                 }
+                invalidate_fp4_packed(node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);

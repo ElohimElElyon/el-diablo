@@ -875,47 +875,54 @@ bool ggml_cuda_ar_allreduce(
     }
 
     // NV130 (2x P100) direct 2-kernel P2P FP16 wire fast path (halves PCIe traffic).
+    // Chunked over p->copy_bytes/2 slots so pp2048+ (>16 MiB wire) stays on direct P2P FP16.
     if (input_type == GGML_TYPE_F32 && use_bf16 && p->use_fp16_wire && p->p2p_ok &&
-            p->ar_mode == 1 && (size_t) ne * sizeof(half) <= p->copy_bytes / 2) {
-        const int slot = ggml_cuda_ar_acquire_slot(p).slot;
-        const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
-        const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((ne + 3) / 4 + 255) / 256)));
-        const bool wait_copy = p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
-        for (int i = 0; i < n; ++i) {
-            const int peer = 1 - i;
-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
-            cudaStream_t stream = cuda_ctx->stream();
-            ggml_cuda_set_device(p->devices[i]);
-            if (wait_copy) {
-                CUDA_CHECK(cudaStreamWaitEvent(stream, p->dev_tmp_kernel_done[peer], 0));
+            p->ar_mode == 1 && p->copy_bytes >= 2 * sizeof(half)) {
+        const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
+        for (int64_t off = 0; off < ne; off += slot_cap_elems) {
+            const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
+            const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+            const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
+            const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((chunk_ne + 3) / 4 + 255) / 256)));
+            const bool wait_copy = (off == 0) && p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
+            for (int i = 0; i < n; ++i) {
+                const int peer = 1 - i;
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                cudaStream_t stream = cuda_ctx->stream();
+                ggml_cuda_set_device(p->devices[i]);
+                if (wait_copy) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, p->dev_tmp_kernel_done[peer], 0));
+                }
+                half * peer_buf = reinterpret_cast<half *>(p->dev_tmp[peer] + slot_off);
+                float * loc_f32 = static_cast<float *>(tensors[i]->data) + off;
+                if (compute_flag[i]) {
+                    ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
+                        loc_f32, peer_buf, chunk_ne);
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(loc_f32, 0, (size_t) chunk_ne * sizeof(float), stream));
+                    CUDA_CHECK(cudaMemsetAsync(peer_buf, 0, (size_t) chunk_ne * sizeof(half), stream));
+                }
+                CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].app, stream));
             }
-            half * peer_buf = reinterpret_cast<half *>(p->dev_tmp[peer] + slot_off);
-            if (compute_flag[i]) {
-                ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
-                    static_cast<const float *>(tensors[i]->data), peer_buf, (int) ne);
+            p->last_used_copy_engine = false;
+            for (int i = 0; i < n; ++i) {
+                const int peer = 1 - i;
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                cudaStream_t stream = cuda_ctx->stream();
+                ggml_cuda_set_device(p->devices[i]);
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[peer][slot].app, 0));
+                const half * local_buf = reinterpret_cast<const half *>(p->dev_tmp[i] + slot_off);
+                float * loc_f32 = static_cast<float *>(tensors[i]->data) + off;
+                ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
+                    loc_f32, local_buf, chunk_ne);
                 CUDA_CHECK(cudaGetLastError());
-            } else {
-                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, (size_t) ne * sizeof(float), stream));
-                CUDA_CHECK(cudaMemsetAsync(peer_buf, 0, (size_t) ne * sizeof(half), stream));
+                CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
+                CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
             }
-            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].app, stream));
+            p->dev_tmp_kernel_done_valid = true;
         }
-        p->last_used_copy_engine = false;
-        for (int i = 0; i < n; ++i) {
-            const int peer = 1 - i;
-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-            cudaStream_t stream = cuda_ctx->stream();
-            ggml_cuda_set_device(p->devices[i]);
-            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[peer][slot].app, 0));
-            const half * local_buf = reinterpret_cast<const half *>(p->dev_tmp[i] + slot_off);
-            ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
-                static_cast<float *>(tensors[i]->data), local_buf, (int) ne);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
-            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
-        }
-        p->dev_tmp_kernel_done_valid = true;
         return true;
     }
 
