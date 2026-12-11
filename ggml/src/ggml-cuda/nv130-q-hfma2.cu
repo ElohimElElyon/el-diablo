@@ -2294,11 +2294,6 @@ bool ggml_cuda_mul_mat_q_hfma2(
             return true;
         }
     }
-    if (ne11 >= 2 && ne11 <= 4 && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
-        if (qk_try_gemm_small_n_sm60(ctx, src0, src1, dst, gate, glu_op, glu_limit)) {
-            return true;
-        }
-    }
     if (src0->type == GGML_TYPE_Q8_0 && ne11 >= 2 && ne11 <= 4) {
         if (q8_0_try_gemm_small_n_sm60(ctx, src0, src1, dst, gate, glu_op, glu_limit)) {
             return true;
