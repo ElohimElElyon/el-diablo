@@ -3299,9 +3299,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Sibling small-M F16 pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1 (e.g. GDN ssm_beta + ssm_alpha).
+    // Sibling small-M F16/BF16 pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1 (e.g. GDN ssm_beta + ssm_alpha).
     if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
-            !scaled_mm && node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_F16 && node->src[1]->type == GGML_TYPE_F32) {
+            !scaled_mm && node->op == GGML_OP_MUL_MAT &&
+            (node->src[0]->type == GGML_TYPE_F16 || node->src[0]->type == GGML_TYPE_BF16) &&
+            node->src[1]->type == GGML_TYPE_F32) {
         if (i + 2 < cgraph->n_nodes) {
             const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
             const int out3[] = { i + 1, i + 2 };
@@ -3310,7 +3312,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     cgraph->nodes[i + 1]->data == node->data &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 2)) {
                 ggml_tensor * mm_b = cgraph->nodes[i + 2];
-                if (mm_b->src[0]->type == GGML_TYPE_F16 && mm_b->src[1] == node->src[1] &&
+                if (mm_b->src[0]->type == node->src[0]->type && mm_b->src[1] == node->src[1] &&
                         ggml_get_src_scale(mm_b, 0) == nullptr &&
                         ggml_cuda_mul_mat_f16_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1], node, mm_b)) {
                     return 2;
@@ -3323,7 +3325,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2)) {
                 ggml_tensor * mm_b = cgraph->nodes[i + 1];
-                if (mm_b->src[0]->type == GGML_TYPE_F16 && mm_b->src[1] == node->src[1] &&
+                if (mm_b->src[0]->type == node->src[0]->type && mm_b->src[1] == node->src[1] &&
                         ggml_get_src_scale(mm_b, 0) == nullptr &&
                         ggml_cuda_mul_mat_f16_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1], node, mm_b)) {
                     return 1;
@@ -3438,6 +3440,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
+        ggml_cuda_try_gdn_norm_gated_pack(*cuda_ctx, cgraph, i)) {
+        return 3;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
@@ -3698,6 +3705,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (post->src[1]) params->add_alloc_dep(params->user_data, post->src[1], mul);
             if (pin)          params->add_alloc_dep(params->user_data, pin, mul);
             params->add_alloc_dep(params->user_data, post, mul);
+        }
+
+        // GDN norm_gated: RMS_NORM -> MUL(ssm_norm) -> UNARY(SILU|SIGMOID) -> MUL.
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
+                cgraph->nodes[i]->ne[0] == 128) {
+            add_alloc_deps(i, i + 3);
         }
 
         // Pack C Phase 1C (NV130): MUL_MAT(w_down_inject Q8_0, xn) -> SCALE -> [VIEWs] -> SILU(lo), N=1..4.

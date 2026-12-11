@@ -2304,14 +2304,50 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
-        CUBLAS_CHECK(
-            cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (nv_is_130(cc) && nv_opt_global() && cu_compute_type == CUBLAS_COMPUTE_16F &&
+                cu_data_type_a == CUDA_R_16F && cu_data_type_b == CUDA_R_16F && cu_data_type == CUDA_R_16F &&
+                (ne01 & 127) == 0 && (ne10 & 63) == 0 && ne11 >= 256) {
+            cublasGemmAlgo_t nv130_algo = CUBLAS_GEMM_DEFAULT;
+            if (ne11 > 1024) {
+                nv130_algo = CUBLAS_GEMM_ALGO3;
+            } else if (ne11 > 512) {
+                nv130_algo = (ne01 >= 8192) ? CUBLAS_GEMM_ALGO2 : CUBLAS_GEMM_ALGO6;
+            } else if (ne01 >= 4608 && ne01 <= 5632) {
+                nv130_algo = CUBLAS_GEMM_ALGO2;
+            } else if (ne01 > 5632 && ne01 <= 6656) {
+                nv130_algo = CUBLAS_GEMM_ALGO3;
+            } else if (ne01 >= 2048) {
+                nv130_algo = CUBLAS_GEMM_ALGO6;
+            } else {
+                nv130_algo = CUBLAS_GEMM_ALGO5;
+            }
+            cublasStatus_t st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
                     ne01, ne11, ne10,
                     alpha, src0_ptr, cu_data_type_a, s01,
                            src1_ptr, cu_data_type_b, s11,
                     beta,   dst_ptr, cu_data_type,   ldc,
-                    cu_compute_type,
-                    cu_algo));
+                    cu_compute_type, nv130_algo);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, s01,
+                               src1_ptr, cu_data_type_b, s11,
+                        beta,   dst_ptr, cu_data_type,   ldc,
+                        cu_compute_type, cu_algo));
+            }
+        } else
+#endif
+        {
+            CUBLAS_CHECK(
+                cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        ne01, ne11, ne10,
+                        alpha, src0_ptr, cu_data_type_a, s01,
+                               src1_ptr, cu_data_type_b, s11,
+                        beta,   dst_ptr, cu_data_type,   ldc,
+                        cu_compute_type,
+                        cu_algo));
+        }
     } else if (r2 == 1 && r3 == 1 && is_src0_cont_2 && is_src1_cont_2) {
         // with a [0, 2, 1, 3] perm. and ne02==1 the matrix strides need to be determined from dim 3:
         const int64_t sma = ne02 == 1 ? s03 : s02;

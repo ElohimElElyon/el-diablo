@@ -227,6 +227,47 @@ static __device__ __forceinline__ float ggml_cuda_ar_clamp_f16(float x) {
     return fminf(fmaxf(x, -65504.0f), 65504.0f);
 }
 
+struct ggml_cuda_ar_q8_0_blk {
+    half   d;
+    int8_t qs[32];
+};
+
+static __global__ void ggml_cuda_ar_quant_f32_to_q8_0(
+        const float              * __restrict__ src,
+        ggml_cuda_ar_q8_0_blk    * __restrict__ dst,
+        int n_blk) {
+    int blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int stride = (gridDim.x * blockDim.x) >> 5;
+    for (; blk < n_blk; blk += stride) {
+        const float v = src[blk * 32 + lane];
+        float amax = fabsf(v);
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        const float d = amax * (1.0f / 127.0f);
+        dst[blk].qs[lane] = (amax > 0.0f) ? (int8_t) __float2int_rn(v / d) : 0;
+        if (lane == 0) {
+            dst[blk].d = __float2half(d);
+        }
+    }
+}
+
+static __global__ void ggml_cuda_ar_add_q8_0_to_f32(
+        float                          * __restrict__ dst,
+        const ggml_cuda_ar_q8_0_blk    * __restrict__ src,
+        int n_blk) {
+    int blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int stride = (gridDim.x * blockDim.x) >> 5;
+    for (; blk < n_blk; blk += stride) {
+        const float d = __half2float(src[blk].d);
+        dst[blk * 32 + lane] += (float) src[blk].qs[lane] * d;
+    }
+}
+
 static __global__ void ggml_cuda_ar_p2p_push_f32_to_f16(
         const float * __restrict__ src,
         half        * __restrict__ peer_dst,
@@ -874,10 +915,114 @@ bool ggml_cuda_ar_allreduce(
         compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     }
 
-    // NV130 (2x P100) direct 2-kernel P2P FP16 wire fast path (halves PCIe traffic).
-    // Chunked over p->copy_bytes/2 slots so pp2048+ (>16 MiB wire) stays on direct P2P FP16.
+    // NV130 (2x P100) direct P2P wire fast paths:
+    //   - Small AR (< 256 KB FP16 wire, e.g. TG/MTP): direct 2-kernel P2P STG.64 (~10 us).
+    //   - Large AR (>= 256 KB FP16 wire, e.g. pp512/pp2048): 4-chunk 2-stream LocF16 + cudaMemcpyPeerAsync
+    //     DMA engine (-27..30% latency vs P2P STG), or optional Q8_0 wire via NV_OPT_AR_Q8=1 (-53% latency).
     if (input_type == GGML_TYPE_F32 && use_bf16 && p->use_fp16_wire && p->p2p_ok &&
-            p->ar_mode == 1 && p->copy_bytes >= 2 * sizeof(half)) {
+            p->ar_mode == 1 && p->copy_bytes >= 4 * sizeof(half)) {
+        static const bool opt_ar_dma = []() {
+            const char * e = getenv("NV_OPT_AR_DMA");
+            return e == nullptr || e[0] != '0';
+        }();
+        static const bool opt_ar_q8 = []() {
+            const char * e = getenv("NV_OPT_AR_Q8");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        const size_t fp16_wire_bytes = (size_t) ne * sizeof(half);
+        if (opt_ar_dma && fp16_wire_bytes >= 256 * 1024) {
+            const bool use_q8 = opt_ar_q8 && ((ne & 31) == 0);
+            const size_t slot_half_bytes = p->copy_bytes / 4; // 8 MiB loc + 8 MiB peer per slot
+            const int64_t slot_cap_elems = use_q8
+                ? (int64_t) (slot_half_bytes / sizeof(ggml_cuda_ar_q8_0_blk)) * 32
+                : (int64_t) (slot_half_bytes / sizeof(half));
+            const int n_sub = 4;
+            for (int64_t off = 0; off < ne; off += slot_cap_elems) {
+                const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
+                const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+                const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
+                const bool wait_copy = (off == 0) && p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
+                const int align_e = use_q8 ? 32 : 4;
+                const int sub_base = ((chunk_ne / n_sub) / align_e) * align_e;
+
+                for (int c = 0; c < n_sub; ++c) {
+                    const int sub_off = c * sub_base;
+                    const int sub_ne  = (c == n_sub - 1) ? (chunk_ne - sub_off) : sub_base;
+                    if (sub_ne <= 0) continue;
+                    const size_t sub_boff  = use_q8 ? (size_t) (sub_off / 32) * sizeof(ggml_cuda_ar_q8_0_blk) : (size_t) sub_off * sizeof(half);
+                    const size_t sub_bytes = use_q8 ? (size_t) (sub_ne  / 32) * sizeof(ggml_cuda_ar_q8_0_blk) : (size_t) sub_ne  * sizeof(half);
+                    const int n_blocks = use_q8
+                        ? std::min<int>(128, std::max<int>(1, ((sub_ne / 32) + 7) / 8))
+                        : std::min<int>(128, std::max<int>(1, (((sub_ne + 3) / 4) + 255) / 256));
+                    for (int i = 0; i < n; ++i) {
+                        const int peer = 1 - i;
+                        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                        cudaStream_t stream = cuda_ctx->stream();
+                        ggml_cuda_set_device(p->devices[i]);
+                        if (c == 0 && wait_copy) {
+                            CUDA_CHECK(cudaStreamWaitEvent(stream, p->dev_tmp_kernel_done[peer], 0));
+                        }
+                        char  * loc_ptr  = p->dev_tmp[i]    + slot_off + sub_boff;
+                        char  * peer_ptr = p->dev_tmp[peer] + slot_off + slot_half_bytes + sub_boff;
+                        float * loc_f32  = static_cast<float *>(tensors[i]->data) + off + sub_off;
+                        if (compute_flag[i]) {
+                            if (use_q8) {
+                                ggml_cuda_ar_quant_f32_to_q8_0<<<n_blocks, 256, 0, stream>>>(
+                                    loc_f32, reinterpret_cast<ggml_cuda_ar_q8_0_blk *>(loc_ptr), sub_ne / 32);
+                            } else {
+                                ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
+                                    loc_f32, reinterpret_cast<half *>(loc_ptr), sub_ne);
+                            }
+                            CUDA_CHECK(cudaGetLastError());
+                        } else {
+                            CUDA_CHECK(cudaMemsetAsync(loc_f32, 0, (size_t) sub_ne * sizeof(float), stream));
+                            CUDA_CHECK(cudaMemsetAsync(loc_ptr, 0, sub_bytes, stream));
+                        }
+                        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c * 2], stream));
+                        CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[i][slot].cpy[c * 2], 0));
+                        CUDA_CHECK(cudaMemcpyPeerAsync(peer_ptr, p->devices[peer], loc_ptr, p->devices[i], sub_bytes, p->streams[i]));
+                        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c * 2 + 1], p->streams[i]));
+                    }
+                }
+                p->last_used_copy_engine = false;
+                for (int c = 0; c < n_sub; ++c) {
+                    const int sub_off = c * sub_base;
+                    const int sub_ne  = (c == n_sub - 1) ? (chunk_ne - sub_off) : sub_base;
+                    if (sub_ne <= 0) continue;
+                    const size_t sub_boff = use_q8 ? (size_t) (sub_off / 32) * sizeof(ggml_cuda_ar_q8_0_blk) : (size_t) sub_off * sizeof(half);
+                    const int n_blocks = use_q8
+                        ? std::min<int>(128, std::max<int>(1, ((sub_ne / 32) + 7) / 8))
+                        : std::min<int>(128, std::max<int>(1, (((sub_ne + 3) / 4) + 255) / 256));
+                    for (int i = 0; i < n; ++i) {
+                        const int peer = 1 - i;
+                        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                        cudaStream_t stream = cuda_ctx->stream();
+                        ggml_cuda_set_device(p->devices[i]);
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[peer][slot].cpy[c * 2 + 1], 0));
+                        const char * recv_ptr = p->dev_tmp[i] + slot_off + slot_half_bytes + sub_boff;
+                        float      * loc_f32  = static_cast<float *>(tensors[i]->data) + off + sub_off;
+                        if (use_q8) {
+                            ggml_cuda_ar_add_q8_0_to_f32<<<n_blocks, 256, 0, stream>>>(
+                                loc_f32, reinterpret_cast<const ggml_cuda_ar_q8_0_blk *>(recv_ptr), sub_ne / 32);
+                        } else {
+                            ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
+                                loc_f32, reinterpret_cast<const half *>(recv_ptr), sub_ne);
+                        }
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                }
+                for (int i = 0; i < n; ++i) {
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    cudaStream_t stream = cuda_ctx->stream();
+                    ggml_cuda_set_device(p->devices[i]);
+                    CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
+                    CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+                }
+                p->dev_tmp_kernel_done_valid = true;
+            }
+            return true;
+        }
         const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
         for (int64_t off = 0; off < ne; off += slot_cap_elems) {
             const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);

@@ -1421,6 +1421,55 @@ static __global__ void fp4_gemm_hfma2_64x64_sm60(
 // ---------------------------------------------------------------------------
 // Path 4 (N > 256): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
 // ---------------------------------------------------------------------------
+// Optimal cuBLAS CUDA_R_16F GEMM algorithm selector on GP100 (sm_60):
+// CUBLAS_GEMM_DEFAULT hits severe heuristic cliffs (6.8..10.4 TF at M>=5120, N<=1024);
+// explicit ALGO2/3/5/6 unlock 14.5..16.5 TF across all 27B/dense shapes.
+static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
+    if ((M & 127) != 0 || (K & 63) != 0 || N < 256) {
+        return CUBLAS_GEMM_DEFAULT;
+    }
+    if (N > 1024) {
+        return CUBLAS_GEMM_ALGO3;
+    }
+    if (N > 512) {
+        return (M >= 8192) ? CUBLAS_GEMM_ALGO2 : CUBLAS_GEMM_ALGO6;
+    }
+    // N in [256, 512]
+    if (M >= 4608 && M <= 5632) {
+        return CUBLAS_GEMM_ALGO2; // 15.7..16.0 TF @ M=5120
+    }
+    if (M > 5632 && M <= 6656) {
+        return CUBLAS_GEMM_ALGO3; // 14.8 TF @ M=6144
+    }
+    if (M >= 2048) {
+        return CUBLAS_GEMM_ALGO6; // 14.4..14.7 TF @ M=3072/4352/8704
+    }
+    return CUBLAS_GEMM_ALGO5;     // 10.5 TF @ M=512
+}
+
+static inline void nv130_cublas_hgemm(
+        cublasHandle_t handle, int M, int N, int K,
+        const half * alpha, const half * A, const half * B,
+        const half * beta, half * C) {
+    const cublasGemmAlgo_t algo = nv130_select_hgemm_algo(M, N, K);
+    cublasStatus_t st = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        M, N, K,
+        alpha, A, CUDA_R_16F, K, B, CUDA_R_16F, K,
+        beta,  C, CUDA_R_16F, M,
+        CUDA_R_16F, algo);
+    if (st != CUBLAS_STATUS_SUCCESS && algo != CUBLAS_GEMM_DEFAULT) {
+        CUBLAS_CHECK(cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            M, N, K,
+            alpha, A, CUDA_R_16F, K, B, CUDA_R_16F, K,
+            beta,  C, CUDA_R_16F, M,
+            CUDA_R_16F, CUBLAS_GEMM_DEFAULT));
+    } else {
+        CUBLAS_CHECK(st);
+    }
+}
+
 __launch_bounds__(256)
 static __global__ void fp4_f32_to_f16_sm60(
         const float * __restrict__ src,
@@ -1867,16 +1916,11 @@ bool ggml_cuda_mul_mat_fp4(
         const int lds = (int) (nb11 / sizeof(float));
         const int N_chunk = 2048;
         const int nc_max  = std::min(N, N_chunk);
-        // Adaptive balanced M_chunk to eliminate tiny tail chunks and reduce x_f16 L2-miss re-reads.
-        // On sm_60 cuBLAS CUDA_R_16F:
-        //   - For N <= 1024: severe heuristic cliff at M >= 5120 (14.25 TF @ 4352 vs 8.85 TF @ 5120).
-        //   - For N >  1024: cliff at M == 2560 (10.82 TF), while M == 4352..5120 hits 15.0..15.7 TF.
+        // Adaptive balanced M_chunk: with explicit sm_60 ALGO2/3/6, M=5120 hits 16.0 TF and
+        // M=6144 hits 14.8 TF in a single chunk (96 MiB budget for N<=1024, 128 MiB for N>1024).
         const size_t bytes_per_m = ((size_t) K + (size_t) (has_gate ? 2 : 1) * nc_max) * sizeof(half);
-        const size_t chunk_budget = (nc_max <= 1024) ? (64ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
+        const size_t chunk_budget = (nc_max <= 1024) ? (96ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
         int max_m_raw = std::max<int>(128, (int) (chunk_budget / std::max<size_t>(1, bytes_per_m)));
-        if (nc_max <= 1024) {
-            max_m_raw = std::min<int>(max_m_raw, 4352);
-        }
         const int max_m = std::max<int>(128, max_m_raw & ~127);
         const int n_mchunks = (M + max_m - 1) / max_m;
         const int M_chunk = std::min(M, ((M + n_mchunks - 1) / n_mchunks + 127) & ~127);
@@ -1924,6 +1968,19 @@ bool ggml_cuda_mul_mat_fp4(
             g_f16.alloc((size_t) mc_max * nc_max);
         }
 
+        auto launch_deq = [&](const void * src_w, const float * sc_ptr, int m0, int mc) {
+            const int total_subs = mc * (K >> 4);
+            if (x_padded) {
+                nvfp4_to_fp16_sm60<true><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
+                    (const uint8_t *) src_w + int64_t(m0) * nb01,
+                    reinterpret_cast<half2 *>(w_f16.ptr), sc_ptr, mc, K, (int) nb01);
+            } else {
+                nvfp4_to_fp16_sm60<false><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
+                    (const uint8_t *) src_w + int64_t(m0) * nb01,
+                    reinterpret_cast<half2 *>(w_f16.ptr), sc_ptr, mc, K, (int) nb01);
+            }
+        };
+
         const half h_alpha = __float2half(1.0f);
         const half h_beta  = __float2half(0.0f);
         cublasHandle_t handle = ctx.cublas_handle();
@@ -1947,49 +2004,16 @@ bool ggml_cuda_mul_mat_fp4(
 
             for (int m0 = 0; m0 < M; m0 += M_chunk) {
                 const int mc = std::min(M_chunk, M - m0);
-                const int total_subs = mc * (K >> 4);
-                if (x_padded) {
-                    nvfp4_to_fp16_sm60<true><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
-                        (const uint8_t *) w_ptr + int64_t(m0) * nb01,
-                        reinterpret_cast<half2 *>(w_f16.ptr), w_scale_ptr, mc, K, (int) nb01);
-                } else {
-                    nvfp4_to_fp16_sm60<false><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
-                        (const uint8_t *) w_ptr + int64_t(m0) * nb01,
-                        reinterpret_cast<half2 *>(w_f16.ptr), w_scale_ptr, mc, K, (int) nb01);
-                }
-                CUBLAS_CHECK(cublasGemmEx(
-                    handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                    mc, nc, K,
-                    &h_alpha,
-                    w_f16.ptr, CUDA_R_16F, K,
-                    x_f16_ptr, CUDA_R_16F, K,
-                    &h_beta,
-                    d_f16.ptr, CUDA_R_16F, mc,
-                    CUDA_R_16F, CUBLAS_GEMM_DEFAULT));
+                launch_deq(w_ptr, w_scale_ptr, m0, mc);
+                nv130_cublas_hgemm(handle, mc, nc, K, &h_alpha, w_f16.ptr, x_f16_ptr, &h_beta, d_f16.ptr);
 
                 const int total_out = mc * nc;
                 float * dst_ptr = (float *) dst->data + int64_t(n0) * ldd + m0;
                 const bool vec4_out = ((mc & 3) == 0) && ((ldd & 3) == 0) &&
                                       ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0);
                 if (has_gate) {
-                    if (x_padded) {
-                        nvfp4_to_fp16_sm60<true><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
-                            (const uint8_t *) g_ptr + int64_t(m0) * nb01,
-                            reinterpret_cast<half2 *>(w_f16.ptr), g_scale_ptr, mc, K, (int) nb01);
-                    } else {
-                        nvfp4_to_fp16_sm60<false><<<(unsigned int) ((total_subs + 255) / 256), 256, 0, stream>>>(
-                            (const uint8_t *) g_ptr + int64_t(m0) * nb01,
-                            reinterpret_cast<half2 *>(w_f16.ptr), g_scale_ptr, mc, K, (int) nb01);
-                    }
-                    CUBLAS_CHECK(cublasGemmEx(
-                        handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                        mc, nc, K,
-                        &h_alpha,
-                        w_f16.ptr, CUDA_R_16F, K,
-                        x_f16_ptr, CUDA_R_16F, K,
-                        &h_beta,
-                        g_f16.ptr, CUDA_R_16F, mc,
-                        CUDA_R_16F, CUBLAS_GEMM_DEFAULT));
+                    launch_deq(g_ptr, g_scale_ptr, m0, mc);
+                    nv130_cublas_hgemm(handle, mc, nc, K, &h_alpha, w_f16.ptr, x_f16_ptr, &h_beta, g_f16.ptr);
                     if (vec4_out) {
                         dim3 grid_o((unsigned int) (((mc >> 2) + 255) / 256), (unsigned int) nc);
                         fp4_f16_glu_to_f32_vec4_sm60<<<grid_o, 256, 0, stream>>>(

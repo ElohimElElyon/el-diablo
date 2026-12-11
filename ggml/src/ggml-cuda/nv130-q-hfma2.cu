@@ -1936,9 +1936,9 @@ static bool q8_0_try_gemm_small_n_sm60(
     return true;
 }
 
-// Fused sibling small-M F16 GEMV pair (e.g. GDN ssm_alpha + ssm_beta) on NV130:
-// halves launches and doubles CTA wave fill on 56 SMs with 128-bit vectorized BF16 loads.
-template <int BN>
+// Fused sibling small-M F16/BF16 GEMV pair (e.g. GDN ssm_alpha + ssm_beta) on NV130:
+// halves launches and doubles CTA wave fill on 56 SMs with 128-bit vectorized loads.
+template <int BN, bool IS_BF16>
 __launch_bounds__(256, 4)
 static __global__ void f16_gemv_pair_sm60(
         const uint4 * __restrict__ W_a,
@@ -1958,13 +1958,20 @@ static __global__ void f16_gemv_pair_sm60(
     #pragma unroll
     for (int j = 0; j < BN; ++j) acc[j] = 0.0f;
 
+    auto decode2 = [](uint32_t u) -> float2 {
+        if constexpr (IS_BF16) {
+            return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xFFFF0000u));
+        } else {
+            return __half22float2(*reinterpret_cast<const half2 *>(&u));
+        }
+    };
+
     for (int k8 = threadIdx.x; k8 < K8; k8 += 256) {
         const uint4 w4 = __ldg(&w_row[k8]);
-        const half2 * wh = reinterpret_cast<const half2 *>(&w4);
-        const float2 wf0 = __half22float2(wh[0]);
-        const float2 wf1 = __half22float2(wh[1]);
-        const float2 wf2 = __half22float2(wh[2]);
-        const float2 wf3 = __half22float2(wh[3]);
+        const float2 wf0 = decode2(w4.x);
+        const float2 wf1 = decode2(w4.y);
+        const float2 wf2 = decode2(w4.z);
+        const float2 wf3 = decode2(w4.w);
 
         #pragma unroll
         for (int j = 0; j < BN; ++j) {
@@ -2016,7 +2023,8 @@ bool ggml_cuda_mul_mat_f16_pair(
     if (!nv_opt_q() || !nv_is_130(ggml_cuda_info().devices[ctx.device].cc)) {
         return false;
     }
-    if (w_a->type != GGML_TYPE_F16 || w_b->type != GGML_TYPE_F16 ||
+    const bool is_bf16 = (w_a->type == GGML_TYPE_BF16);
+    if ((w_a->type != GGML_TYPE_F16 && !is_bf16) || w_b->type != w_a->type ||
             src1->type != GGML_TYPE_F32 || dst_a->type != GGML_TYPE_F32 || dst_b->type != GGML_TYPE_F32) {
         return false;
     }
@@ -2050,10 +2058,17 @@ bool ggml_cuda_mul_mat_f16_pair(
 
     auto launch = [&](auto bn_tag) {
         constexpr int BN = decltype(bn_tag)::value;
-        f16_gemv_pair_sm60<BN><<<grid_x, 256, 0, stream>>>(
-            (const uint4 *) w_a->data, (const uint4 *) w_b->data, (const float4 *) src1->data,
-            (float *) dst_a->data, (float *) dst_b->data,
-            M_a, M_b, K8, stride_wa8, stride_wb8, stride_y4, ldc_a, ldc_b);
+        if (is_bf16) {
+            f16_gemv_pair_sm60<BN, true><<<grid_x, 256, 0, stream>>>(
+                (const uint4 *) w_a->data, (const uint4 *) w_b->data, (const float4 *) src1->data,
+                (float *) dst_a->data, (float *) dst_b->data,
+                M_a, M_b, K8, stride_wa8, stride_wb8, stride_y4, ldc_a, ldc_b);
+        } else {
+            f16_gemv_pair_sm60<BN, false><<<grid_x, 256, 0, stream>>>(
+                (const uint4 *) w_a->data, (const uint4 *) w_b->data, (const float4 *) src1->data,
+                (float *) dst_a->data, (float *) dst_b->data,
+                M_a, M_b, K8, stride_wa8, stride_wb8, stride_y4, ldc_a, ldc_b);
+        }
     };
     if      (N == 1) launch(std::integral_constant<int, 1>{});
     else if (N == 2) launch(std::integral_constant<int, 2>{});

@@ -78,6 +78,12 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i);
 
+// All chips: Fused GDN norm_gated: RMS_NORM(head=128) * ssm_norm * SILU/SIGMOID(gate) (+ optional FP4 or Q8_1 pack).
+// Eliminates 48 launches/tok on Qwen3.8-27B and 30 launches/tok on Qwen4-35B-A3B.
+bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
+                                       const ggml_cgraph *         cgraph,
+                                       int                         i);
+
 // All chips: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1..4 on NV130 / N=1 on NV134/NV168)
 // + DSV4_HC_PRE (gated) (+ optional Q8_1 and/or NVFP4 scratch pack).
 // Eliminates intermediate gate VRAM write/read and DSV4_HC_PRE launch.

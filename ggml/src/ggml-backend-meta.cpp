@@ -2828,6 +2828,113 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
         }
     };
 
+    // Port of ggml_cuda_gather_ssm_conv_state for -sm tensor meta graphs so ssm_conv_state
+    // fusion fires across all GDN layers (prevents silu from aliasing qkv_mixed x).
+    auto meta_view_root = [](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t && t->view_src) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    auto meta_node_idx = [&](const ggml_tensor * t, int lo, int hi) -> int {
+        for (int j = std::max(lo, 0); j < std::min(hi, cgraph->n_nodes); ++j) {
+            if (cgraph->nodes[j] == t) {
+                return j;
+            }
+        }
+        return -1;
+    };
+    auto meta_gather_nodes = [&](const std::vector<int> & moved, int end, const ggml_tensor * state) -> bool {
+        const int start = moved.front();
+        std::vector<ggml_tensor *> run, kept;
+        size_t k = 0;
+        for (int j = start; j < end; ++j) {
+            if (k < moved.size() && moved[k] == j) {
+                run.push_back(cgraph->nodes[j]);
+                ++k;
+            } else {
+                kept.push_back(cgraph->nodes[j]);
+            }
+        }
+        if (k != moved.size()) {
+            return false;
+        }
+        const auto is_moved = [&](const ggml_tensor * t) {
+            return t && std::find(run.begin(), run.end(), t) != run.end();
+        };
+        for (const ggml_tensor * t : kept) {
+            if (is_moved(t->view_src) || (state && meta_view_root(t) == state)) {
+                return false;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * src = t->src[s];
+                if (src && (is_moved(src) || is_moved(src->view_src) || (state && meta_view_root(src) == state))) {
+                    return false;
+                }
+            }
+        }
+        std::copy(kept.begin(), kept.end(), cgraph->nodes + start);
+        std::copy(run.begin(), run.end(), cgraph->nodes + start + kept.size());
+        return true;
+    };
+    for (int silu_idx = 5; silu_idx < cgraph->n_nodes; ++silu_idx) {
+        ggml_tensor *       silu = cgraph->nodes[silu_idx];
+        const ggml_tensor * conv = cgraph->nodes[silu_idx - 1];
+        if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+                silu->src[0] != conv || conv->op != GGML_OP_SSM_CONV) {
+            continue;
+        }
+        const ggml_tensor * cat = conv->src[0];
+        int                 end = silu_idx - 1;
+        if (cat->op == GGML_OP_CONT && cat->src[0]->op == GGML_OP_TRANSPOSE &&
+                cgraph->nodes[silu_idx - 2] == cat && cgraph->nodes[silu_idx - 3] == cat->src[0]) {
+            cat = cat->src[0]->src[0];
+            end = silu_idx - 3;
+        }
+        if (cat->op != GGML_OP_CONCAT) {
+            continue;
+        }
+        const bool          hist = (end == silu_idx - 3);
+        const ggml_tensor * win  = cat->src[0];
+        const ggml_tensor * x    = hist ? cat->src[1] : cat->src[1]->src[0];
+        if (hist ? (win->op != GGML_OP_GET_ROWS) : (cat->src[1]->op != GGML_OP_TRANSPOSE)) {
+            continue;
+        }
+        const int lo      = end - 128;
+        const int cat_idx = meta_node_idx(cat, lo, end);
+        if (cat_idx < 0) {
+            continue;
+        }
+        const ggml_tensor * cpy = nullptr;
+        for (int j = cat_idx + 1; j < end && cpy == nullptr; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_CPY && t->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0] == cat) {
+                cpy = t;
+            }
+        }
+        if (cpy == nullptr || cpy->src[1]->op != GGML_OP_VIEW) {
+            continue;
+        }
+        std::vector<const ggml_tensor *> run = { cat, cpy->src[0], cpy->src[1], cpy };
+        if (hist) {
+            run.insert(run.begin(), win);
+            run.insert(run.begin() + 3, cpy->src[1]->src[0]);
+        }
+        std::vector<int> moved;
+        bool ok = true;
+        for (const ggml_tensor * t : run) {
+            const int idx = meta_node_idx(t, moved.empty() ? lo : moved.back() + 1, end);
+            if (idx < 0) {
+                ok = false;
+                break;
+            }
+            moved.push_back(idx);
+        }
+        if (ok && meta_gather_nodes(moved, end, meta_view_root(cpy->src[1]))) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
@@ -2975,6 +3082,14 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             if (post->src[1]) params->add_alloc_dep(params->user_data, post->src[1], mul);
             if (pin)          params->add_alloc_dep(params->user_data, pin, mul);
             params->add_alloc_dep(params->user_data, post, mul);
+        }
+        // GDN norm_gated: RMS_NORM -> MUL(ssm_norm) -> UNARY(SILU|SIGMOID) -> MUL.
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
+                cgraph->nodes[i]->ne[0] == 128) {
+            add_alloc_deps(i, i + 3);
         }
         // Pack C Phase 1C (NV130): MUL_MAT(w_down_inject Q8_0, xn) -> SCALE -> [VIEWs] -> SILU(lo), N=1..4.
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
