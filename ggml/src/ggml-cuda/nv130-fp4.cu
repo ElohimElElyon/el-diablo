@@ -517,7 +517,7 @@ static __global__ void fp4_gemv_splitk2_hfma2_sm60(
             const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
             const float * oth = partial_ptr + int64_t(1 - sk) * M + row0;
             #pragma unroll
-            for (int r = 0; r < 4; ++r) if (row0 + r < M) D_ptr[row0 + r] = (acc[r] + oth[r]) * ws;
+            for (int r = 0; r < 4; ++r) if (row0 + r < M) D_ptr[row0 + r] = (acc[r] + __ldcg(&oth[r])) * ws;
         }
     }
 #else
