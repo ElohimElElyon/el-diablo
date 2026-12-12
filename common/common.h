@@ -502,7 +502,8 @@ struct common_params {
     int32_t yarn_orig_ctx         =     0; // YaRN original context length
 
     // offload params
-    std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+    std::vector<ggml_backend_dev_t> devices;            // devices to use for offloading
+    std::vector<uint32_t>           device_group_sizes; // optional 0-terminated TP group sizes (e.g. {2, 1, 0} for CUDA0+CUDA1,CUDA2)
 
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors

@@ -419,13 +419,27 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
 
 }
 
+static bool llama_has_device_groups(const llama_model_params & params) {
+    if (params.device_group_sizes == nullptr) {
+        return false;
+    }
+    for (const uint32_t * g = params.device_group_sizes; *g != 0; ++g) {
+        if (*g > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params) {
     llama_model * model = llama_model_mapping(arch, params);
 
     if (model != nullptr) {
         model->arch = arch;
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
-            throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'");
+        const bool uses_tp = params.split_mode == LLAMA_SPLIT_MODE_TENSOR ||
+                             (params.split_mode == LLAMA_SPLIT_MODE_LAYER && llama_has_device_groups(params));
+        if (uses_tp && !llm_arch_supports_sm_tensor(arch)) {
+            throw std::runtime_error(std::string("tensor parallelism is not implemented for architecture '") + llm_arch_name(arch) + "'");
         }
     }
 
@@ -1098,7 +1112,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     split_state.axis = tc.axis;
     if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
         const int64_t blck_size = ggml_blck_size(tc.tensor_axis_0->type);
-        const float * tensor_split = ud->model->tensor_split();
+        const float * tensor_split = ud->use_tensor_split ? ud->model->tensor_split() : nullptr;
         std::vector<float> tensor_split_scan;
         tensor_split_scan.reserve(ud->n_devices);
         for (size_t j = 0; j < ud->n_devices; j++) {
@@ -1990,6 +2004,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
+    // In hybrid TP+PP, keep kv_source consumers on the same device as their source layer
+    if (has_meta_device()) {
+        for (int il = 0; il < n_layer_all; ++il) {
+            const uint32_t src_il = hparams.kv_source(il);
+            if (src_il != (uint32_t) il && src_il < (uint32_t) n_layer_all && pimpl->dev_layer[il].dev != pimpl->dev_layer[src_il].dev) {
+                LLAMA_LOG_INFO("%s: aligning layer %d to kv_source %u (%s)\n", __func__, il, src_il, ggml_backend_dev_name(pimpl->dev_layer[src_il].dev));
+                pimpl->dev_layer[il] = pimpl->dev_layer[src_il];
+            }
+        }
+    }
+
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
@@ -2222,7 +2247,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // the rotation blocks of the inputs of ffn_down, attn_output and ssm_out would straddle the device slices,
         // and the sign vectors and the grouped GDN head order of ssm_out have no tensor split state
-        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        if (has_meta_device() || split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             throw std::runtime_error("LLAMA_SPLIT_MODE_TENSOR is not supported for models with Hadamard-folded weights (prism.hadamard), use -sm layer");
         }
 
@@ -2634,6 +2659,15 @@ size_t llama_model::n_tensors() const {
 
 size_t llama_model::n_devices() const {
     return devices.size();
+}
+
+bool llama_model::has_meta_device() const {
+    return std::any_of(devices.begin(), devices.end(), [](const llama_device & d) { return d.is_meta; });
+}
+
+bool llama_model::dev_output_is_meta() const {
+    ggml_backend_dev_t out = dev_output();
+    return out != nullptr && ggml_backend_dev_type(out) == GGML_BACKEND_DEVICE_TYPE_META;
 }
 
 const float * llama_model::tensor_split() const {
@@ -3743,6 +3777,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.device_group_sizes          =*/ nullptr,
     };
 
     return result;

@@ -578,8 +578,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // Gather SPLIT_AXIS_0 logits from target's tensor-split Meta LM head onto draft backend 0
     // before padded-vocab slicing, DFlash2 top-k selector, DSpark Markov head, or backend samplers.
-    if (model.output == nullptr && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
-            cparams.ctx_other != nullptr && llama_get_model(cparams.ctx_other)->split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+    if (model.output == nullptr && !model.dev_output_is_meta() &&
+            cparams.ctx_other != nullptr && llama_get_model(cparams.ctx_other)->dev_output_is_meta() &&
             sched != nullptr && ggml_backend_sched_get_n_backends(sched) > 0 &&
             (model.dflash_selector_hidden || model.dspark_markov_w1 || !samplers.empty() ||
              (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()))) {

@@ -141,9 +141,12 @@ static std::string get_gpu_info() {
     return join(gpu_list, ", ");
 }
 
-static std::vector<ggml_backend_dev_t> parse_devices_arg(const std::string & value) {
+static std::vector<ggml_backend_dev_t> parse_devices_arg(const std::string & value, std::vector<uint32_t> * group_sizes = nullptr) {
     std::vector<ggml_backend_dev_t> devices;
-    std::string                     trimmed = string_strip(value);
+    if (group_sizes) {
+        group_sizes->clear();
+    }
+    std::string trimmed = string_strip(value);
     if (trimmed.empty()) {
         throw std::invalid_argument("no devices specified");
     }
@@ -151,22 +154,42 @@ static std::vector<ggml_backend_dev_t> parse_devices_arg(const std::string & val
         return devices;
     }
 
-    auto dev_names = string_split<std::string>(trimmed, '/');
-    if (dev_names.size() == 1 && string_strip(dev_names[0]) == "none") {
+    auto stage_strs = string_split<std::string>(trimmed, '/');
+    if (stage_strs.size() == 1 && string_strip(stage_strs[0]) == "none") {
         devices.push_back(nullptr);
         return devices;
     }
 
-    for (auto & name : dev_names) {
-        std::string dev_name = string_strip(name);
-        if (dev_name.empty()) {
-            throw std::invalid_argument("invalid device specification");
+    bool has_group = false;
+    std::vector<uint32_t> sizes;
+    for (const auto & stage_raw : stage_strs) {
+        auto dev_names = string_split<std::string>(stage_raw, '+');
+        uint32_t stage_count = 0;
+        for (const auto & name : dev_names) {
+            std::string dev_name = string_strip(name);
+            if (dev_name.empty()) {
+                throw std::invalid_argument("invalid device specification");
+            }
+            auto * dev = ggml_backend_dev_by_name(dev_name.c_str());
+            if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                throw std::invalid_argument(string_format("invalid device: %s", dev_name.c_str()));
+            }
+            if (std::find(devices.begin(), devices.end(), dev) != devices.end()) {
+                throw std::invalid_argument(string_format("duplicate device: %s", dev_name.c_str()));
+            }
+            devices.push_back(dev);
+            stage_count++;
         }
-        auto * dev = ggml_backend_dev_by_name(dev_name.c_str());
-        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            throw std::invalid_argument(string_format("invalid device: %s", dev_name.c_str()));
+        if (stage_count > 1) {
+            has_group = true;
         }
-        devices.push_back(dev);
+        if (stage_count > 0) {
+            sizes.push_back(stage_count);
+        }
+    }
+    if (has_group && group_sizes) {
+        sizes.push_back(0);
+        *group_sizes = std::move(sizes);
     }
 
     devices.push_back(nullptr);
@@ -195,7 +218,7 @@ static void register_rpc_server_list(const std::string & servers) {
     }
 }
 
-static std::string devices_to_string(const std::vector<ggml_backend_dev_t> & devices) {
+static std::string devices_to_string(const std::vector<ggml_backend_dev_t> & devices, const std::vector<uint32_t> & group_sizes = {}) {
     if (devices.empty()) {
         return "auto";
     }
@@ -210,6 +233,23 @@ static std::string devices_to_string(const std::vector<ggml_backend_dev_t> & dev
             break;
         }
         names.push_back(ggml_backend_dev_name(dev));
+    }
+
+    if (!group_sizes.empty()) {
+        std::string out;
+        size_t idx = 0;
+        for (size_t g = 0; g < group_sizes.size() && group_sizes[g] > 0; ++g) {
+            if (g > 0) {
+                out += "/";
+            }
+            for (uint32_t k = 0; k < group_sizes[g] && idx < names.size(); ++k, ++idx) {
+                if (k > 0) {
+                    out += "+";
+                }
+                out += names[idx];
+            }
+        }
+        return out;
     }
 
     return join(names, "/");
@@ -359,6 +399,7 @@ struct cmd_params {
     std::vector<bool>                no_kv_offload;
     std::vector<llama_flash_attn_type> flash_attn;
     std::vector<std::vector<ggml_backend_dev_t>> devices;
+    std::vector<std::vector<uint32_t>>           device_group_sizes;
     std::vector<std::vector<float>>  tensor_split;
     std::vector<std::vector<llama_model_tensor_buft_override>> tensor_buft_overrides;
     std::vector<bool>                embeddings;
@@ -405,6 +446,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_kv_offload        */ { false },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
     /* devices              */ { {} },
+    /* device_group_sizes   */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
     /* embeddings           */ { false },
@@ -651,7 +693,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 auto combos = string_split<std::string>(argv[i], split_delim);
                 for (const auto & combo : combos) {
                     try {
-                        params.devices.push_back(parse_devices_arg(combo));
+                        std::vector<uint32_t> group_sizes;
+                        params.devices.push_back(parse_devices_arg(combo, &group_sizes));
+                        params.device_group_sizes.push_back(std::move(group_sizes));
                     } catch (const std::exception & e) {
                         fprintf(stderr, "error: %s\n", e.what());
                         invalid_param = true;
@@ -1138,6 +1182,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     }
     if (params.devices.empty()) {
         params.devices = cmd_params_defaults.devices;
+        params.device_group_sizes = cmd_params_defaults.device_group_sizes;
     }
     if (params.tensor_split.empty()) {
         params.tensor_split = cmd_params_defaults.tensor_split;
@@ -1201,6 +1246,7 @@ struct cmd_params_instance {
     bool               no_kv_offload;
     llama_flash_attn_type flash_attn;
     std::vector<ggml_backend_dev_t> devices;
+    std::vector<uint32_t>           device_group_sizes;
     std::vector<float> tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
     bool               embeddings;
@@ -1216,6 +1262,9 @@ struct cmd_params_instance {
         mparams.n_gpu_layers = n_gpu_layers;
         if (!devices.empty()) {
             mparams.devices = const_cast<ggml_backend_dev_t *>(devices.data());
+        }
+        if (!device_group_sizes.empty()) {
+            mparams.device_group_sizes = device_group_sizes.data();
         }
         mparams.split_mode    = split_mode;
         mparams.load_mode     = load_mode;
@@ -1305,7 +1354,9 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & lm : params.load_mode)
     for (const auto & lzm : params.lazy_mode)
     for (const auto & mg : params.main_gpu)
-    for (const auto & devs : params.devices)
+    for (size_t idev = 0; idev < params.devices.size(); ++idev) {
+        const auto & devs = params.devices[idev];
+        const auto & dev_groups = idev < params.device_group_sizes.size() ? params.device_group_sizes[idev] : cmd_params_defaults.device_group_sizes[0];
     for (const auto & ts : params.tensor_split)
     for (const auto & ot : params.tensor_buft_overrides)
     for (const auto & noh : params.no_host)
@@ -1349,6 +1400,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
+                /* .device_group_sizes    = */ dev_groups,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
                 /* .embeddings            = */ embd,
@@ -1387,6 +1439,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
+                /* .device_group_sizes    = */ dev_groups,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
                 /* .embeddings            = */ embd,
@@ -1425,6 +1478,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_kv_offload         = */ nkvo,
                 /* .flash_attn            = */ fa,
                 /* .devices               = */ devs,
+                /* .device_group_sizes    = */ dev_groups,
                 /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
                 /* .embeddings            = */ embd,
@@ -1436,6 +1490,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
             };
             instances.push_back(instance);
         }
+    }
     }
     // clang-format on
 
@@ -1468,6 +1523,7 @@ struct test {
     bool                     no_kv_offload;
     llama_flash_attn_type    flash_attn;
     std::vector<ggml_backend_dev_t> devices;
+    std::vector<uint32_t>           device_group_sizes;
     std::vector<float>       tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
     bool                     embeddings;
@@ -1509,6 +1565,7 @@ struct test {
         no_kv_offload  = inst.no_kv_offload;
         flash_attn     = inst.flash_attn;
         devices        = inst.devices;
+        device_group_sizes = inst.device_group_sizes;
         tensor_split   = inst.tensor_split;
         tensor_buft_overrides = inst.tensor_buft_overrides;
         embeddings     = inst.embeddings;
@@ -1665,7 +1722,7 @@ struct test {
                                             std::to_string(main_gpu),
                                             std::to_string(no_kv_offload),
                                             std::to_string((int) flash_attn),
-                                            devices_to_string(devices),
+                                            devices_to_string(devices, device_group_sizes),
                                             tensor_split_str,
                                             tensor_buft_overrides_str,
                                             llama_load_mode_name(load_mode),
@@ -1979,7 +2036,7 @@ struct markdown_printer : public printer {
         if (params.flash_attn.size() > 1 || params.flash_attn != cmd_params_defaults.flash_attn) {
             fields.emplace_back("flash_attn");
         }
-        if (params.devices.size() > 1 || params.devices != cmd_params_defaults.devices) {
+        if (params.devices.size() > 1 || params.devices != cmd_params_defaults.devices || params.device_group_sizes != cmd_params_defaults.device_group_sizes) {
             fields.emplace_back("devices");
         }
         if (params.tensor_split.size() > 1 || params.tensor_split != cmd_params_defaults.tensor_split) {

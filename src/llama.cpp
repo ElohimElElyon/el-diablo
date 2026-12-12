@@ -171,11 +171,10 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             for (size_t i = 0; i < n_devs; ++i) {
                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
             }
-            model->get_split_state_ud.n_devices = n_devs;
-            model->get_split_state_ud.model = model;
+            model->get_split_state_uds.push_back({ n_devs, model, true });
             model->devices.push_back({
                 true, ggml_backend_meta_device(
-                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
+                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_uds.back())
             });
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
@@ -212,11 +211,10 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
 
             GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
+            model->get_split_state_uds.push_back({ devs.size(), model, true });
             gpus.push_back({
                 true, ggml_backend_meta_device(
-                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
+                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_uds.back())
             });
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -283,6 +281,45 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         if (gpus.empty()) {
             model->devices.insert(model->devices.end(), igpus.begin(), igpus.end());
         }
+    }
+
+    // hybrid TP+PP under LLAMA_SPLIT_MODE_LAYER: wrap multi-device groups into Meta stages
+    if (params.split_mode == LLAMA_SPLIT_MODE_LAYER && params.device_group_sizes != nullptr) {
+        std::vector<llama_device> stages;
+        size_t offset = 0;
+        for (const uint32_t * g = params.device_group_sizes; *g != 0; ++g) {
+            const size_t n = *g;
+            if (offset + n > model->devices.size()) {
+                LLAMA_LOG_ERROR("%s: device_group_sizes exceeds device count (%zu > %zu)\n", __func__, offset + n, model->devices.size());
+                return false;
+            }
+            if (n > 1) {
+                std::vector<ggml_backend_dev_t> group;
+                group.reserve(n);
+                for (size_t i = 0; i < n; ++i) {
+                    ggml_backend_dev_t d = model->devices[offset + i].dev;
+                    if (std::find(group.begin(), group.end(), d) != group.end()) {
+                        LLAMA_LOG_ERROR("%s: duplicate device %s in TP group\n", __func__, ggml_backend_dev_name(d));
+                        return false;
+                    }
+                    group.push_back(d);
+                }
+                model->get_split_state_uds.push_back({ n, model, false });
+                ggml_backend_dev_t meta_dev = ggml_backend_meta_device(
+                    group.data(), n, llama_meta_device_get_split_state, &model->get_split_state_uds.back());
+                stages.push_back({true, meta_dev});
+                LLAMA_LOG_INFO("%s: hybrid stage: Meta(%zu devices)\n", __func__, n);
+            } else {
+                stages.push_back(model->devices[offset]);
+                LLAMA_LOG_INFO("%s: hybrid stage: device %s\n", __func__, ggml_backend_dev_name(model->devices[offset].dev));
+            }
+            offset += n;
+        }
+        if (offset != model->devices.size()) {
+            LLAMA_LOG_ERROR("%s: device_group_sizes sum (%zu) != device count (%zu)\n", __func__, offset, model->devices.size());
+            return false;
+        }
+        model->devices = std::move(stages);
     }
 
     // if using single GPU mode, remove all except the main GPU

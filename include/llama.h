@@ -365,6 +365,10 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // Optional 0-terminated list of device group sizes for hybrid TP+PP under LLAMA_SPLIT_MODE_LAYER
+        // (e.g. {2, 1, 0} groups devices[0..1] into a TP Meta stage and devices[2] as a PP stage)
+        const uint32_t * device_group_sizes;
     };
 
     struct llama_sampler_seq_config {

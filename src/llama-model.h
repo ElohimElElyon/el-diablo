@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -698,8 +699,9 @@ struct llama_device {
 };
 
 struct llama_meta_device_get_split_state_userdata {
-    size_t                     n_devices;
-    const struct llama_model * model;
+    size_t                     n_devices = 0;
+    const struct llama_model * model     = nullptr;
+    bool                       use_tensor_split = true;
 };
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
@@ -1011,8 +1013,8 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-    // statically allocated context for assigning
-    struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+    // pointer-stable context for each Meta device's split-state callback
+    std::deque<llama_meta_device_get_split_state_userdata> get_split_state_uds;
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
@@ -1047,6 +1049,8 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    bool has_meta_device() const;
+    bool dev_output_is_meta() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

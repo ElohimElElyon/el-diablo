@@ -136,7 +136,7 @@ Synthetic `llama-bench` (`no MTP`): cells show `PP512 / TG128` in tok/s. Lower `
 
 - **Kernels (`sm_60` / `sm_61` / `sm_75`):** Emulation headers ([no-dp4a](https://github.com/ElohimElElyon/no-dp4a), [no-fp4](https://github.com/ElohimElElyon/no-fp4), [no-fp8](https://github.com/ElohimElElyon/no-fp8), [no-bf16](https://github.com/ElohimElElyon/no-bf16)); hand-tuned `HFMA2` GEMV/GEMM for `NVFP4`, `MXFP4`, `FP8` (incl. native `128x128` block-scaled `F8_E4M3` MoE with fused `gate+up+GLU` + AVX2/F16C CPU offload), `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, and `Q8_0`; in-place `super4` repacking (0% extra VRAM) and load-time `BF16 -> FP16` conversion.
 - **Attention & KV Cache:** Native `f8_e4m3` KV `HFMA2` FlashAttention (`-ctk fp8 -ctv fp8`), tile-wide `half2` KQ accumulation, sparse FlashAttention with multi-block `top-k-mask`, and `Q8_0` KV GQA head-sharing.
-- **Multi-GPU & Fusion:** Direct 2-GPU `P2P` `FP16` AllReduce; fused decode pipelines (`RMSNorm`, `HC`, `GDN`, `F16` pair, `NVFP4` gate-pack epilogue, shared experts) and `Q8_1` activation caching.
+- **Multi-GPU & Fusion:** Direct 2-GPU `P2P` `FP16` AllReduce; hybrid TP+PP device grouping (`-dev CUDA0+CUDA1,CUDA2`); fused decode pipelines (`RMSNorm`, `HC`, `GDN`, `F16` pair, `NVFP4` gate-pack epilogue, shared experts) and `Q8_1` activation caching.
 - **Models & Switches:** `sensenova_loop` `-sm tensor` support; `-sm tensor` for `DFlash2` / `DSpark` drafters; runtime A/B kill-switches (`NV_OPT=0`, `NV_OPT_FP4/Q/FA/AR/NORM`).
 
 </details>

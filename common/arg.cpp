@@ -1147,22 +1147,49 @@ static void common_params_print_completion(common_params_context & ctx_arg) {
     }
 }
 
-static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & value) {
+static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & value, std::vector<uint32_t> * group_sizes = nullptr) {
     std::vector<ggml_backend_dev_t> devices;
-    auto dev_names = string_split<std::string>(value, ',');
-    if (dev_names.empty()) {
+    if (group_sizes) {
+        group_sizes->clear();
+    }
+    auto stage_strs = string_split<std::string>(value, ',');
+    if (stage_strs.empty()) {
         throw std::invalid_argument("no devices specified");
     }
-    if (dev_names.size() == 1 && dev_names[0] == "none") {
+    if (stage_strs.size() == 1 && string_strip(stage_strs[0]) == "none") {
         devices.push_back(nullptr);
     } else {
         ggml_backend_load_all();
-        for (const auto & device : dev_names) {
-            auto * dev = ggml_backend_dev_by_name(device.c_str());
-            if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-                throw std::invalid_argument(string_format("invalid device: %s", device.c_str()));
+        bool has_group = false;
+        std::vector<uint32_t> sizes;
+        for (const auto & stage_raw : stage_strs) {
+            auto dev_names = string_split<std::string>(stage_raw, '+');
+            uint32_t stage_count = 0;
+            for (const auto & raw_name : dev_names) {
+                std::string device = string_strip(raw_name);
+                if (device.empty()) {
+                    throw std::invalid_argument(string_format("invalid device specification: %s", value.c_str()));
+                }
+                auto * dev = ggml_backend_dev_by_name(device.c_str());
+                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    throw std::invalid_argument(string_format("invalid device: %s", device.c_str()));
+                }
+                if (std::find(devices.begin(), devices.end(), dev) != devices.end()) {
+                    throw std::invalid_argument(string_format("duplicate device: %s", device.c_str()));
+                }
+                devices.push_back(dev);
+                stage_count++;
             }
-            devices.push_back(dev);
+            if (stage_count > 1) {
+                has_group = true;
+            }
+            if (stage_count > 0) {
+                sizes.push_back(stage_count);
+            }
+        }
+        if (has_group && group_sizes) {
+            sizes.push_back(0);
+            *group_sizes = std::move(sizes);
         }
         devices.push_back(nullptr);
     }
@@ -2727,9 +2754,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-dev", "--device"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading (none = don't offload)\n"
-        "use --list-devices to see a list of available devices",
+        "use --list-devices to see a list of available devices\n"
+        "use '+' to group devices into tensor-parallel stages (e.g. CUDA0+CUDA1,CUDA2)",
         [](common_params & params, const std::string & value) {
-            params.devices = parse_device_list(value);
+            params.devices = parse_device_list(value, &params.device_group_sizes);
         }
     ).set_env("LLAMA_ARG_DEVICE"));
     add_opt(common_arg(
