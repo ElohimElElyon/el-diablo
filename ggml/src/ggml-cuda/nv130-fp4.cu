@@ -1458,32 +1458,6 @@ static __global__ void fp4_gemm_hfma2_64x64_sm60(
 // ---------------------------------------------------------------------------
 // Path 4 (N > 256): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
 // ---------------------------------------------------------------------------
-// Optimal cuBLAS CUDA_R_16F GEMM algorithm selector on GP100 (sm_60):
-// CUBLAS_GEMM_DEFAULT hits severe heuristic cliffs (6.8..10.4 TF at M>=5120, N<=1024);
-// explicit ALGO2/3/5/6 unlock 14.5..16.5 TF across all 27B/dense shapes.
-static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
-    if ((M & 127) != 0 || (K & 63) != 0 || N < 256) {
-        return CUBLAS_GEMM_DEFAULT;
-    }
-    if (N > 1024) {
-        return CUBLAS_GEMM_ALGO3;
-    }
-    if (N > 512) {
-        return (M >= 8192) ? CUBLAS_GEMM_ALGO2 : CUBLAS_GEMM_ALGO6;
-    }
-    // N in [256, 512]
-    if (M >= 4608 && M <= 5632) {
-        return CUBLAS_GEMM_ALGO2; // 15.7..16.0 TF @ M=5120
-    }
-    if (M > 5632 && M <= 6656) {
-        return CUBLAS_GEMM_ALGO3; // 14.8 TF @ M=6144
-    }
-    if (M >= 2048) {
-        return CUBLAS_GEMM_ALGO6; // 14.4..14.7 TF @ M=3072/4352/8704
-    }
-    return CUBLAS_GEMM_ALGO5;     // 10.5 TF @ M=512
-}
-
 static inline void nv130_cublas_hgemm(
         cublasHandle_t handle, int M, int N, int K,
         const half * alpha, const half * A, const half * B,
@@ -1694,6 +1668,22 @@ static __global__ void fp4_f16_glu_to_f32_vec4_sm60(
         fp4_apply_glu(fx0.y * ws_rem, fg0.y * gs_rem, glu_op, glu_limit),
         fp4_apply_glu(fx1.x * ws_rem, fg1.x * gs_rem, glu_op, glu_limit),
         fp4_apply_glu(fx1.y * ws_rem, fg1.y * gs_rem, glu_op, glu_limit));
+}
+
+void ggml_cuda_nv130_f16_glu_to_f32(
+        const half * d_f16, const half * g_f16, float * dst_f32,
+        int M, int N, int ldd, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream) {
+    const bool vec4_out = ((M & 3) == 0) && ((ldd & 3) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(dst_f32) & 15) == 0);
+    if (vec4_out) {
+        dim3 grid_o((unsigned int) (((M >> 2) + 255) / 256), (unsigned int) N);
+        fp4_f16_glu_to_f32_vec4_sm60<<<grid_o, 256, 0, stream>>>(
+            d_f16, g_f16, dst_f32, nullptr, nullptr, M, ldd, glu_op, glu_limit);
+    } else {
+        const int total_out = M * N;
+        fp4_f16_glu_to_f32_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
+            d_f16, g_f16, dst_f32, nullptr, nullptr, M, N, ldd, glu_op, glu_limit);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#if NV130
 static __device__ __forceinline__ float q_hfma2_apply_glu(float val, float gate_val, ggml_glu_op op, float limit) {
     switch (op) {
         case GGML_GLU_OP_SWIGLU:       return val * ggml_cuda_op_silu_single(gate_val);
@@ -35,6 +36,7 @@ static __device__ __forceinline__ void q_hfma2_decode_k4_sc_min(
     decode(is + 0, sc0, m0);
     decode(is + 1, sc1, m1);
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // One-time Activation Pre-Pack: F32 [K, ne11, ne12] -> FP16 even/odd uint4 y_q
@@ -77,7 +79,7 @@ static __global__ void q_hfma2_pack_y32_sm60(
 // Path 2 (N = 2..8): Cooperative SMEM Y Pack + Hoisted yh + HFMA2 Vec Kernel
 // ---------------------------------------------------------------------------
 template <ggml_type TYPE, int BN, bool X_PADDED, bool HAS_GATE, bool SPLIT_K>
-__launch_bounds__(128, (BN == 8 && TYPE != GGML_TYPE_Q8_0) ? 3 : 4)
+__launch_bounds__(128, ((BN == 8 || (BN == 4 && HAS_GATE)) && TYPE != GGML_TYPE_Q8_0) ? 3 : 4)
 static __global__ void q_hfma2_vec_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -671,9 +673,26 @@ static __global__ void q_hfma2_vec_sm60(
 // Weights are pre-dequantized to FP16 on GMEM->SMEM load via exact 1024-bias
 // unpacking so the inner K-loop runs pure HFMA2 across multiple blocks.
 // ---------------------------------------------------------------------------
+#if NV130
 static __device__ __forceinline__ half2 q_hfma2_u16_bias1024_to_h2(uint32_t bits, half2 neg_bias) {
     const uint32_t r = bits | 0x64006400u;
     return __hadd2(*reinterpret_cast<const half2 *>(&r), neg_bias);
+}
+
+static __device__ __forceinline__ uint2 q_hfma2_iq4nl_lut_u32(uint32_t q4) {
+    constexpr uint32_t t0 = 0x3F2D1801u; // kvalues_iq4nl[0..3]   + 128
+    constexpr uint32_t t1 = 0x766A5D4Fu; // kvalues_iq4nl[4..7]   + 128
+    constexpr uint32_t t2 = 0xA6998D81u; // kvalues_iq4nl[8..11]  + 128
+    constexpr uint32_t t3 = 0xF1D9C5B5u; // kvalues_iq4nl[12..15] + 128
+    const uint32_t sel  = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t lo0  = __byte_perm(t0, t1, q4);
+    const uint32_t hi0  = __byte_perm(t2, t3, q4);
+    const uint32_t tmp0 = __byte_perm(lo0, hi0, sel);
+    const uint32_t q4h  = q4 >> 16;
+    const uint32_t lo1  = __byte_perm(t0, t1, q4h);
+    const uint32_t hi1  = __byte_perm(t2, t3, q4h);
+    const uint32_t tmp1 = __byte_perm(lo1, hi1, sel >> 16);
+    return make_uint2(__byte_perm(tmp0, tmp1, 0x6420u), __byte_perm(tmp0, tmp1, 0x7531u));
 }
 
 template <ggml_type TYPE, bool X_PADDED>
@@ -843,8 +862,41 @@ static __device__ __forceinline__ void q_hfma2_load_tile_w(
             sW_row[w_h * 8 + k * 2 + 0] = __hmul2(ev, h_sc);
             sW_row[w_h * 8 + k * 2 + 1] = __hmul2(od, h_sc);
         }
+    } else if constexpr (TYPE == GGML_TYPE_IQ4_NL || TYPE == GGML_TYPE_IQ4_XS) {
+        uint32_t q4[2];
+        half2 h_dw;
+        if constexpr (TYPE == GGML_TYPE_IQ4_NL) {
+            const block_iq4_nl * blk = reinterpret_cast<const block_iq4_nl *>(row_ptr) + b32;
+            h_dw  = __half2half2(__ldg(&blk->d));
+            q4[0] = q_hfma2_load_u32_b2(blk->qs + w_h * 8 + 0);
+            q4[1] = q_hfma2_load_u32_b2(blk->qs + w_h * 8 + 4);
+        } else {
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq4_xs * blk = reinterpret_cast<const block_iq4_xs *>(row_ptr) + sb;
+            const int sc = (((__ldg(&blk->scales_l[ib >> 1]) >> (4 * (ib & 1))) & 0xF) |
+                            (((__ldg(&blk->scales_h) >> (2 * ib)) & 3) << 4)) - 32;
+            h_dw = __float2half2_rn(__half2float(__ldg(&blk->d)) * (float) sc);
+            const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk->qs + 16 * ib + w_h * 8);
+            q4[0] = __ldg(&qp[0]);
+            q4[1] = __ldg(&qp[1]);
+        }
+        const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint2 v  = q_hfma2_iq4nl_lut_u32(q4[k]);
+            const half2 le = q_hfma2_u16_bias1024_to_h2( v.x       & 0x00FF00FFu, h_m1152);
+            const half2 lo = q_hfma2_u16_bias1024_to_h2((v.x >> 8) & 0x00FF00FFu, h_m1152);
+            const half2 he = q_hfma2_u16_bias1024_to_h2( v.y       & 0x00FF00FFu, h_m1152);
+            const half2 ho = q_hfma2_u16_bias1024_to_h2((v.y >> 8) & 0x00FF00FFu, h_m1152);
+            sW_row[0 + w_h * 4 + k * 2 + 0] = __hmul2(le, h_dw);
+            sW_row[0 + w_h * 4 + k * 2 + 1] = __hmul2(lo, h_dw);
+            sW_row[8 + w_h * 4 + k * 2 + 0] = __hmul2(he, h_dw);
+            sW_row[8 + w_h * 4 + k * 2 + 1] = __hmul2(ho, h_dw);
+        }
     }
 }
+#endif
 
 template <ggml_type TYPE, int BN, bool X_PADDED, bool SPLIT_K, bool EPILOGUE_GLU>
 __launch_bounds__(128, 4)
@@ -990,6 +1042,7 @@ static bool q_hfma2_dispatch_type(
 
     const int n_b32 = (int) (ne00 >> 5);
 
+    if constexpr (TYPE != GGML_TYPE_IQ4_XS && TYPE != GGML_TYPE_IQ4_NL) {
     if (ne11 <= 8) {
         const int rows_per_cta = (has_gate && ne11 > 4) ? 4 : ((has_gate || ne11 > 4) ? 8 : 16);
         const int64_t m_tiles = (ne01 + rows_per_cta - 1) / rows_per_cta;
@@ -1029,6 +1082,7 @@ static bool q_hfma2_dispatch_type(
             else                  dispatch(std::false_type{}, std::false_type{}, std::false_type{});
         }
         return true;
+    }
     }
 
     const int64_t total_b32 = (int64_t) ne11 * n_b32;
@@ -2125,7 +2179,8 @@ bool ggml_cuda_mul_mat_q_hfma2(
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
-    const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                       src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS);
     const int k_align = is_k ? 256 : 32;
     if ((ne00 % k_align) != 0 || nb00 != ggml_type_size(src0->type) || nb10 != sizeof(float) ||
             nb0 != sizeof(float) || !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
@@ -2135,7 +2190,7 @@ bool ggml_cuda_mul_mat_q_hfma2(
     if (!ggml_cuda_is_aligned(src1, 16) || (nb11 % 16) != 0 || (nb12 % 16) != 0) {
         return false;
     }
-    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
             (!ggml_cuda_is_aligned(src0, 4) || (nb01 % 4) != 0)) {
         return false;
     }
@@ -2168,7 +2223,9 @@ bool ggml_cuda_mul_mat_q_hfma2(
     const int64_t default_max_n = (src0->type == GGML_TYPE_Q6_K)
         ? nv_thresh::q_hfma2_q6k_max
         : nv_thresh::q_hfma2_max_batch;
-    const int64_t min_n = (env_min_n >= 0) ? env_min_n : default_min_n;
+    const int64_t min_n = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL)
+        ? std::max<int64_t>(9, (env_min_n >= 0) ? env_min_n : default_min_n)
+        : ((env_min_n >= 0) ? env_min_n : default_min_n);
     const int64_t max_tiled_n = (env_max_n >= 0) ? env_max_n : default_max_n;
     if (ne11 < min_n || ne11 > max_tiled_n) {
         return false;
@@ -2179,7 +2236,8 @@ bool ggml_cuda_mul_mat_q_hfma2(
         if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_are_same_stride(gate, src0)) {
             return false;
         }
-        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) && !ggml_cuda_is_aligned(gate, 4)) {
+        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
+                !ggml_cuda_is_aligned(gate, 4)) {
             return false;
         }
     }
@@ -2200,12 +2258,14 @@ bool ggml_cuda_mul_mat_q_hfma2(
     }
 
     switch (src0->type) {
-        case GGML_TYPE_Q8_0: return q_hfma2_dispatch_type<GGML_TYPE_Q8_0, true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
-        case GGML_TYPE_Q4_0: return q_hfma2_dispatch_type<GGML_TYPE_Q4_0, true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
-        case GGML_TYPE_Q4_K: return q_hfma2_dispatch_type<GGML_TYPE_Q4_K, false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
-        case GGML_TYPE_Q5_K: return q_hfma2_dispatch_type<GGML_TYPE_Q5_K, false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
-        case GGML_TYPE_Q6_K: return q_hfma2_dispatch_type<GGML_TYPE_Q6_K, true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
-        default:             return false;
+        case GGML_TYPE_Q8_0:   return q_hfma2_dispatch_type<GGML_TYPE_Q8_0,   true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
+        case GGML_TYPE_Q4_0:   return q_hfma2_dispatch_type<GGML_TYPE_Q4_0,   true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
+        case GGML_TYPE_Q4_K:   return q_hfma2_dispatch_type<GGML_TYPE_Q4_K,   false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+        case GGML_TYPE_Q5_K:   return q_hfma2_dispatch_type<GGML_TYPE_Q5_K,   false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+        case GGML_TYPE_Q6_K:   return q_hfma2_dispatch_type<GGML_TYPE_Q6_K,   true >(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, x_padded);
+        case GGML_TYPE_IQ4_XS: return q_hfma2_dispatch_type<GGML_TYPE_IQ4_XS, false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+        case GGML_TYPE_IQ4_NL: return q_hfma2_dispatch_type<GGML_TYPE_IQ4_NL, false>(ctx, src0, src1, dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+        default:               return false;
     }
 }
 
@@ -2447,7 +2507,8 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
-    const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K);
+    const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
+                       src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS);
     const int k_align = is_k ? 256 : 32;
     if ((ne00 % k_align) != 0 || nb00 != ggml_type_size(src0->type) || nb10 != sizeof(float) ||
             nb0 != sizeof(float) || ne03 != 1 || ne13 != 1 || dst->ne[3] != 1) {
@@ -2456,7 +2517,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     if (!ggml_cuda_is_aligned(src1, 16) || (nb11 % 16) != 0 || (nb12 % 16) != 0) {
         return false;
     }
-    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
             (!ggml_cuda_is_aligned(src0, 4) || (nb01 % 4) != 0 || (nb02 % 4) != 0)) {
         return false;
     }
@@ -2498,7 +2559,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_are_same_stride(gate, src0)) {
             return false;
         }
-        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
                 (!ggml_cuda_is_aligned(gate, 4) || (gate->nb[1] % 4) != 0 || (gate->nb[2] % 4) != 0)) {
             return false;
         }
@@ -2575,12 +2636,14 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     };
 
     switch (src0->type) {
-        case GGML_TYPE_Q8_0: launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, true);  return true;
-        case GGML_TYPE_Q4_0: launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, true);  return true;
-        case GGML_TYPE_Q4_K: launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{}, false); return true;
-        case GGML_TYPE_Q5_K: launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{}, false); return true;
-        case GGML_TYPE_Q6_K: launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}, true);  return true;
-        default:             return false;
+        case GGML_TYPE_Q8_0:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{},   true);  return true;
+        case GGML_TYPE_Q4_0:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{},   true);  return true;
+        case GGML_TYPE_Q4_K:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{},   false); return true;
+        case GGML_TYPE_Q5_K:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{},   false); return true;
+        case GGML_TYPE_Q6_K:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{},   true);  return true;
+        case GGML_TYPE_IQ4_XS: launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{}, false); return true;
+        case GGML_TYPE_IQ4_NL: launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{}, false); return true;
+        default:               return false;
     }
 }
 #else

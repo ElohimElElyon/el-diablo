@@ -1538,23 +1538,28 @@ struct ggml_backend_cuda_context {
         }
     }
 
-    void q8_1_cache_invalidate_tensor(const ggml_tensor * t) {
-        if ((q8_1_cache_buf == nullptr && fp4_x_f16_src_data == nullptr) || t == nullptr || t->data == nullptr) {
+    void fp4_x_f16_cache_invalidate_tensor(const ggml_tensor * t) {
+        if (fp4_x_f16_src_data == nullptr || t == nullptr || t->data == nullptr) {
             return;
         }
         const ggml_tensor * base = t->view_src ? t->view_src : t;
         const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
         const uintptr_t b1 = b0 + ggml_nbytes(base);
-        if (fp4_x_f16_src_data != nullptr) {
-            const uintptr_t a0 = reinterpret_cast<uintptr_t>(fp4_x_f16_src_data);
-            const uintptr_t a1 = a0 + fp4_x_f16_src_nbytes;
-            if (a0 < b1 && b0 < a1) {
-                fp4_x_f16_src_data = nullptr;
-            }
+        const uintptr_t a0 = reinterpret_cast<uintptr_t>(fp4_x_f16_src_data);
+        const uintptr_t a1 = a0 + fp4_x_f16_src_nbytes;
+        if (a0 < b1 && b0 < a1) {
+            fp4_x_f16_src_data = nullptr;
         }
-        if (q8_1_cache_buf == nullptr) {
+    }
+
+    void q8_1_cache_invalidate_tensor(const ggml_tensor * t) {
+        fp4_x_f16_cache_invalidate_tensor(t);
+        if (q8_1_cache_buf == nullptr || t == nullptr || t->data == nullptr) {
             return;
         }
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+        const uintptr_t b1 = b0 + ggml_nbytes(base);
         for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
             if (q8_1_cache[s].src_data != nullptr) {
                 const uintptr_t a0 = reinterpret_cast<uintptr_t>(q8_1_cache[s].src_data);

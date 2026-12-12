@@ -3249,6 +3249,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+
+            if (ids == nullptr && ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                if (ggml_cuda_mul_mat_cublas_glu(*cuda_ctx, up, gate, glu)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
         }
     }
 
