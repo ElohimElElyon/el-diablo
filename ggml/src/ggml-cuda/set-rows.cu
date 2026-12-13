@@ -120,6 +120,99 @@ static void set_rows_cuda_quant(
     }
 }
 
+// Warp-parallel NVFP4 set_rows: 1 warp (32 threads) per block_nvfp4 (4 sub-blocks x 8 lanes, 2 elems/lane).
+template <typename src_t, typename idx_t>
+static __global__ void k_set_rows_nvfp4_warp(
+        const src_t * __restrict__ src0,
+        const idx_t * __restrict__ src1,
+        block_nvfp4 * __restrict__ dst,
+        const int64_t ne_total,
+        const int64_t s01, const int64_t s02, const int64_t s03,
+        const int64_t s10, const int64_t s11, const int64_t s12,
+        const int64_t s1,  const int64_t s2,  const int64_t s3,
+        const uint3 ne00, const uint3 ne01, const uint3 ne02,
+        const uint3 ne11_fd, const uint3 ne12_fd) {
+    const int64_t tid = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
+    const int64_t blk_idx = tid >> 5;
+    if (blk_idx >= ne_total) {
+        return;
+    }
+
+    const int lane = (int) (tid & 31);
+    const int sb   = lane >> 3; // 0..3
+    const int j    = lane & 7;  // 0..7
+
+    const int64_t i_base = blk_idx * QK_NVFP4;
+    uint32_t tmp = (uint32_t) i_base;
+    uint2 div_mod;
+    div_mod           = fast_div_modulo(tmp, ne00);
+    const int64_t i00 = div_mod.y;
+    tmp               = div_mod.x;
+    div_mod           = fast_div_modulo(tmp, ne01);
+    const int64_t i01 = div_mod.y;
+    tmp               = div_mod.x;
+    div_mod           = fast_div_modulo(tmp, ne02);
+    const int64_t i02 = div_mod.y;
+    const int64_t i03 = div_mod.x;
+
+    const int64_t i12 = fastmodulo((uint32_t) i03, ne12_fd);
+    const int64_t i11 = fastmodulo((uint32_t) i02, ne11_fd);
+    const int64_t i10 = i01;
+
+    ggml_cuda_pdl_sync();
+    const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
+
+    const src_t * xb = src0 + i01*s01 + i02*s02 + i03*s03 + i00 + sb * QK_NVFP4_SUB;
+    block_nvfp4 * dst_block = dst + (dst_row*s1 + i02*s2 + i03*s3) / sizeof(block_nvfp4) + i00 / QK_NVFP4;
+
+    const float v0 = ggml_cuda_cast<float>(xb[j]);
+    const float v1 = ggml_cuda_cast<float>(xb[j + QK_NVFP4_SUB / 2]);
+
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+    const uint8_t ue = ggml_cuda_fp32_to_ue4m3(amax / 6.0f);
+    if (j == 0) {
+        dst_block->d[sb] = ue;
+    }
+    const float d     = ggml_cuda_ue4m3_to_fp32(ue);
+    const float inv_s = d > 0.0f ? 0.5f / d : 0.0f;
+
+    const uint8_t x0 = ggml_cuda_float_to_fp4_e2m1(v0, inv_s);
+    const uint8_t x1 = ggml_cuda_float_to_fp4_e2m1(v1, inv_s);
+    dst_block->qs[sb * (QK_NVFP4_SUB / 2) + j] = x0 | (x1 << 4);
+}
+
+template <typename src_t, typename idx_t>
+static void set_rows_cuda_nvfp4(
+        const src_t * src0_d, const idx_t * src1_d, block_nvfp4 * dst_d,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb10, const size_t nb11, const size_t nb12,
+        const size_t nb1, const size_t nb2, const size_t nb3,
+        cudaStream_t stream) {
+    GGML_UNUSED_VARS(ne10, ne13);
+    GGML_ASSERT(ne00 % QK_NVFP4 == 0);
+    const int64_t ne_total = (ne00 * ne01 * ne02 * ne03) / QK_NVFP4;
+    if (ne_total > 0 && ne00 > 0 && ne01 > 0 && ne02 > 0 && ne11 > 0 && ne12 > 0) {
+        constexpr int WARPS_PER_CTA = 4;
+        const int num_blocks = (int) ((ne_total + WARPS_PER_CTA - 1) / WARPS_PER_CTA);
+        const uint3 ne00_fd = init_fastdiv_values((uint32_t) ne00);
+        const uint3 ne01_fd = init_fastdiv_values((uint32_t) ne01);
+        const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
+        const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
+        const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
+        k_set_rows_nvfp4_warp<src_t, idx_t><<<num_blocks, WARPS_PER_CTA * 32, 0, stream>>>(
+            src0_d, src1_d, dst_d, ne_total,
+            nb01 / sizeof(src_t), nb02 / sizeof(src_t), nb03 / sizeof(src_t),
+            nb10 / sizeof(idx_t), nb11 / sizeof(idx_t), nb12 / sizeof(idx_t),
+            nb1, nb2, nb3, ne00_fd, ne01_fd, ne02_fd, ne11_fd, ne12_fd);
+    }
+}
+
 template <typename src_t, typename idx_t, typename dst_t>
 static __global__ void k_set_rows(const src_t * src0_ptr,
                                   const idx_t * src1_ptr,
@@ -338,7 +431,7 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             stream
         );
     } else if (dst->type == GGML_TYPE_NVFP4) {
-        set_rows_cuda_quant<src_t, idx_t, block_nvfp4, QK_NVFP4, quantize_f32_nvfp4_block>(
+        set_rows_cuda_nvfp4<src_t, idx_t>(
             src0_d, src1_d, (block_nvfp4*)dst->data,
             ne00, ne01, ne02, ne03,
             ne10, ne11, ne12, ne13,
