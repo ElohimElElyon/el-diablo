@@ -96,7 +96,7 @@ static __global__ void flash_attn_ext_vec(
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
     constexpr vec_dot_KQ_t vec_dot_KQ = get_vec_dot_KQ<type_K, D, nthreads_KQ>();
-    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3;
+    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3 && type_K != GGML_TYPE_NVFP4;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, half,  V_rows_per_thread>();
 #else
@@ -204,7 +204,7 @@ static __global__ void flash_attn_ext_vec(
         }
 
         __syncthreads();
-    } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
+    } else if constexpr (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) {
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             const float * Q_j = (const float *) (Q + j*s01);
@@ -624,7 +624,7 @@ static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_q8_0_multi(
 template<int D, int ncols1, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1>
 __launch_bounds__(
     ggml_cuda_fattn_vec_get_nthreads_device(),
-    (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3) ? 2 : 1)
+    ((type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3) || type_V == GGML_TYPE_NVFP4) ? 2 : 1)
 static __global__ void flash_attn_ext_vec_hfma2(
         const float2 * Q_ptr_f2,
         const char   * K_ptr,
@@ -694,26 +694,30 @@ static __global__ void flash_attn_ext_vec_hfma2(
     constexpr int nthreads_V_q  = (D/4 < 32 ? D/4 : 32);
 
     constexpr bool fast_f8_kv   = (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3);
+    constexpr bool fast_fp4_k   = (type_K == GGML_TYPE_NVFP4);
+    constexpr bool fast_fp4_v   = (type_V == GGML_TYPE_NVFP4);
+    constexpr bool fast_f8_k    = (type_K == GGML_TYPE_F8_E4M3 && (fast_f8_kv || fast_fp4_v));
+    constexpr bool fast_hfma2_kv = fast_f8_kv || fast_fp4_v;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr bool fp16_vec_acc = true;
 #else
-    constexpr bool fp16_vec_acc = fast_f8_kv;
+    constexpr bool fp16_vec_acc = fast_hfma2_kv;
 #endif
 
     constexpr int nthreads        = ggml_cuda_fattn_vec_get_nthreads_device();
     constexpr int nthreads_f8_16B = (D / 16 < 8) ? (D / 16) : 8;
-    constexpr int nthreads_KQ     = fast_f8_kv ? nthreads_f8_16B : ((type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_KQ_q);
-    constexpr int nthreads_V      = fast_f8_kv ? nthreads_f8_16B : ((type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_V_q);
+    constexpr int nthreads_KQ     = fast_hfma2_kv ? nthreads_f8_16B : ((type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_KQ_q);
+    constexpr int nthreads_V      = fast_hfma2_kv ? nthreads_f8_16B : ((type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 128 / cpy_nb : nthreads_V_q);
 
     static_assert(WARP_SIZE % nthreads_KQ == 0, "bad nthreads_K");
     static_assert(WARP_SIZE % nthreads_V  == 0, "bad nthreads_V");
 
-    constexpr int V_rows_per_thread = fast_f8_kv ? 16 : ((type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 2*cpy_ne : 4);
+    constexpr int V_rows_per_thread = fast_hfma2_kv ? 16 : ((type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16) ? 2*cpy_ne : 4);
     constexpr int V_cols_per_iter   = WARP_SIZE / nthreads_V;
 
     constexpr vec_dot_KQ_t vec_dot_KQ = fast_f8_kv ? vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads_KQ, true> : get_vec_dot_KQ<type_K, D, nthreads_KQ>();
-    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3;
-    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, std::conditional_t<fp16_vec_acc, half, float>, fast_f8_kv ? 8 : V_rows_per_thread>();
+    constexpr bool Q_q8_1 = type_K != GGML_TYPE_F16 && type_K != GGML_TYPE_BF16 && type_K != GGML_TYPE_F8_E4M3 && type_K != GGML_TYPE_NVFP4;
+    constexpr dequantize_V_t dequantize_V = get_dequantize_V<type_V, std::conditional_t<fp16_vec_acc, half, float>, fast_hfma2_kv ? 8 : V_rows_per_thread>();
 
     const int col_Q_0 = blockIdx.x * ncols1;
 
@@ -794,9 +798,9 @@ static __global__ void flash_attn_ext_vec_hfma2(
             }
         }
         __syncthreads();
-    } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
-        const float q_scale = fast_f8_kv ? (scale * 64.0f) : scale;
-        if constexpr (fast_f8_kv && (D % (nthreads_KQ * 16) == 0)) {
+    } else if constexpr (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) {
+        const float q_scale = fast_f8_k ? (scale * 64.0f) : ((fast_fp4_k && fast_hfma2_kv) ? (scale * 256.0f) : scale);
+        if constexpr ((fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) && (D % (nthreads_KQ * 16) == 0)) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 const float * Q_j = (const float *) (Q + (j % ncols2)*nb02 + (j / ncols2)*nb01);
@@ -814,14 +818,25 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         ggml_cuda_memcpy_1<sizeof(f3)>(&f3, Q_j + i + 12);
                     }
                     const int base = i0 / (2 * nthreads_KQ);
-                    Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.z*q_scale);
-                    Q_reg[j][base + 1] = make_half2(f0.y*q_scale, f0.w*q_scale);
-                    Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.z*q_scale);
-                    Q_reg[j][base + 3] = make_half2(f1.y*q_scale, f1.w*q_scale);
-                    Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.z*q_scale);
-                    Q_reg[j][base + 5] = make_half2(f2.y*q_scale, f2.w*q_scale);
-                    Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.z*q_scale);
-                    Q_reg[j][base + 7] = make_half2(f3.y*q_scale, f3.w*q_scale);
+                    if constexpr (fast_f8_k) {
+                        Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.z*q_scale);
+                        Q_reg[j][base + 1] = make_half2(f0.y*q_scale, f0.w*q_scale);
+                        Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.z*q_scale);
+                        Q_reg[j][base + 3] = make_half2(f1.y*q_scale, f1.w*q_scale);
+                        Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.z*q_scale);
+                        Q_reg[j][base + 5] = make_half2(f2.y*q_scale, f2.w*q_scale);
+                        Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.z*q_scale);
+                        Q_reg[j][base + 7] = make_half2(f3.y*q_scale, f3.w*q_scale);
+                    } else {
+                        Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.y*q_scale);
+                        Q_reg[j][base + 1] = make_half2(f0.z*q_scale, f0.w*q_scale);
+                        Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.y*q_scale);
+                        Q_reg[j][base + 3] = make_half2(f1.z*q_scale, f1.w*q_scale);
+                        Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.y*q_scale);
+                        Q_reg[j][base + 5] = make_half2(f2.z*q_scale, f2.w*q_scale);
+                        Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.y*q_scale);
+                        Q_reg[j][base + 7] = make_half2(f3.z*q_scale, f3.w*q_scale);
+                    }
                 }
 #pragma unroll
                 for (int k = 0; k < (D/2)/nthreads_KQ; ++k) {
@@ -831,7 +846,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
                     memcpy(&Q_reg[j][k], &q_bits, sizeof(q_bits));
                 }
             }
-        } else if constexpr (fast_f8_kv && (D % (nthreads_KQ * 8) == 0)) {
+        } else if constexpr (fast_f8_k && (D % (nthreads_KQ * 8) == 0)) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 const float * Q_j = (const float *) (Q + (j % ncols2)*nb02 + (j / ncols2)*nb01);
@@ -917,9 +932,13 @@ static __global__ void flash_attn_ext_vec_hfma2(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0, K_cur += nb11_u32) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
 
-            if constexpr (fast_f8_kv) {
+            if constexpr (fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) {
                 float sums[ncols];
-                vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                if constexpr (fast_f8_k) {
+                    vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                } else {
+                    vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                }
                 const float mask_val = (ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
@@ -1032,6 +1051,28 @@ static __global__ void flash_attn_ext_vec_hfma2(
 #pragma unroll
                             for (int j = 0; j < ncols; ++j) {
                                 VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] = __hfma2(tmp[i_VKQ_1], KQ_k[j], VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1]);
+                            }
+                        }
+                    }
+                } else if constexpr (fast_fp4_v) {
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*8) {
+                        const int i_V = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*16;
+                        const int ib  = i_V / QK_NVFP4;
+                        const int sub = (i_V / QK_NVFP4_SUB) & 3;
+                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_cur + ib;
+                        uint2 u2;
+                        ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, V_blk->qs + sub*(QK_NVFP4_SUB / 2));
+                        const half2 d2 = __float2half2_rn(no_fp4_ue4m3_to_float(V_blk->d[sub]));
+                        half2 tmp[8];
+                        no_fp4_e2m1x8_to_half2x4(u2.x, tmp[0], tmp[1], tmp[4], tmp[5]);
+                        no_fp4_e2m1x8_to_half2x4(u2.y, tmp[2], tmp[3], tmp[6], tmp[7]);
+#pragma unroll
+                        for (int j = 0; j < ncols; ++j) {
+                            const half2 kd = __hmul2(KQ_k[j], d2);
+#pragma unroll
+                            for (int i_VKQ_1 = 0; i_VKQ_1 < 8; ++i_VKQ_1) {
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] = __hfma2(tmp[i_VKQ_1], kd, VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1]);
                             }
                         }
                     }
@@ -1177,6 +1218,14 @@ static __global__ void flash_attn_ext_vec_hfma2(
                     ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 0, out0);
                     ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 4, out1);
                 }
+            } else if constexpr (fast_fp4_v) {
+#pragma unroll
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*8) {
+                    const int i_VKQ = i_VKQ_0 + (threadIdx.x % nthreads_V)*8;
+                    const int rb = i_VKQ_0 / nthreads_V;
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 0, &VKQ[j_VKQ][rb + 0]);
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 4, &VKQ[j_VKQ][rb + 4]);
+                }
             } else {
 #pragma unroll
                 for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
@@ -1282,8 +1331,9 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     const int  cc     = ggml_cuda_info().devices[id].cc;
     const int  nsm    = ggml_cuda_info().devices[id].nsm;
     const bool has_tc = ggml_cuda_info().devices[id].has_tensor_cores;
-    constexpr bool f8_kv = (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3);
-    constexpr bool q8_kv = (type_K == GGML_TYPE_Q8_0    && type_V == GGML_TYPE_Q8_0);
+    constexpr bool f8_kv   = (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3);
+    constexpr bool fast_kv = f8_kv || (type_V == GGML_TYPE_NVFP4);
+    constexpr bool q8_kv   = (type_K == GGML_TYPE_Q8_0    && type_V == GGML_TYPE_Q8_0);
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
     float max_bias = 0.0f;
@@ -1295,10 +1345,13 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     const bool can_gqa_q8 = q8_kv && can_gqa && (gqa_ratio % 2 == 0) &&
         q8_gqa_blocks >= int64_t(nv_thresh::fa_q8_gqa_min_blk_per_sm) * nsm;
     const bool use_hfma2_chip = nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc);
+    const bool f8_k_aligned = (type_K != GGML_TYPE_F8_E4M3) ||
+        (dst->src[1]->nb[1] % 16 == 0 && reinterpret_cast<uintptr_t>(dst->src[1]->data) % 16 == 0);
     if (nv_opt_fa() && use_hfma2_chip &&
             !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
-            (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2]))) {
-        const bool can_gqa_f8 = f8_kv && can_gqa;
+            (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2])) &&
+            (!fast_kv || f8_k_aligned)) {
+        const bool can_gqa_f8 = fast_kv && can_gqa;
         auto dispatch_hfma2_n1 = [&](auto ncols2_tag) {
             constexpr int ncols2 = decltype(ncols2_tag)::value;
             if (logit_softcap == 0.0f) ggml_cuda_flash_attn_ext_vec_case_impl_hfma2<D, 1, type_K, type_V, false, ncols2>(ctx, dst);
@@ -1362,6 +1415,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F8_E4M3); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_NVFP4); \
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)

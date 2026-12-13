@@ -455,6 +455,55 @@ static void dequantize_row_nvfp4_cuda(
     const int nb = k / QK_NVFP4;
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
+
+template <typename dst_t>
+static __global__ void dequantize_block_nvfp4_nc(
+        const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int64_t ne0203, const uint3 ne02,
+        const int64_t s01, const int64_t s02, const int64_t s03) {
+    const int64_t i_pair = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i_pair >= ne00 / 2) {
+        return;
+    }
+
+    const int64_t ib_in_row = i_pair / (QK_NVFP4 / 2);
+    const int     inb_pair  = (int) (i_pair % (QK_NVFP4 / 2));
+    const int     sub       = inb_pair / (QK_NVFP4_SUB / 2);
+    const int     j         = inb_pair % (QK_NVFP4_SUB / 2);
+    const int64_t y_in_row  = ib_in_row * QK_NVFP4 + sub * QK_NVFP4_SUB + j;
+
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+    for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t) i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const block_nvfp4 & xb = x[i03*s03 + i02*s02 + i01*s01 + ib_in_row];
+            const float d = ggml_cuda_ue4m3_to_fp32(xb.d[sub]);
+            const uint8_t q = xb.qs[inb_pair];
+
+            const int64_t y0 = (i0203*ne01 + i01)*ne00 + y_in_row;
+            y[y0]                    = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q & 0x0F]);
+            y[y0 + QK_NVFP4_SUB / 2] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q >> 4]);
+        }
+    }
+}
+
+template <typename dst_t>
+static void dequantize_block_nvfp4_nc_cuda(
+        const void * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
+        const int64_t s01, const int64_t s02, const int64_t s03, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK_NVFP4 == 0);
+    const int64_t num_blocks = (ne00 / 2 + CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / CUDA_DEQUANTIZE_BLOCK_SIZE;
+    const dim3 block_dims(CUDA_DEQUANTIZE_BLOCK_SIZE, 1, 1);
+    const dim3 block_nums((unsigned) num_blocks, (unsigned) std::min<int64_t>(ne01, 65535), (unsigned) std::min<int64_t>(ne02*ne03, 65535));
+    const uint3 ne02_fd = init_fastdiv_values((uint32_t) ne02);
+    dequantize_block_nvfp4_nc<<<block_nums, block_dims, 0, stream>>>(
+        vx, y, ne00, ne01, ne02*ne03, ne02_fd, s01, s02, s03);
+}
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
         const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
@@ -736,6 +785,8 @@ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_block_nvfp4_nc_cuda<half>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16>;
         default:
@@ -763,6 +814,8 @@ to_bf16_nc_cuda_t ggml_get_to_bf16_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_block_nvfp4_nc_cuda<nv_bfloat16>;
         case GGML_TYPE_F16:
             return convert_unary_cuda<half, nv_bfloat16>;
         default:
@@ -790,6 +843,8 @@ to_fp32_nc_cuda_t ggml_get_to_fp32_nc_cuda(ggml_type type) {
             return dequantize_block_cuda<QK8_0, QR8_0, dequantize_q8_0>;
         case GGML_TYPE_F8_E4M3:
             return convert_unary_cuda<ggml_fp8_e4m3_t>;
+        case GGML_TYPE_NVFP4:
+            return dequantize_block_nvfp4_nc_cuda<float>;
         case GGML_TYPE_BF16:
             return convert_unary_cuda<nv_bfloat16, float>;
         default:

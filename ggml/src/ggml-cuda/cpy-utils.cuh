@@ -207,8 +207,54 @@ static __device__ void cpy_blck_f32_q8_0(const char * cxi, char * cdsti) {
     quantize_f32_q8_0_block((const float *)cxi, (block_q8_0 *)cdsti);
 }
 
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+#pragma unroll
+    for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; ++s) {
+        const float * xb = x + s * QK_NVFP4_SUB;
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xb[j]));
+        }
+
+        const uint8_t ue = ggml_cuda_fp32_to_ue4m3(amax / 6.0f);
+        y->d[s] = ue;
+        // ggml_cuda_ue4m3_to_fp32 returns 0.5 * raw_scale; float_to_fp4_e2m1 expects 1 / raw_scale.
+        const float d = ggml_cuda_ue4m3_to_fp32(ue);
+        const float inv_s = d > 0.0f ? 0.5f / d : 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            const uint8_t x0 = ggml_cuda_float_to_fp4_e2m1(xb[j], inv_s);
+            const uint8_t x1 = ggml_cuda_float_to_fp4_e2m1(xb[j + QK_NVFP4_SUB / 2], inv_s);
+            y->qs[s * (QK_NVFP4_SUB / 2) + j] = x0 | (x1 << 4);
+        }
+    }
+}
+
 static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_nvfp4(const char * cxi, char * cdsti) {
+    quantize_f32_nvfp4_block((const float *)cxi, (block_nvfp4 *)cdsti);
+}
+
+static __device__ void cpy_blck_nvfp4_f32(const char * cxi, char * cdsti) {
+    const block_nvfp4 * x = (const block_nvfp4 *) cxi;
+    float * dst = (float *) cdsti;
+
+#pragma unroll
+    for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; ++s) {
+        const float d = ggml_cuda_ue4m3_to_fp32(x->d[s]);
+        float * yb = dst + s * QK_NVFP4_SUB;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+            const uint8_t q = x->qs[s * (QK_NVFP4_SUB / 2) + j];
+            yb[j]                    = d * kvalues_mxfp4[q & 0x0F];
+            yb[j + QK_NVFP4_SUB / 2] = d * kvalues_mxfp4[q >> 4];
+        }
+    }
 }
 
 template<typename src_t, typename dst_t>

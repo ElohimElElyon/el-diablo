@@ -3,6 +3,7 @@
 
 #include "nv130-fattn-gemm.cuh"
 #include "fattn-common.cuh"
+#include "no_fp4.cuh"
 #include "no_fp8.cuh"
 
 #include <algorithm>
@@ -37,8 +38,8 @@ bool ggml_cuda_fattn_gemm_can_use(int device, const ggml_tensor * dst) {
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if ((K->type != GGML_TYPE_F8_E4M3 && K->type != GGML_TYPE_F16) ||
-        (V->type != GGML_TYPE_F8_E4M3 && V->type != GGML_TYPE_F16)) {
+    if ((K->type != GGML_TYPE_F8_E4M3 && K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_NVFP4) ||
+        (V->type != GGML_TYPE_F8_E4M3 && V->type != GGML_TYPE_F16 && V->type != GGML_TYPE_NVFP4)) {
         return false;
     }
     // Prefill-only: small NQ and short KV stay on fattn-tile / fattn-vec.
@@ -48,6 +49,10 @@ bool ggml_cuda_fattn_gemm_can_use(int device, const ggml_tensor * dst) {
         return false;
     }
     if (Q->ne[2] % K->ne[2] != 0 || Q->ne[0] % 16 != 0 || V->ne[0] % 16 != 0) {
+        return false;
+    }
+    if ((K->type == GGML_TYPE_NVFP4 && Q->ne[0] % QK_NVFP4 != 0) ||
+        (V->type == GGML_TYPE_NVFP4 && V->ne[0] % QK_NVFP4 != 0)) {
         return false;
     }
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1)) {
@@ -124,6 +129,48 @@ static __global__ void nv130_fa_gather_kv_chunk(
         const uint4 v = *reinterpret_cast<const uint4 *>(KV_src + (k0 + r) * nb1 + kh * nb2 + c8 * 16);
         *reinterpret_cast<uint4 *>(KV_dst + (kh * chunk_len + r) * (D / 2) + c8 * 4) = v;
     }
+}
+
+static __global__ void nv130_fa_gather_kv_chunk_nvfp4(
+    const char * __restrict__ KV_src,
+    half2      * __restrict__ KV_dst,
+    int64_t D, int64_t k0, int64_t chunk_len, int64_t n_kv_h,
+    int64_t nb1, int64_t nb2
+) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t kh  = blockIdx.z;
+    if (kh >= n_kv_h) {
+        return;
+    }
+    const int64_t subs_per_row = D / QK_NVFP4_SUB;
+    const int64_t n_sub        = chunk_len * subs_per_row;
+    if (idx >= n_sub) {
+        return;
+    }
+    const int64_t r        = idx / subs_per_row;
+    const int64_t s_in_row = idx % subs_per_row;
+    const int64_t ib       = s_in_row / (QK_NVFP4 / QK_NVFP4_SUB);
+    const int     sub      = (int) (s_in_row % (QK_NVFP4 / QK_NVFP4_SUB));
+
+    const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(KV_src + (k0 + r) * nb1 + kh * nb2) + ib;
+    const half2 d2 = __float2half2_rn(no_fp4_ue4m3_to_float(blk->d[sub]));
+
+    uint2 u2;
+    // block_nvfp4 is 36 bytes (4-byte aligned), so qs + sub*8 is only 4-byte aligned.
+    ggml_cuda_memcpy_1<sizeof(u2), 4>(&u2, blk->qs + sub * (QK_NVFP4_SUB / 2));
+
+    __align__(16) half2 lo[4], hi[4];
+    no_fp4_e2m1x8_to_half2x4(u2.x, lo[0], lo[1], hi[0], hi[1]);
+    no_fp4_e2m1x8_to_half2x4(u2.y, lo[2], lo[3], hi[2], hi[3]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        lo[j] = __hmul2(lo[j], d2);
+        hi[j] = __hmul2(hi[j], d2);
+    }
+
+    half2 * out = KV_dst + (kh * chunk_len + r) * (D / 2) + s_in_row * 8;
+    *reinterpret_cast<uint4 *>(out + 0) = *reinterpret_cast<const uint4 *>(lo);
+    *reinterpret_cast<uint4 *>(out + 4) = *reinterpret_cast<const uint4 *>(hi);
 }
 
 // In-place coalesced online softmax over S[chunk_len, total_cols] (col-major, chunk_len contiguous).
@@ -319,8 +366,10 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     float scale = 1.0f;
     memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
 
-    const bool k_is_f8 = (K->type == GGML_TYPE_F8_E4M3);
-    const bool v_is_f8 = (V->type == GGML_TYPE_F8_E4M3);
+    const bool k_is_f8    = (K->type == GGML_TYPE_F8_E4M3);
+    const bool v_is_f8    = (V->type == GGML_TYPE_F8_E4M3);
+    const bool k_is_nvfp4 = (K->type == GGML_TYPE_NVFP4);
+    const bool v_is_nvfp4 = (V->type == GGML_TYPE_NVFP4);
     // Keep scratch <= ~64 MiB regardless of layer vs tensor/hybrid head count.
     int64_t chunk = 2048;
     while (chunk > 512 && (size_t(total_cols) * size_t(chunk) * sizeof(half) > (64ull << 20))) {
@@ -369,6 +418,10 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 dim3 g((unsigned)((clen * DKQ / 16 + 255) / 256), 1, (unsigned) n_kv_h);
                 nv130_fa_gather_kv_chunk<true><<<g, 256, 0, stream>>>(
                     K_seq, (half2 *) K_c.ptr, DKQ, k0, clen, n_kv_h, K->nb[1], K->nb[2]);
+            } else if (k_is_nvfp4) {
+                dim3 g((unsigned)((clen * (DKQ / QK_NVFP4_SUB) + 255) / 256), 1, (unsigned) n_kv_h);
+                nv130_fa_gather_kv_chunk_nvfp4<<<g, 256, 0, stream>>>(
+                    K_seq, (half2 *) K_c.ptr, DKQ, k0, clen, n_kv_h, K->nb[1], K->nb[2]);
             } else {
                 dim3 g((unsigned)((clen * DKQ / 8 + 255) / 256), 1, (unsigned) n_kv_h);
                 nv130_fa_gather_kv_chunk<false><<<g, 256, 0, stream>>>(
@@ -394,6 +447,10 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
             if (v_is_f8) {
                 dim3 g((unsigned)((clen * DV / 16 + 255) / 256), 1, (unsigned) n_kv_h);
                 nv130_fa_gather_kv_chunk<true><<<g, 256, 0, stream>>>(
+                    V_seq, (half2 *) V_c.ptr, DV, k0, clen, n_kv_h, V->nb[1], V->nb[2]);
+            } else if (v_is_nvfp4) {
+                dim3 g((unsigned)((clen * (DV / QK_NVFP4_SUB) + 255) / 256), 1, (unsigned) n_kv_h);
+                nv130_fa_gather_kv_chunk_nvfp4<<<g, 256, 0, stream>>>(
                     V_seq, (half2 *) V_c.ptr, DV, k0, clen, n_kv_h, V->nb[1], V->nb[2]);
             } else {
                 dim3 g((unsigned)((clen * DV / 8 + 255) / 256), 1, (unsigned) n_kv_h);

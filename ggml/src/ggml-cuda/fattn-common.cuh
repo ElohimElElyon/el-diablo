@@ -4,6 +4,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "no_fp4.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>
@@ -538,6 +539,94 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+template <int D, int nthreads, int ncols>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2(
+    const char * GGML_CUDA_RESTRICT K_c, const half2 (&Q_reg)[ncols][(D/2)/nthreads], float (&sums)[ncols]) {
+#if (NV130 || NV168) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static_assert(D % (nthreads * 16) == 0, "bad D");
+    const block_nvfp4 * K_nvfp4 = (const block_nvfp4 *) K_c;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        sums[j] = 0.0f;
+    }
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 16) {
+        const int k_KQ = k_KQ_0 + (threadIdx.x % nthreads) * 16;
+        const int ib   = k_KQ / QK_NVFP4;
+        const int sub  = (k_KQ / QK_NVFP4_SUB) & 3;
+
+        uint2 u2;
+        // block_nvfp4 is 36 bytes (4-byte aligned).
+        ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, K_nvfp4[ib].qs + sub * (QK_NVFP4_SUB / 2));
+
+        half2 w0, w1, w2, w3, w4, w5, w6, w7;
+        no_fp4_e2m1x8_to_half2x4_raw(u2.x, w0, w1, w4, w5);
+        no_fp4_e2m1x8_to_half2x4_raw(u2.y, w2, w3, w6, w7);
+
+        // Q_reg is pre-scaled by scale * 2^8; w_raw is * 2^-14 -> multiply sub-block sum by d * 2^6.
+        const float d = no_fp4_ue4m3_to_float(K_nvfp4[ib].d[sub]) * 64.0f;
+        const int q_off = k_KQ_0 / (2 * nthreads);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            half2 acc0 = __hfma2(w0, Q_reg[j][q_off + 0], make_half2(0.0f, 0.0f));
+            half2 acc1 = __hfma2(w1, Q_reg[j][q_off + 1], make_half2(0.0f, 0.0f));
+            acc0 = __hfma2(w2, Q_reg[j][q_off + 2], acc0);
+            acc1 = __hfma2(w3, Q_reg[j][q_off + 3], acc1);
+            acc0 = __hfma2(w4, Q_reg[j][q_off + 4], acc0);
+            acc1 = __hfma2(w5, Q_reg[j][q_off + 5], acc1);
+            acc0 = __hfma2(w6, Q_reg[j][q_off + 6], acc0);
+            acc1 = __hfma2(w7, Q_reg[j][q_off + 7], acc1);
+            const half2 s = __hadd2(acc0, acc1);
+            sums[j] += (__low2float(s) + __high2float(s)) * d;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(K_c, Q_reg, sums);
+#endif
+}
+
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+    const block_nvfp4 * K_nvfp4 = (const block_nvfp4 *) K_c;
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
+        const int k_KQ  = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads)*4;
+        const int ib    = k_KQ / QK_NVFP4;
+        const int inb   = k_KQ % QK_NVFP4;
+        const int sub   = inb  / QK_NVFP4_SUB;
+        const int ins   = inb  % QK_NVFP4_SUB;
+        const int j0    = ins  % (QK_NVFP4_SUB / 2);
+        const int shift = (ins / (QK_NVFP4_SUB / 2)) * 4;
+
+        uint32_t q4;
+        ggml_cuda_memcpy_1<sizeof(q4)>(&q4, K_nvfp4[ib].qs + sub*(QK_NVFP4_SUB / 2) + j0);
+        q4 >>= shift;
+
+        const float d  = ggml_cuda_ue4m3_to_fp32(K_nvfp4[ib].d[sub]);
+        const float k0 = kvalues_mxfp4[(q4 >>  0) & 0x0F];
+        const float k1 = kvalues_mxfp4[(q4 >>  8) & 0x0F];
+        const float k2 = kvalues_mxfp4[(q4 >> 16) & 0x0F];
+        const float k3 = kvalues_mxfp4[(q4 >> 24) & 0x0F];
+
+#ifdef V_DOT2_F32_F16_AVAILABLE
+        const half * qh = (const half *) Q_v + k_KQ_0/nthreads;
+        sum += d * (k0 * __half2float(qh[0]) + k1 * __half2float(qh[1]) +
+                    k2 * __half2float(qh[2]) + k3 * __half2float(qh[3]));
+#else
+        const float * qf = (const float *) Q_v + k_KQ_0/nthreads;
+        sum += d * (k0 * qf[0] + k1 * qf[1] + k2 * qf[2] + k3 * qf[3]);
+#endif // V_DOT2_F32_F16_AVAILABLE
+    }
+
+    return sum;
+}
+
 template <typename Tds, int ni>
 static __device__ __forceinline__ void quantize_q8_1_to_shared(
     const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
@@ -937,6 +1026,42 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    static_assert(ne == 2 || ne == 4 || ne == 8, "bad ne");
+    static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>, "unsupported type");
+    const block_nvfp4 * x = (const block_nvfp4 *) vx;
+
+    const int64_t ib    = i0 / QK_NVFP4;
+    const int     inb   = i0 % QK_NVFP4;
+    const int     sub   = inb / QK_NVFP4_SUB;
+    const int     ins   = inb % QK_NVFP4_SUB;
+    const int     j0    = ins % (QK_NVFP4_SUB / 2);
+    const int     shift = (ins / (QK_NVFP4_SUB / 2)) * 4;
+
+    uint8_t qs[ne];
+    ggml_cuda_memcpy_1<ne>(qs, x[ib].qs + sub * (QK_NVFP4_SUB / 2) + j0);
+    const float d = ggml_cuda_ue4m3_to_fp32(x[ib].d[sub]);
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+#pragma unroll
+        for (int l = 0; l < ne; l += 2) {
+            const float v0 = d * kvalues_mxfp4[(qs[l + 0] >> shift) & 0x0F];
+            const float v1 = d * kvalues_mxfp4[(qs[l + 1] >> shift) & 0x0F];
+            ((half2 *) dst)[l / 2] = make_half2(v0, v1);
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * kvalues_mxfp4[(qs[l] >> shift) & 0x0F];
+        }
+    }
+}
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>
@@ -1202,6 +1327,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads, false>;
+    } else if constexpr (type_K == GGML_TYPE_NVFP4) {
+        return vec_dot_fattn_vec_KQ_nvfp4<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -1226,6 +1353,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_NVFP4) {
+        return dequantize_V_nvfp4<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

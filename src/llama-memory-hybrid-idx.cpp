@@ -65,8 +65,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
-        const ggml_type idx_type_k = (type_k == GGML_TYPE_F8_E4M3) ? GGML_TYPE_F16 : type_k;
-        const ggml_type idx_type_v = (type_v == GGML_TYPE_F8_E4M3) ? GGML_TYPE_F16 : type_v;
+        const ggml_type idx_type_k = (type_k == GGML_TYPE_F8_E4M3 || type_k == GGML_TYPE_NVFP4) ? GGML_TYPE_F16 : type_k;
+        const ggml_type idx_type_v = (type_v == GGML_TYPE_F8_E4M3 || type_v == GGML_TYPE_NVFP4) ? GGML_TYPE_F16 : type_v;
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, idx_type_k, idx_type_v, v_trans, offload, unified,
