@@ -44,6 +44,7 @@
 - `[Done]` `41_f68b555` `dflash2` skip anchor row in drafter `lm_head` (single block): `27B NVFP4` `DFlash2 Q8_0 n=3` `58.0-58.4 -> 58.6-58.7 t/s` (`+0.7%`)
 - `[Done]` `42_88fab32` `NV130` auto `CUDA_SCALE_LAUNCH_QUEUES=4x` in `ggml_cuda_init()`: removes `~318 ms/ubatch` 1024-queue host stall in `-sm layer`; `2xP100 -sm layer pp2048` `27B UD-Q4_K_XL 290.0 -> 336.0 t/s` (`+15.8%`), `27B NVFP4 295.9 -> 363.7 t/s` (`+22.9%`)
 - `[Done]` `43_44fe4b8` `NV130` `cuBLAS` wave-aware `ALGO` + `src1` `F16` cache + fused `FP16 GLU` + `IQ4_XS`/`IQ4_NL` `HFMA2` `N=9..96` (`max_batch=96`, non-contig `BF16`/quant view fix): `2xP100 27B UD-Q4_K_XL` `pp32 118.9 -> 202.8` (`+70.5%`), `pp64 183.9 -> 244.5` (`+32.9%`), `pp128 +5.9%`, `pp256 +4.6%`, `pp2048 -ub 2048 441.5 -> 446.9 t/s` (`+1.2%`), `tg128` flat (`35.9 t/s`); `27B NVFP4` flat (`-0.3..-0.6%`)
+- `[Done]` `44_dfcd7e5` hybrid TP+PP device grouping (`-dev CUDA0+CUDA1,CUDA2` under `-sm layer`, `device_group_sizes` C API, trailing `PARTIAL` AllReduce & `buffer_get_tensor` fix in `ggml-backend-meta`, pointer-stable per-stage split-state userdata): `2xP100+P104` vs 3-GPU `-sm layer` (`q8_0` KV): `Qwen4-35B UD-Q4_K_M` `790.2/55.1 -> 1145.9/59.7 t/s` (`+45.0% PP / +8.4% TG`), `27B UD-Q4_K_XL` `206.8/17.1 -> 321.0/22.9` (`+55.2% / +34.2%`), `27B NVFP4` `228.0/21.9 -> 353.5/28.1` (`+55.1% / +28.6%`)
 
 ## Queue
 - `NV130`/`NV134`: clean-room per-expert VRAM cache + GPU/CPU overlap for spillover MoE models (`Qwen4 Q8_0/FP8`, `Flash-Next`, `P104` `Qwen4`)

@@ -24,6 +24,16 @@ Best verified combo per concurrency (`1-slot` vs `2-slot` aggregate tok/s, `-np 
 | `Qwen4-35B-A3B` | `Q8_0` `-ncmoe 10` | `53.4 t/s` | **`72.0 t/s`** (`MTP 2`) | **`93.4 t/s`** (`MTP 2`) |
 | `Qwen4-35B-A3B` | `F8_E4M3` `-ncmoe 10` | `36.6 t/s` | **`45.8 t/s`** (`MTP 2`) | **`58.2 t/s`** (`MTP 2`) |
 
+### Hybrid TP+PP (`2x P100 + P104-100`, 40 GB VRAM)
+
+`llama-bench` (`-p 512 -n 128 -fa 1 -ctk q8_0 -ctv q8_0`, 100% VRAM): grouping the fast P2P `2x P100` pair into a TP stage (`CUDA0+CUDA1`) and pipelining spillover layers onto `P104-100` (`CUDA2`) vs flat 3-GPU `-sm layer` and 2-GPU `-sm tensor` (`PP512 / TG128` tok/s):
+
+| Model | Quant | `3-GPU -sm layer` (`CUDA0,CUDA1,CUDA2`) | **`3-GPU Hybrid TP+PP`** (`CUDA0+CUDA1,CUDA2`) | `2-GPU -sm tensor` (`CUDA0,CUDA1`) | Hybrid vs 3-GPU Layer |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Qwen4-35B-A3B` (`32.8 GiB`) | `UD-Q4_K_M` | `790.2 / 55.1` | **`1145.9 / 59.7`** | OOM (`> 32 GB`) | **`+45.0% / +8.4%`** |
+| `Qwen3.8-27B` (`16.4 GiB`) | `UD-Q4_K_XL` | `206.8 / 17.1` | **`321.0 / 22.9`** | **`402.8 / 35.0`** | **`+55.2% / +34.2%`** |
+| `Qwen3.8-27B` (`17.9 GiB`) | `NVFP4` | `228.0 / 21.9` | **`353.5 / 28.1`** | **`432.0 / 42.5`** | **`+55.1% / +28.6%`** |
+
 ---
 
 Synthetic `llama-bench` (`no MTP`): cells show `PP512 / TG128` in tok/s. Lower `PPL` (`wikitext-2`) is better.
