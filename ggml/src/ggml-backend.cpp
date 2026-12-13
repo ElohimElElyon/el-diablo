@@ -2450,7 +2450,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
-        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL;
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

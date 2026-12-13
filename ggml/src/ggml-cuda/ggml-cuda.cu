@@ -3484,6 +3484,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     cuda_ctx->q8_1_cache_invalidate_tensor(tensor);
+    ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
     ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size, cuda_ctx->device, cuda_ctx->stream());
 }
