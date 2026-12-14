@@ -327,7 +327,11 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
     const bool f8_set_rows = (set_rows->type == GGML_TYPE_F8_E4M3) &&
         nv_opt_fa() && rope->type == GGML_TYPE_F32 && rope->src[0]->type == GGML_TYPE_F32;
-    if (!f8_set_rows && set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
+    const int rope_n_offs = ((const int32_t *) rope->op_params)[15];
+    const bool nvfp4_set_rows = (set_rows->type == GGML_TYPE_NVFP4) &&
+        nv_opt_fa() && rope->type == GGML_TYPE_F32 && rope->src[0]->type == GGML_TYPE_F32 &&
+        rope_n_offs == 0 && (rope->ne[0] % QK_NVFP4 == 0) && rope->ne[0] <= 1024;
+    if (!f8_set_rows && !nvfp4_set_rows && set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
         return false;
     }
 

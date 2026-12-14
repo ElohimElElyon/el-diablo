@@ -326,8 +326,7 @@
     - `Flash-Next 118B-A3B` (`3-GPU -dev CUDA2,CUDA0+CUDA1 -sm layer -ts 5,26`, `MTP n=3`): `pp 76.1 -> 78.6 (+3.3%)`, **`tg 45.7 -> 47.6 t/s (+4.2%)`**.
     - `P104 Qwen4-Q5 MTP n=4` (`q8_0` KV, `--moe-cache-mib 1900`): **`tg 37.2-37.9 -> 43.6-43.8 t/s (+15.6..17.2%)`**.
   - **Dead-end verified & reverted during `57_*` pass**: `f16_hc_down_scale_silu_sm60` (converting `Y` `float4 -> half2` and flushing to `float` every 8 elems was slower than `mul_mat_vec_f_row_nc_sm60`, regressing `Flash-Next` `pp3/pp4` `-1.7..-1.9%` and `3-GPU` `-7.2%`). Reverted.
-- **2026-12-14 — Zero-SMEM `F32` `float4` (`LDG.128`) warp-per-row GEMV/GEMM (`58_*`):**
-  - `mmvf.cu`: added `mul_mat_vec_f32_warp_nc<ncols_dst=1..8>` (`2` warps/CTA = `2` rows/CTA, `float4` `LDG.128`, 0 SMEM, 0 `__syncthreads()`, `spills=0` on `sm_60` & `sm_61`) for `F32` weights (`nrows >= 64, ncols >= 512`), targeting MoE routers (`ffn_gate_inp [2048, 256]`). Gate: `MUL_MAT f32` `326/326` pass.
-  - Verified A/B vs `bins/57_db40e5a` (`2xP100 -sm tensor`, `nvfp4` KV, `llama-bench -r 3`):
-    - `Qwen4-Q5`: `pp3 164.64 -> 172.62 (+4.85%)`, `tg128 76.92 -> 78.58 (+2.16%)`.
-    - `Flash-Next 118B-A3B`: `pp3 82.11 -> 84.02 (+2.33%)`, `pp4 91.82 -> 94.24 (+2.64%)`, `tg64 41.90 -> 42.54 (+1.53%)`.
+- **2026-12-14 — Fused `NVFP4` KV `ROPE + VIEW + SET_ROWS` (`+ RMS_NORM + MUL`) (`58_*`):**
+  - `fusion.cu` + `rope.cu`: enabled `GGML_TYPE_NVFP4` in `ggml_cuda_should_fuse_rope_set_rows` (`n_offs == 0, ne0 % 64 == 0, ne0 <= 1024`) and added `rope_set_rows_nvfp4_f32` (unified SMEM RoPE + 1-warp-per-`block_nvfp4` quantizer bit-identical to `k_set_rows_nvfp4_warp`, `spills=0` on `sm_60` & `sm_61`, `27B_MTP3` 100% char-exact).
+  - Warm interleaved `ABAB` vs `bins/57_db40e5a`: `27B-QAD` `pp4 116.55 -> 116.62 (+0.06%)`, `tg128 42.56 -> 42.53 (-0.07%)`; `Qwen4-Q5` `pp3 172.28 -> 172.55 (+0.15%)`, `tg128 79.56 -> 79.34 (-0.28%)` (neutral on short ctx, removes separate K-cache `set_rows` launches + intermediate F32 write).
+  - **Dead-end verified & reverted (`02ca565de`)**: `mul_mat_vec_f32_warp_nc` (`mmvf.cu`, 1 warp/row `float4`): initial un-warmed A/B looked positive due to cold-start bias; warm `ABAB` showed `-1.14%` regression on `Qwen4 tg128` (`79.60 -> 78.69 t/s`) vs stock 8-warp/row `mul_mat_vec_f`. Reverted.
