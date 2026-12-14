@@ -43,3 +43,6 @@
   - `q8_0_row_mmvq_sm60`: `0.0%` neutral (`28.58` vs `28.60`) because upstream `dp4a` `super_q8_0_x4` MMVQ already matches it.
   - 2-acc `__dp4a` ILP in `MMQ` (`vecdotq.cuh`): SenseNova-9B `pp512` regressed `-2.13%` (`301.87 -> 295.45`) because `MMQ` 2D tiles already saturate `IDP4A` ILP and extra accumulators/`IADD` add overhead.
   - `Q8_0` KV `ncols2 > 1` (`fattn-vec.cuh`): `D=256 ncols2=4` hit `REG: 255` on 15 SMs and regressed `d=16k` (`16.76 -> 15.89`); restricted to `NV130`/`NV168`.
+- **`sm_61` `nvfp4` KV FA + multi-token `q8_0_hc_up_pre_q8_1` (`50_*`, `55_*`, `57_*`, `60_*`, KEPT)**:
+  - Enabled FP32-unpack `flash_attn_ext_vec_hfma2` for `nvfp4` KV (`7/7` PASS, `0 HMUL2`, `STACK:0`, `Qwen3.5-0.8B d4096 +23.5%`), raised `fattn-vec` `Q->ne[1]` cap to `8` + `q8_kv`/`f8_kv` GQA head-sharing (`Qwen4-Q5 MTP4 +4.3%`), and fixed `q8_0_hc_up_pre_q8_1` `LO_ROW_BLOCKS = HAS_LO_Q8 ? 16 : 8` stride (`60_*`, `100%` char-exact `1158/1158`, `STACK:0`).
+  - Clean `P104-100` `Qwen4-35B-A3B UD-Q5_K_XL` (`-ot exps=CPU --moe-cache-mib 1900`, `q8_0` KV, `--temp 0 --backend-sampling -n 256`, `CODE/PROSE`): `n=0 32.6/31.6 (32.1)`, `n=1 39.9/36.6 (38.3)`, **`n=2 43.2/36.5 (39.9 t/s)`**, `n=3 39.4/31.9 (35.7)`, `n=4 38.3/30.1 (34.2)`, `n=5 35.6/27.2 (31.4)` -> **optimal `MTP n=2`**.

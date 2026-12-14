@@ -2836,8 +2836,11 @@ static __global__ void q8_0_hc_up_pre_q8_1(
 
         #pragma unroll
         for (int t = 0; t < BN; ++t) {
-            const block_q8_1 * yb0 = lo_src + t * 8 + blk;
-            const block_q8_1 * yb1 = lo_src + t * 8 + 4 + blk;
+            // When HAS_LO_Q8 is true, lo_q8 comes from ctx.q8_1_cache where each row is padded
+            // to MATRIX_ROW_PADDING (512 elems = 16 block_q8_1), while local s_lo packs 8 blocks/token.
+            constexpr int LO_ROW_BLOCKS = HAS_LO_Q8 ? (MATRIX_ROW_PADDING / QK8_1) : 8;
+            const block_q8_1 * yb0 = lo_src + t * LO_ROW_BLOCKS + blk;
+            const block_q8_1 * yb1 = lo_src + t * LO_ROW_BLOCKS + 4 + blk;
             const int * yq0_ptr = reinterpret_cast<const int *>(yb0->qs);
             const int * yq1_ptr = reinterpret_cast<const int *>(yb1->qs);
             const int yq0a = HAS_LO_Q8 ? __ldg(&yq0_ptr[g * 2 + 0]) : yq0_ptr[g * 2 + 0];

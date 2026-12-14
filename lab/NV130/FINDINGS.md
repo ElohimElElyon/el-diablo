@@ -342,3 +342,10 @@
     2. Fire-and-forget `RED.E.ADD.F32` Split-K on `M=3072/5120` (`MODE_2/3`) & `N=1 splitk2 <= 320`: regressed `pp4` `+5.20% -> +3.67% / +2.50%` and `tg128` `-5.7..-6.1%` (extra `cudaMemsetAsync` + doubled `Y` reads + atomic overhead).
     3. Zero-SMEM L1/TEX `Y`-streaming (`fp4_gemm_pair_nosmem_h2_sm60`, `MODE_4`): `-27.8%..-46.0%` (`Y` thrashing L1/TEX + `y_d` FP32->FP16 repeated per row).
     4. `__launch_bounds__(256, 4)` on `fp4_gemv_gate_pack_hfma2_sm60`: `tg128` `42.68 -> 41.85 (-1.95%)` vs `43.33 (+1.55%)` at `(256, 3)` (`80R`, preserving `LDG` ILP).
+- **2026-12-14 — `sm_61` `q8_0_hc_up_pre_q8_1` `LO_ROW_BLOCKS` stride bugfix + full MTP-`n` re-sweep (`60_*`):**
+  - `nv130-norm-fp4.cu`: fixed `q8_0_hc_up_pre_q8_1<BN >= 2, HAS_LO_Q8=true>` reading `lo_q8` at stride `t * 8` instead of `MATRIX_ROW_PADDING / QK8_1` (`16` blocks/token in `ctx.q8_1_cache`), which corrupted tokens `t >= 1` on `sm_61` (`P104-100`) during MTP verify (`57_db40e5a` P104 `+16%` was an artifact of corrupted greedy output; fixed `n=3` is `100%` char-exact `1158/1158` vs `NV_OPT_ACT_Q8=0`, `STACK=0` on `sm_60`/`sm_61`).
+  - Clean warm MTP-`n` sweep on `59/60` (`--temp 0 --top-k 1 --backend-sampling -n 256`, `CODE / PROSE`, avg t/s):
+    - `27B-QAD` (`2xP100 -sm tensor`, `nvfp4` KV): `n=1 64.8/60.9 (62.9)`, `n=2 76.2/69.2 (72.7)`, **`n=3 81.1/69.2 (75.2)`**, `n=4 74.9/58.4 (66.7)` -> **best `n=3`**.
+    - `Qwen4-Q5` (`2xP100 -sm tensor`, `nvfp4` KV): `n=0 78.4/77.1 (77.8)`, `n=1 93.2/84.6 (88.9)`, **`n=2 108.1/82.9 (95.5)`**, `n=3 103.5/82.2 (92.9)`, `n=4 94.7/66.3 (80.5)` -> **best `n=2`**.
+    - `Flash-Next 118B-A3B` (`3-GPU CUDA2,CUDA0+CUDA1 -sm layer`, `nvfp4` KV): `n=1 46.7/41.9 (44.3)`, **`n=2 47.7/41.0 (44.4)`**, `n=3 45.7/35.5 (40.6)`, `n=4 41.5/31.0 (36.3)` -> **best `n=2`** (ties `n=1`, wins code).
+    - `P104 Qwen4-Q5` (`CUDA2`, `-ot exps=CPU --moe-cache-mib 1900`, `q8_0` KV): `n=0 32.6/31.6 (32.1)`, `n=1 39.9/36.6 (38.3)`, **`n=2 43.2/36.5 (39.9)`**, `n=3 39.4/31.9 (35.7)`, `n=4 38.3/30.1 (34.2)`, `n=5 35.6/27.2 (31.4)` -> **best `n=2`**.
