@@ -960,7 +960,7 @@ void launch_mul_mat_vec_f_cuda(
         constexpr int k_min      = std::is_same_v<T, ggml_fp8_e4m3_t> ? 512 : 256;
         const bool opt_ok = std::is_same_v<T, ggml_fp8_e4m3_t> ? nv_opt_fp8() : nv_opt_global();
         if (opt_ok && nv_is_130(cc) && ids == nullptr &&
-            nrows >= 128 && (nrows % 4 == 0) && ncols >= k_min && (ncols % elem_align == 0) && (stride_row % elem_align == 0) &&
+            ncols >= k_min && (ncols % elem_align == 0) && (stride_row % elem_align == 0) &&
             (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
             (!fusion.gate || (((uintptr_t) fusion.gate & 15) == 0)) &&
             (stride_channel_x % elem_align == 0) && (stride_sample_x % elem_align == 0) &&
@@ -969,7 +969,7 @@ void launch_mul_mat_vec_f_cuda(
                                     fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
                                     fusion.gate_scale != nullptr;
             if constexpr (std::is_same_v<T, half>) {
-                if (!mr4_fusion && nrows < 896 && ncols >= 1024) {
+                if (!mr4_fusion && nrows >= 16 && nrows < 896 && ncols >= 1024) {
                     const dim3 grid_row((unsigned int) nrows, (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
                     mul_mat_vec_f_row_nc_sm60<1><<<grid_row, 128, 0, stream>>>(
                         x, y, dst, (int) ncols, (int) nrows,
@@ -979,20 +979,22 @@ void launch_mul_mat_vec_f_cuda(
                     return;
                 }
             }
-            const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
-            const dim3 block_mr4(32, 2, 1);
-            if (mr4_fusion) {
-                mul_mat_vec_f_mr4_sm60<T, true><<<grid_mr4, block_mr4, 0, stream>>>(
-                    x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
-                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
-                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
-            } else {
-                mul_mat_vec_f_mr4_sm60<T, false><<<grid_mr4, block_mr4, 0, stream>>>(
-                    x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
-                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
-                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            if (nrows >= 128 && (nrows % 4 == 0)) {
+                const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+                const dim3 block_mr4(32, 2, 1);
+                if (mr4_fusion) {
+                    mul_mat_vec_f_mr4_sm60<T, true><<<grid_mr4, block_mr4, 0, stream>>>(
+                        x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                        channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                } else {
+                    mul_mat_vec_f_mr4_sm60<T, false><<<grid_mr4, block_mr4, 0, stream>>>(
+                        x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                        channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -1002,7 +1004,7 @@ void launch_mul_mat_vec_f_cuda(
                                     fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
                                     fusion.gate_scale != nullptr;
         if (nv_opt_global() && nv_is_130(cc) && ids == nullptr && !has_any_fusion &&
-            nrows >= 32 && (ncols % 8 == 0) && (stride_row % 8 == 0) &&
+            nrows >= 16 && (ncols % 8 == 0) && (stride_row % 8 == 0) &&
             (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
             (stride_col_y % 4 == 0) &&
             (stride_channel_x % 8 == 0) && (stride_sample_x % 8 == 0) &&
