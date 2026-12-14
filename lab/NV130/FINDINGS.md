@@ -300,7 +300,7 @@
   - `fattn.cu:1112` + `fattn-vec.cuh:1430`: raised `fattn-vec` `Q->ne[1]` cap from `2 -> 8` on `sm_60/sm_61` for quantized KV (eliminates full-KV FP16 dequant + `fattn-tile` on every MTP verify step across all 3 models, reusing existing zero-spill `ncols1=2` grid tiling); enabled `q8_kv || f8_kv` GQA head-sharing on `P104` (`sm_61`).
   - `nv-pad.cuh:62` + `mmvq.cu:1791` + `nv130-q-hfma2.cu`: enabled `Q4_K`/`Q6_K` MoE `n_tokens = 1..8`, `Q6_K` dense `N = 7..8`, lowered MoE `min_neff = 1` for `n_tokens > 8` (eliminates `mmq` + `unrepack` thrashing), relaxed `super_q6_K_x4` guard to `ne00 % 256 == 0 && ((ne00/256)*ne01) % 4 == 0`, added specialized `q6k_gemv_sb1_hfma2_sm60` (`REG:48/56 STACK:0`, 8 lanes/row, 100% active lanes for TP-sharded `ne00 = 256` `down_proj`), and enabled `q8_0_gemm_hfma2_small_n_sm60` at `N=1` for `M >= 1024` (`REG:38 STACK:0`).
   - Verified A/B vs `bins/54_32158a4` (`--temp 0 --backend-sampling -n 256`):
-    - `Qwen4-Q5 MTP n=2 (2xP100)`: **`109.4 -> 119.2 t/s (+9.0%)`**, `pp 112.6 -> 122.2 (+8.5%)`; `NO_DRAFT`: `74.7 -> 77.5-79.4 t/s (+3.7..5.9%)`, `pp 136.5 -> 151.7 (+11.1%)`.
+    - `Qwen4-Q5 MTP n=2 (2xP100)`: **`109.4 -> 119.2 t/s (+9.0%)`**, `pp 112.6 -> 122.2 (+8.5%)`; `NO_DRAFT`: `74.7 -> 77.5-79.4 t/s (+3.7..5.9%)`, `pp 136.5 -> 151.7 (+11.1%)`; `llama-bench` (`-p 512,2048 -n 128`): **`pp512 = 1099.5 t/s`**, **`pp2048 = 1052.6 t/s`**, `tg128 = 76.0 t/s`.
     - `P104 Qwen4-Q5 MTP n=4 (q8_0 KV)`: **`39.6 -> 41.3 t/s (+4.3%)`**.
     - `Flash-Next-Coder MTP n=3 (3 GPU)`: **`38.6 -> 40.7 t/s (+5.4%)`**, `pp 86.1 -> 91.7 (+6.5%)`.
     - `27B-QAD MTP n=3 (2xP100)`: **`72.8 -> 73.4-74.0 t/s (+0.8..1.6%)`** (`~4k` ctx: `67.4 -> 68.0`, zero FP16 KV scratch).
