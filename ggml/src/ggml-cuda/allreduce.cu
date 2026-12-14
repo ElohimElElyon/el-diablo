@@ -1026,7 +1026,7 @@ bool ggml_cuda_ar_allreduce(
         const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
         for (int64_t off = 0; off < ne; off += slot_cap_elems) {
             const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
-            const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+            const int slot = static_cast<int>((p->call_count++) % GGML_CUDA_AR_POOL_SIZE);
             const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
             const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((chunk_ne + 3) / 4 + 255) / 256)));
             const bool wait_copy = (off == 0) && p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;

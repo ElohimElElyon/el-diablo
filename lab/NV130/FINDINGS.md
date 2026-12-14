@@ -349,3 +349,12 @@
     - `Qwen4-Q5` (`2xP100 -sm tensor`, `nvfp4` KV): `n=0 78.4/77.1 (77.8)`, `n=1 93.2/84.6 (88.9)`, **`n=2 108.1/82.9 (95.5)`**, `n=3 103.5/82.2 (92.9)`, `n=4 94.7/66.3 (80.5)` -> **best `n=2`**.
     - `Flash-Next 118B-A3B` (`3-GPU CUDA2,CUDA0+CUDA1 -sm layer`, `nvfp4` KV): `n=1 46.7/41.9 (44.3)`, **`n=2 47.7/41.0 (44.4)`**, `n=3 45.7/35.5 (40.6)`, `n=4 41.5/31.0 (36.3)` -> **best `n=2`** (ties `n=1`, wins code).
     - `P104 Qwen4-Q5` (`CUDA2`, `-ot exps=CPU --moe-cache-mib 1900`, `q8_0` KV): `n=0 32.6/31.6 (32.1)`, `n=1 39.9/36.6 (38.3)`, **`n=2 43.2/36.5 (39.9)`**, `n=3 39.4/31.9 (35.7)`, `n=4 38.3/30.1 (34.2)`, `n=5 35.6/27.2 (31.4)` -> **best `n=2`**.
+
+- **2026-12-14 — Lockstep P2P AllReduce zero-CPU-sync + MTP dual-scheduler (`sched_no_out`) & Meta 2-UID cache (`61_*`):**
+  - `allreduce.cu`: removed host-blocking `ggml_cuda_ar_acquire_slot()` (`cudaEventSynchronize` 4824 -> 0 per 64 tokens) on the 2-slot lockstep direct-P2P FP16 path (`ev_pool[peer][slot_prev].app` already guarantees peer consumed `slot` from AR `N-2`).
+  - `llama-context.h/cpp` + `ggml-backend-meta.cpp`: dedicated `sched_no_out` for `LLAMA_CONTEXT_TYPE_MTP` (`n_outputs == 0` catch-up) + 2-slot UID cache in `ggml_backend_meta_context`, stopping per-cycle `ctx_dft` graph rebuild/realloc thrashing (`StreamSync 354 -> 284` per 64 tokens).
+  - Warm `ABBA` vs `60_a634afc` (`2xP100 -sm tensor`, `nvfp4` KV, `150 W`):
+    - `Qwen4-Q5` `MTP n=2`: `CODE` **`115.00 -> 121.30 t/s (+5.48%)`**, `PROSE` **`88.80 -> 93.50 t/s (+5.29%)`**; `llama-bench` `tg128` `79.62 -> 80.03 t/s (+0.52%)`, `pp4` `201.49 -> 201.46 t/s`.
+    - `P104 Qwen4-Q5` (`--moe-cache-mib 1900 --moe-cache-cpu-share 1.00`, `MTP n=2`): **`40.35 -> 42.25 t/s (+4.71%)`**.
+    - `27B-QAD` (`150 W` vs `250 W` PL check): `pp512 432.69 -> 453.23 (+4.75%)`, `pp4 123.86 -> 125.31 (+1.17%)`, `tg128 43.67 -> 43.64 (-0.07%)`, `MTP n=3 CODE 85.30 -> 87.00 (+1.99%)` (peak `191.5 W`, `1227 -> 1328 MHz`).
+  - Reverted dead-end: `q5k_gemm_small_n_hfma2_sm60` / `q6k_gemm_small_n_hfma2_sm60` pointer-hoisting increased register pressure and regressed `Qwen4-Q5` `pp2..pp4` by `-0.52..-1.11%`.
