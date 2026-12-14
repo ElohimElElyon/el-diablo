@@ -770,6 +770,61 @@ static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
 #endif
 }
 
+// Zero-SMEM, zero-syncthreads F32 float4 (LDG.128) warp-per-row GEMV/small-N GEMM (2 rows/CTA).
+// Targets MoE routers like ffn_gate_inp [2048, 256] on sm_60/sm_61.
+template <int ncols_dst>
+static __global__ void __launch_bounds__(64, 16) mul_mat_vec_f32_warp_nc(
+        const float * __restrict__ x_ptr, const float * __restrict__ y_ptr, float * __restrict__ dst_ptr,
+        const int ncols, const int nrows,
+        const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+    const int row = blockIdx.x * 2 + threadIdx.y;
+    if (row >= nrows) {
+        return;
+    }
+    const int lane = threadIdx.x;
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y    = sample_dst;
+
+    const float * x   = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row)*stride_row;
+    const float * y   = y_ptr   + int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    float       * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    float sumf[ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        sumf[c] = 0.0f;
+    }
+
+    const int ncols4 = ncols >> 2;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    for (int col4 = lane; col4 < ncols4; col4 += 32) {
+        const float4 xv = __ldg(x4 + col4);
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float4 yv = __ldg(reinterpret_cast<const float4 *>(y + int64_t(c) * stride_col_y) + col4);
+            sumf[c] = fmaf(xv.x, yv.x, sumf[c]);
+            sumf[c] = fmaf(xv.y, yv.y, sumf[c]);
+            sumf[c] = fmaf(xv.z, yv.z, sumf[c]);
+            sumf[c] = fmaf(xv.w, yv.w, sumf[c]);
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const float val = warp_reduce_sum<32>(sumf[c]);
+        if (lane == 0) {
+            dst[int64_t(c) * stride_col_dst + row] = val;
+        }
+    }
+}
+
 template <int ncols_dst>
 static __global__ void __launch_bounds__(128, 4) mul_mat_vec_f_row_nc_sm60(
         const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
@@ -1020,6 +1075,27 @@ void launch_mul_mat_vec_f_cuda(
             const dim3 grid_mr((unsigned int) ((nrows + 2 * MR - 1) / (2 * MR)), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
             const dim3 block_mr(32, 2, 1);
             mul_mat_vec_f_mr_nc_sm60<ncols_dst><<<grid_mr, block_mr, 0, stream>>>(
+                x, y, dst, (int) ncols, (int) nrows,
+                (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+            return;
+        }
+    }
+
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<T_y, float> &&
+                  ncols_dst >= 1 && ncols_dst <= 8 && !is_multi_token_id) {
+        const bool has_any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr ||
+                                    fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
+                                    fusion.gate_scale != nullptr;
+        if (nv_opt_global() && (nv_is_130(cc) || nv_is_134(cc)) && ids == nullptr && !has_any_fusion &&
+            nrows >= 64 && ncols >= 512 && (ncols % 4 == 0) && (stride_row % 4 == 0) &&
+            (stride_col_y % 4 == 0) && (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
+            (stride_channel_x % 4 == 0) && (stride_sample_x % 4 == 0) &&
+            (stride_channel_y % 4 == 0) && (stride_sample_y % 4 == 0)) {
+            const dim3 grid_f32((unsigned int) ((nrows + 1) / 2), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+            const dim3 block_f32(32, 2, 1);
+            mul_mat_vec_f32_warp_nc<ncols_dst><<<grid_f32, block_f32, 0, stream>>>(
                 x, y, dst, (int) ncols, (int) nrows,
                 (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
                 channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
