@@ -884,10 +884,10 @@ void launch_mul_mat_vec_f_cuda(
                   std::is_same_v<type_acc, half> &&
                   std::is_same_v<T_y, float> && ncols_dst == 1 && !is_multi_token_id) {
         constexpr int elem_align = std::is_same_v<T, ggml_fp8_e4m3_t> ? 16 : 8;
-        constexpr int k_mod      = std::is_same_v<T, ggml_fp8_e4m3_t> ? 512 : 256;
+        constexpr int k_min      = std::is_same_v<T, ggml_fp8_e4m3_t> ? 512 : 256;
         const bool opt_ok = std::is_same_v<T, ggml_fp8_e4m3_t> ? nv_opt_fp8() : nv_opt_global();
         if (opt_ok && nv_is_130(cc) && ids == nullptr &&
-            nrows >= 128 && (nrows % 4 == 0) && (ncols % k_mod == 0) && (stride_row % elem_align == 0) &&
+            nrows >= 128 && (nrows % 4 == 0) && ncols >= k_min && (ncols % elem_align == 0) && (stride_row % elem_align == 0) &&
             (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
             (!fusion.gate || (((uintptr_t) fusion.gate & 15) == 0)) &&
             (stride_channel_x % elem_align == 0) && (stride_sample_x % elem_align == 0) &&
