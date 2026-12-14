@@ -1636,13 +1636,14 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + 2*cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
+    ggml_backend_tensor_memset(h_nextn_dev, 0, (size_t) cparams.n_batch * h_nextn_dev->nb[1], (size_t) (2 * cparams.n_seq_max) * h_nextn_dev->nb[1]);
 
     if (!ev_h_nextn_written) {
         ev_h_nextn_written.reset(ggml_backend_event_new(h_nextn_dev_dev));
@@ -1697,6 +1698,37 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
     ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    return true;
+}
+
+bool llama_context::copy_h_nextn_rows(int64_t src_row, int64_t dst_row, int64_t n_rows) {
+    if (h_nextn_dev == nullptr || h_nextn_backend == nullptr || src_row < 0 || dst_row < 0 || n_rows <= 0 ||
+            src_row + n_rows > h_nextn_dev->ne[1] || dst_row + n_rows > h_nextn_dev->ne[1]) {
+        return false;
+    }
+    if (src_row == dst_row) {
+        return true;
+    }
+    if (ev_h_nextn_read_recorded) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+    ggml_tensor src_v = *h_nextn_dev;
+    ggml_tensor dst_v = *h_nextn_dev;
+    src_v.view_src = h_nextn_dev;
+    dst_v.view_src = h_nextn_dev;
+    src_v.view_offs = (size_t) src_row * h_nextn_dev->nb[1];
+    dst_v.view_offs = (size_t) dst_row * h_nextn_dev->nb[1];
+    src_v.data = (char *) h_nextn_dev->data + src_v.view_offs;
+    dst_v.data = (char *) h_nextn_dev->data + dst_v.view_offs;
+    src_v.ne[1] = n_rows;
+    dst_v.ne[1] = n_rows;
+    src_v.nb[2] = (size_t) n_rows * h_nextn_dev->nb[1];
+    dst_v.nb[2] = src_v.nb[2];
+    src_v.nb[3] = src_v.nb[2];
+    dst_v.nb[3] = dst_v.nb[2];
+    ggml_backend_tensor_copy_async(h_nextn_backend, h_nextn_backend, &src_v, &dst_v);
+    ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+    ev_h_nextn_written_recorded = true;
     return true;
 }
 
@@ -2589,11 +2621,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
-                const uint32_t n_embd  = hparams.n_embd_out();
-                float * embd_nextn_out = embd_nextn.data + offset*n_embd;
+                const uint32_t n_embd = hparams.n_embd_out();
+                bool copied_to_state_src = false;
+                if (state_src != nullptr && state_backend != nullptr && state_src->h_nextn_dev != nullptr &&
+                        t_h_nextn->type == GGML_TYPE_F32 && (int64_t) n_embd == state_src->h_nextn_dev->ne[0] &&
+                        ggml_is_contiguous(t_h_nextn) && backend_h == state_backend) {
+                    const int64_t dst_row0 = (int64_t) state_src->cparams.n_batch + (int64_t) state_src->cparams.n_seq_max + offset;
+                    if (dst_row0 + n_rows <= state_src->h_nextn_dev->ne[1]) {
+                        ggml_tensor dst_v = *state_src->h_nextn_dev;
+                        dst_v.view_src  = state_src->h_nextn_dev;
+                        dst_v.view_offs = (size_t) dst_row0 * state_src->h_nextn_dev->nb[1];
+                        dst_v.data      = (char *) state_src->h_nextn_dev->data + dst_v.view_offs;
+                        dst_v.ne[1]     = n_rows;
+                        dst_v.nb[2]     = (size_t) n_rows * state_src->h_nextn_dev->nb[1];
+                        dst_v.nb[3]     = dst_v.nb[2];
+                        ggml_backend_tensor_copy_async(backend_h, state_backend, t_h_nextn, &dst_v);
+                        ggml_backend_event_record(state_src->ev_h_nextn_written.get(), state_backend);
+                        state_src->ev_h_nextn_written_recorded = true;
+                        copied_to_state_src = true;
+                    }
+                }
+                if (!copied_to_state_src) {
+                    float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
-                GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -4854,6 +4907,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_copy_embeddings_nextn_rows(llama_context * ctx, int64_t src_row, int64_t dst_row, int64_t n_rows) {
+    return ctx->copy_h_nextn_rows(src_row, dst_row, n_rows);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

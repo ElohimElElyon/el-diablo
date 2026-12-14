@@ -305,3 +305,17 @@
     - `Flash-Next-Coder MTP n=3 (3 GPU)`: **`38.6 -> 40.7 t/s (+5.4%)`**, `pp 86.1 -> 91.7 (+6.5%)`.
     - `27B-QAD MTP n=3 (2xP100)`: **`72.8 -> 73.4-74.0 t/s (+0.8..1.6%)`** (`~4k` ctx: `67.4 -> 68.0`, zero FP16 KV scratch).
   - `nsys` verified on both `27B-QAD MTP3` and `Qwen4-Q5 MTP2`: **0** stock `mmvq`, **0** stock `mmq`, **0** `fattn-tile`, **0** `k_unrepack_*` in top-20 kernels; `gated_delta_net_small_n_f2_sm60` already active (Wave 4 skipped).
+- **2026-12-14 — Zero-spill `sm_60` kernels + 1-row/CTA `F16` HFMA2 + full VRAM-resident MTP (`56_*`):**
+  - `topk-moe.cu`: replaced dynamic `wt[]`/`selection_wt[]`/`output_weights[]` register-array indexing with `#pragma unroll` select loops (`STK 64..144 -> 0` on 256/512-expert MoE).
+  - `nv130-q-hfma2.cu`: relaxed `__launch_bounds__` on `q6k_gemm_small_n_hfma2_sm60` (`BN >= 6 ? 2 : 4`) and `q5k_gemm_small_n_hfma2_sm60` (`BN >= 5 ? 3 : 4`) (`STK 16..216 -> 0`); set `q8_0_try_gemm_small_n_sm60` `min_m = (ne11 == 1 && !has_gate) ? 1024 : 256` (unlocks fused `Q8_0` `ffn_gate_shexp + ffn_up_shexp` GLU at `N=1`).
+  - `nv130-norm-fp4.cu`: added strided `gate` (`gate_s1 = gate->nb[1]/4`, overlap check) to `shexp_tail_f32` (enables fusion for all `N > 1` MTP verify & PP512).
+  - `common.cuh`: raised CUDA host staging ring `HOST_STAGE_CAP 4 -> 16 MiB` and `HOST_STAGE_MAX_CPY 64 KiB -> 4 MiB` (eliminates pageable `KQ_mask` H2D stalls).
+  - `mmvf.cu`: added 1-row/CTA 4-warp `HFMA2` kernel `mul_mat_vec_f_row_nc_sm60<1..8>` (`REG 64..106, STACK 0`) for `nrows < 896 && ncols >= 1024` (fixes `Flash-Next` `F16` `hc_down` `23.3%` / `74 GB/s` occupancy collapse and `Qwen4` `indexer`).
+  - `ggml-backend-meta.cpp` + `llama.h` + `llama-context.{h,cpp}` + `common/speculative.cpp`: implemented `ggml_backend_meta_cpy_tensor_async` for `MIRRORED` tensors/views, expanded `h_nextn_dev` (`n_batch + 2*n_seq_max`), added `llama_copy_embeddings_nextn_rows`, and wired `ctx_dft` + `pending_h` to stay 100% in VRAM via async D2D copies.
+  - Verified A/B cumulative vs `bins/55_f1957b7` (`2xP100 -sm tensor`, `nvfp4` KV, `llama-bench -r 3` & `llama-cli --temp 0 --backend-sampling -n 256`, `spills=0`, `MUL_MAT q5_K 92/92`, `f16 403/403`, `100%` char-exact):
+    - `Qwen4-Q5`: `pp3 162.02 -> 172.40 t/s (+6.41%)`, `pp512 1093.94 -> 1247.66 t/s (+14.05%)`, `tg128 76.25 -> 79.16 t/s (+3.82%)`; live `MTP n=2`: `pp 97.0 -> 106.9 (+10.2%)`, `tg 85.2 -> 87.4 (+2.6%)`.
+    - `Flash-Next 118B-A3B`: `pp3 69.22 -> 82.56 t/s (+19.27%)`, `pp4 81.43 -> 92.28 t/s (+13.32%)`, `pp512 580.80 -> 625.65 t/s (+7.72%)`, `tg64 41.08 -> 41.96 t/s (+2.14%)`; live `MTP n=3`: `2xP100 tg 36.7 -> 38.3 (+4.4%)`, `3-GPU tg 31.5 -> 32.5 (+3.2%)`.
+    - `27B-QAD`: `pp4 116.48 -> 116.80 (+0.27%)`, `tg128 42.57 -> 42.59 (+0.05%)`, `MTP n=3 68.8 -> 68.8`.
+  - **Dead-ends verified & reverted during `56_*` pass**:
+    1. `fp4_gemm_pair_h2_sm60` `KU=2` (`128` sub-blocks/barrier, `nv130-fp4.cu`): doubled SMEM `9.2 -> 18.4 KB` (> `16 KB` 4-CTA/SM ceiling on GP100's 64 KB SMEM), dropping occupancy `4 -> 3` CTAs/SM and regressing `27B-QAD` `pp2..pp4` `-1.69%..-3.17%`. Reverted.
+    2. `Q5_K [8..4]` shift cut (`no_uint5x8_q5k_to_half2x4_sub_b4_raw`): keeping 4 live per-lane shift regs instead of 1 blew the 80-reg budget, causing `STK=16` on `q5k_gemv_n1_hfma2_sm60<2,true>` and regressing `Qwen4 tg128` `79.75 -> 78.66 t/s`. Reverted.

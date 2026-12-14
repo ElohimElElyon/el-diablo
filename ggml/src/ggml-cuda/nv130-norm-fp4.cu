@@ -1666,7 +1666,7 @@ static __global__ void shexp_tail_f32(
         const float * __restrict__ shexp,
         const float * __restrict__ gate,
         float       * __restrict__ dst,
-        int M, int n_tokens) {
+        int M, int n_tokens, int64_t gate_s1) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int tok = blockIdx.y;
     const int M4  = M >> 2;
@@ -1674,7 +1674,7 @@ static __global__ void shexp_tail_f32(
         return;
     }
 
-    const float g_in = gate[tok];
+    const float g_in = gate[int64_t(tok) * gate_s1];
     const float g    = APPLY_SIGMOID ? (1.0f / (1.0f + expf(-g_in))) : g_in;
 
     const int64_t row_off = (int64_t) tok * M;
@@ -1689,10 +1689,18 @@ static __global__ void shexp_tail_f32(
 }
 
 static bool shexp_tail_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    auto span_end = [](const ggml_tensor * t) -> size_t {
+        size_t sz = ggml_nbytes(t);
+        if (t->ne[1] > 1 && t->nb[1] > 0) {
+            const size_t s1 = (size_t) (t->ne[1] - 1) * t->nb[1] + (size_t) t->ne[0] * t->nb[0];
+            if (s1 > sz) sz = s1;
+        }
+        return sz;
+    };
     const uintptr_t a0 = reinterpret_cast<uintptr_t>(a->data);
-    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t a1 = a0 + span_end(a);
     const uintptr_t b0 = reinterpret_cast<uintptr_t>(b->data);
-    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    const uintptr_t b1 = b0 + span_end(b);
     return a0 < b1 && b0 < a1;
 }
 
@@ -1777,7 +1785,8 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
             moe_out->type != GGML_TYPE_F32 || add_dst->type != GGML_TYPE_F32) {
         return 0;
     }
-    if (!ggml_is_contiguous(gate) || !ggml_is_contiguous(shexp) ||
+    if (gate->nb[0] != sizeof(float) || (gate->nb[1] % sizeof(float)) != 0 ||
+            !ggml_is_contiguous(shexp) ||
             !ggml_is_contiguous(moe_out) || !ggml_is_contiguous(add_dst)) {
         return 0;
     }
@@ -1806,15 +1815,16 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
     }
 
     const int M4 = (int) (M >> 2);
+    const int64_t gate_s1 = (int64_t) (gate->nb[1] / sizeof(float));
     const dim3 grid((unsigned int) ((M4 + 255) / 256), (unsigned int) n_tokens, 1);
     if (apply_sigmoid) {
         shexp_tail_f32<true><<<grid, 256, 0, ctx.stream()>>>(
             (const float *) moe_out->data, (const float *) shexp->data,
-            (const float *) gate->data, (float *) add_dst->data, (int) M, (int) n_tokens);
+            (const float *) gate->data, (float *) add_dst->data, (int) M, (int) n_tokens, gate_s1);
     } else {
         shexp_tail_f32<false><<<grid, 256, 0, ctx.stream()>>>(
             (const float *) moe_out->data, (const float *) shexp->data,
-            (const float *) gate->data, (float *) add_dst->data, (int) M, (int) n_tokens);
+            (const float *) gate->data, (float *) add_dst->data, (int) M, (int) n_tokens, gate_s1);
     }
     return nodes_to_skip;
 }

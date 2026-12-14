@@ -771,6 +771,79 @@ static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
 }
 
 template <int ncols_dst>
+static __global__ void __launch_bounds__(128, 4) mul_mat_vec_f_row_nc_sm60(
+        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        float * __restrict__ dst_ptr,
+        const int ncols, const int nrows,
+        const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+#if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int row = blockIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y    = sample_dst;
+
+    const half  * x   = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row)*stride_row;
+    const float * y   = y_ptr   + int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    float       * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    half2 sumh2[ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        sumh2[c] = make_half2(0.0f, 0.0f);
+    }
+
+    const int ncols8 = ncols >> 3;
+    for (int col8 = tid; col8 < ncols8; col8 += 128) {
+        const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(x + (col8 << 3)));
+        const half2 w0 = *reinterpret_cast<const half2 *>(&uw.x);
+        const half2 w1 = *reinterpret_cast<const half2 *>(&uw.y);
+        const half2 w2 = *reinterpret_cast<const half2 *>(&uw.z);
+        const half2 w3 = *reinterpret_cast<const half2 *>(&uw.w);
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float4 * yc = reinterpret_cast<const float4 *>(y + int64_t(c) * stride_col_y);
+            const float4 f0 = __ldg(&yc[col8 * 2 + 0]);
+            const float4 f1 = __ldg(&yc[col8 * 2 + 1]);
+            sumh2[c] = __hfma2(w0, __float22half2_rn(make_float2(f0.x, f0.y)), sumh2[c]);
+            sumh2[c] = __hfma2(w1, __float22half2_rn(make_float2(f0.z, f0.w)), sumh2[c]);
+            sumh2[c] = __hfma2(w2, __float22half2_rn(make_float2(f1.x, f1.y)), sumh2[c]);
+            sumh2[c] = __hfma2(w3, __float22half2_rn(make_float2(f1.z, f1.w)), sumh2[c]);
+        }
+    }
+
+    __shared__ float s_red[4][ncols_dst];
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        float v = __low2float(sumh2[c]) + __high2float(sumh2[c]);
+        v = warp_reduce_sum<32>(v);
+        if (lane_id == 0) {
+            s_red[warp_id][c] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < ncols_dst) {
+        dst[int64_t(tid) * stride_col_dst + row] = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    }
+#else
+    GGML_UNUSED_VARS(x_ptr, y_ptr, dst_ptr, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+#endif
+}
+
+template <int ncols_dst>
 static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr_nc_sm60(
         const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
         float * __restrict__ dst_ptr,
@@ -895,6 +968,17 @@ void launch_mul_mat_vec_f_cuda(
             const bool mr4_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr ||
                                     fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
                                     fusion.gate_scale != nullptr;
+            if constexpr (std::is_same_v<T, half>) {
+                if (!mr4_fusion && nrows < 896 && ncols >= 1024) {
+                    const dim3 grid_row((unsigned int) nrows, (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+                    mul_mat_vec_f_row_nc_sm60<1><<<grid_row, 128, 0, stream>>>(
+                        x, y, dst, (int) ncols, (int) nrows,
+                        (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                        channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                    return;
+                }
+            }
             const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
             const dim3 block_mr4(32, 2, 1);
             if (mr4_fusion) {
@@ -923,6 +1007,15 @@ void launch_mul_mat_vec_f_cuda(
             (stride_col_y % 4 == 0) &&
             (stride_channel_x % 8 == 0) && (stride_sample_x % 8 == 0) &&
             (stride_channel_y % 4 == 0) && (stride_sample_y % 4 == 0)) {
+            if (nrows < 896 && ncols >= 1024) {
+                const dim3 grid_row((unsigned int) nrows, (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+                mul_mat_vec_f_row_nc_sm60<ncols_dst><<<grid_row, 128, 0, stream>>>(
+                    x, y, dst, (int) ncols, (int) nrows,
+                    (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                    channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                    sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                return;
+            }
             constexpr int MR = (ncols_dst <= 4) ? 4 : 2;
             const dim3 grid_mr((unsigned int) ((nrows + 2 * MR - 1) / (2 * MR)), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
             const dim3 block_mr(32, 2, 1);

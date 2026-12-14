@@ -1531,7 +1531,7 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
 }
 
 template <int BN, bool HAS_GATE>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, BN >= 6 ? 2 : 4)
 static __global__ void q6k_gemm_small_n_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -2084,7 +2084,7 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
 }
 
 template <int BN, bool HAS_GATE, bool IS_Q4_K>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, BN >= 5 ? 3 : 4)
 static __global__ void q5k_gemm_small_n_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -2565,11 +2565,11 @@ static bool q8_0_try_gemm_small_n_sm60(
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
     GGML_TENSOR_BINARY_OP_LOCALS;
-    const int64_t min_m = (ne11 == 1) ? 1024 : 256;
+    const bool has_gate = (gate != nullptr);
+    const int64_t min_m = (ne11 == 1 && !has_gate) ? 1024 : 256;
     if (ne11 < 1 || ne11 > 4 || ne01 < min_m || (ne00 % 32) != 0) {
         return false;
     }
-    const bool has_gate = (gate != nullptr);
     if (has_gate) {
         if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_are_same_stride(gate, src0)) {
             return false;

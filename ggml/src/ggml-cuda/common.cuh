@@ -1540,8 +1540,8 @@ struct ggml_backend_cuda_context {
     static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 256 * 1024;
 
     // Pinned host staging ring for small async H2D inputs (<= 64 KiB) to avoid host-blocking sync before graph launch.
-    static constexpr size_t HOST_STAGE_CAP     = 4 * 1024 * 1024;
-    static constexpr size_t HOST_STAGE_MAX_CPY = 64 * 1024;
+    static constexpr size_t HOST_STAGE_CAP     = 16 * 1024 * 1024;
+    static constexpr size_t HOST_STAGE_MAX_CPY =  4 * 1024 * 1024;
     char * host_stage_buf = nullptr;
     size_t host_stage_off = 0;
     struct q8_1_cache_slot {

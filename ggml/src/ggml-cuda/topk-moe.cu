@@ -294,7 +294,13 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                selection_wt[max_expert / warp_size] = -INFINITY;
+                const int slot = max_expert / warp_size;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        selection_wt[i] = -INFINITY;
+                    }
+                }
             }
         } else {
 #pragma unroll
@@ -317,12 +323,24 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                wt[max_expert / warp_size] = -INFINITY;
+                const int slot = max_expert / warp_size;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    if (i == slot) {
+                        wt[i] = -INFINITY;
+                    }
+                }
             }
         }
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
-            output_weights[k / warp_size] = max_val;
+            const int slot = k / warp_size;
+#pragma unroll
+            for (int i = 0; i < experts_per_thread; i++) {
+                if (i == slot) {
+                    output_weights[i] = max_val;
+                }
+            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
