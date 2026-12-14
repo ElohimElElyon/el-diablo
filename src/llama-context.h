@@ -382,6 +382,11 @@ private:
 
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
+
+        // vocab-sharded Meta top_k candidate shard offsets (applied once on synchronize)
+        std::vector<int32_t> meta_cand_shard_offsets;
+        mutable bool         meta_cand_need_fix = false;
+        uint32_t             meta_cand_n_rows   = 0;
     };
 
     sampling_info sampling;
@@ -512,6 +517,7 @@ private:
 
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
+    mutable bool    is_synced          = true;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls

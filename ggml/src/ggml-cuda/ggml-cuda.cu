@@ -1048,6 +1048,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(fp4_x_f16_buf));
         }
     }
+    if (host_stage_buf != nullptr) {
+        CUDA_CHECK(cudaFreeHost(host_stage_buf));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3485,7 +3488,22 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     cuda_ctx->q8_1_cache_invalidate_tensor(tensor);
     ggml_cuda_set_device(cuda_ctx->device);
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    const void * src_ptr = data;
+    if (size > 0 && size <= ggml_backend_cuda_context::HOST_STAGE_MAX_CPY) {
+        if (cuda_ctx->host_stage_buf == nullptr) {
+            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->host_stage_buf, ggml_backend_cuda_context::HOST_STAGE_CAP, cudaHostAllocDefault));
+        }
+        const size_t size_aligned = (size + 63) & ~size_t(63);
+        if (cuda_ctx->host_stage_off + size_aligned > ggml_backend_cuda_context::HOST_STAGE_CAP) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            cuda_ctx->host_stage_off = 0;
+        }
+        char * dst_stage = cuda_ctx->host_stage_buf + cuda_ctx->host_stage_off;
+        cuda_ctx->host_stage_off += size_aligned;
+        std::memcpy(dst_stage, data, size);
+        src_ptr = dst_stage;
+    }
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, src_ptr, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
     ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size, cuda_ctx->device, cuda_ctx->stream());
 }
 
@@ -3506,8 +3524,28 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     cuda_ctx->q8_1_cache_invalidate_tensor(tensor);
-    CUDA_CHECK(cudaMemcpy2DAsync(
-        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    const size_t total_bytes = size * n_copies;
+    if (total_bytes > 0 && total_bytes <= ggml_backend_cuda_context::HOST_STAGE_MAX_CPY) {
+        if (cuda_ctx->host_stage_buf == nullptr) {
+            ggml_cuda_set_device(cuda_ctx->device);
+            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->host_stage_buf, ggml_backend_cuda_context::HOST_STAGE_CAP, cudaHostAllocDefault));
+        }
+        const size_t size_aligned = (total_bytes + 63) & ~size_t(63);
+        if (cuda_ctx->host_stage_off + size_aligned > ggml_backend_cuda_context::HOST_STAGE_CAP) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+            cuda_ctx->host_stage_off = 0;
+        }
+        char * dst_stage = cuda_ctx->host_stage_buf + cuda_ctx->host_stage_off;
+        cuda_ctx->host_stage_off += size_aligned;
+        for (size_t i = 0; i < n_copies; ++i) {
+            std::memcpy(dst_stage + i * size, (const char *) data + i * stride_data, size);
+        }
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            (char *) tensor->data + offset, stride_tensor, dst_stage, size, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
     if (stride_tensor == size) {
         ggml_cuda_convert_bf16_weight_inplace_if_needed(buf, tensor, offset, size * n_copies, cuda_ctx->device, cuda_ctx->stream());
     } else if (n_copies > 0 && offset + (n_copies - 1) * stride_tensor + size == ggml_nbytes(tensor)) {
@@ -3598,6 +3636,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    cuda_ctx->host_stage_off = 0;
 
     GGML_UNUSED(backend);
 }

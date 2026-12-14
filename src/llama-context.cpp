@@ -934,12 +934,38 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+extern "C" size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev);
+extern "C" struct ggml_backend_meta_split_state ggml_backend_meta_tensor_split_state_pub(const struct ggml_tensor * tensor);
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    if (!is_synced) {
+        ggml_backend_sched_synchronize(sched.get());
+        is_synced = true;
+    }
+
+    if (sampling.meta_cand_need_fix) {
+        sampling.meta_cand_need_fix = false;
+        const size_t n_shards = sampling.meta_cand_shard_offsets.size();
+        const uint32_t stride = model.vocab.n_tokens();
+        for (uint32_t row = 0; row < sampling.meta_cand_n_rows; ++row) {
+            const uint32_t cnt = row < sampling.candidates_count.size() ? sampling.candidates_count[row] : 0;
+            if (cnt == 0 || n_shards < 2 || cnt % n_shards != 0) {
+                continue;
+            }
+            const uint32_t k_per = cnt / (uint32_t) n_shards;
+            llama_token * row_cands = sampling.candidates.data + (size_t) row * stride;
+            for (size_t s = 1; s < n_shards; ++s) {
+                const int32_t off = sampling.meta_cand_shard_offsets[s];
+                for (uint32_t m = 0; m < k_per; ++m) {
+                    row_cands[s * k_per + m] += off;
+                }
+            }
+        }
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1712,16 +1738,27 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
     if (sampler && model.dev_output_is_meta()) {
-        static bool warned = false;
-        if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
-            warned = true;
+        // Allow vocab-sharded Meta GPU top-k (each shard computes local top-k, host merges n_devs*k candidates).
+        bool meta_supported = false;
+        if (llama_sampler_chain_n(sampler) == 1) {
+            const auto * s0 = llama_sampler_chain_get(sampler, 0);
+            const char * nm = s0 ? llama_sampler_name(s0) : nullptr;
+            if (nm && std::strncmp(nm, "top-k", 5) == 0) {
+                meta_supported = true;
+            }
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (!meta_supported) {
+            static bool warned = false;
+            if (!warned) {
+                LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
+                warned = true;
+            }
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
         }
-        sampling.samplers.erase(seq_id);
-        return false;
     }
 
     const bool can_offload =
@@ -2367,7 +2404,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            if (state_backend != nullptr && std::strstr(ggml_backend_name(state_backend), "Metal") == nullptr) {
+                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -2562,6 +2603,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+
+            if (model.dev_output_is_meta() && t_logits != nullptr && n_outputs > 0) {
+                const auto ss = ggml_backend_meta_tensor_split_state_pub(t_logits);
+                if (ss.axis == GGML_BACKEND_SPLIT_AXIS_0) {
+                    const size_t n_devs = ggml_backend_meta_dev_n_devs_pub(model.dev_output());
+                    sampling.meta_cand_shard_offsets.clear();
+                    int32_t off = 0;
+                    for (size_t j = 0; j < n_devs; ++j) {
+                        if (ss.ne[j] > 0) {
+                            sampling.meta_cand_shard_offsets.push_back(off);
+                            off += (int32_t) ss.ne[j];
+                        }
+                    }
+                    sampling.meta_cand_need_fix = sampling.meta_cand_shard_offsets.size() > 1;
+                    sampling.meta_cand_n_rows   = (uint32_t) (n_outputs_prev + n_outputs);
+                }
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -3175,6 +3233,7 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    is_synced = false;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);

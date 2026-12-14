@@ -1446,6 +1446,7 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
 
 struct llama_sampler_top_k : public llama_sampler_backend {
     const int32_t k;
+    int32_t meta_n_devs = 1;
 };
 
 static const char * llama_sampler_top_k_name(const struct llama_sampler * smpl) {
@@ -1467,6 +1468,8 @@ static void llama_sampler_top_k_free(struct llama_sampler * smpl) {
     delete (llama_sampler_top_k *) smpl->ctx;
 }
 
+extern "C" size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev);
+
 static bool llama_sampler_top_k_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -1477,6 +1480,14 @@ static bool llama_sampler_top_k_backend_init(
     const bool res = llama_sampler_backend_support(smpl, buft);
 
     sctx->init(res);
+    sctx->meta_n_devs = 1;
+    if (res && buft != nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        const size_t n_meta = ggml_backend_meta_dev_n_devs_pub(dev);
+        if (n_meta > 1) {
+            sctx->meta_n_devs = (int32_t) n_meta;
+        }
+    }
 
     return res;
 }
@@ -1490,7 +1501,8 @@ static void llama_sampler_top_k_backend_apply(
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
-    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
+    const int32_t k_eff = sctx->k * sctx->meta_n_devs;
+    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, k_eff);
     ggml_set_name(top_k, "top_k");
 
     if (data->candidates) {
