@@ -386,3 +386,15 @@
     - `Qwen4 UD-Q6_K_XL`: `pp512` **`1186.63 -> 1417.44 t/s (+19.45%)`**, `pp2048` **`1151.26 -> 1355.97 (+17.78%)`**, `tg128` **`80.76 -> 81.19 (+0.53%)`**.
     - `Flash-Next Coder Q4_K_M`: `pp512` **`747.15 -> 759.48 t/s (+1.65%)`**, `pp2048` **`723.57 -> 737.16 (+1.88%)`**, `tg128` `43.92 -> 43.79 (-0.30%)`.
     - `27B-QAD (NVFP4)`: `pp512` `429.31 -> 429.24 (-0.02%)`, `tg128` `43.88 -> 43.89 (+0.02%)`.
+
+- **2026-12-15 — Meta flat hash maps + shared per-GPU `cgraph` hash + `-sm tensor` GDN prologue / `F16` pair fusion (`64_*`):**
+  - `ggml/src/ggml-backend-meta.cpp`:
+    - Replaced `std::map` (`split_state_cache` and `simple_tensors`) with generation-cleared open-addressing `meta_flat_map` (`std::array<ggml_tensor *, GGML_BACKEND_META_MAX_DEVICES>` values, zero per-tensor heap allocs), eliminated redundant double container lookup in `ggml_backend_meta_buffer_simple_tensor`, replaced `std::set` `used_buffers` and per-AllReduce `std::vector` with stack/flat storage, and reused a re-entrant `thread_local` warm stack.
+    - Replaced per-subgraph full-size `ggml_cgraph` allocations (`258 × 196 KB = 51 MB`) with one `shared_cgraph[slot]` per backend + lightweight `cgraph_view` slices (`2` `ggml_hash_set_reset` calls instead of `258`). Total Meta rebuild on graph shape flip (`n_tokens` / `n_kv` change): `27B-QAD` `20.8 -> 12.1 ms (-42%)`, `Qwen4` `24.8 -> 15.6 ms (-37%)`.
+    - Ported `ggml_cuda_gather_gdn_prologue` and extended sibling pair `add_alloc_deps` to `GGML_TYPE_F16` / `GGML_TYPE_BF16`, enabling `f16_gemv_pair_sm60` on 100% of 48 GDN layers in `-sm tensor` (`mul_mat_vec_f_row_nc_sm60` `12,480 -> 0` calls, `f16_gemv_pair_sm60` `6,240` calls, `50.4 -> 30.1 ms` `-40.4%`).
+  - Gates: `test-backend-ops` (`GATED_DELTA_NET`, `MUL_MAT`) `3/3` PASS; zero CUDA kernel edits (`STACK:0` preserved); greedy coherence verified (`100%` deterministic across repeats on `27B-QAD` & `Flash-Next`).
+  - Warm `LD_LIBRARY_PATH`-isolated `ABBA` vs `bins/63_e970f1f` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `--temp 0 --top-k 20 --backend-sampling` for MTP):
+    - `27B-QAD (NVFP4)`: `tg128` **`43.87 -> 44.27 t/s (+0.91%)`**, `pp4` **`123.28 -> 124.37 (+0.88%)`**, `pp512` `430.01 -> 429.88 (-0.03%)`, `MTP3 code` **`63.50 -> 67.15 (+5.75%)`**, `MTP3 prose` **`66.00 -> 70.50 (+6.82%)`**.
+    - `Qwen4 UD-Q4_K_M`: `tg128` **`81.98 -> 82.49 (+0.62%)`**, `pp512` `1455.74 -> 1456.28 (+0.04%)` (`pp2048 -ub 2048` `1798.5 t/s` on `cuBLAS`), `MTP2 code` **`107.10 -> 111.00 (+3.64%)`**.
+    - `Flash-Next Coder Q4_K_M`: `tg128` **`43.75 -> 44.09 (+0.78%)`**, `pp512` `758.52 -> 757.98 (-0.07%)`, `MTP2 code` **`47.67 -> 49.07 (+2.94%)`**.
+  - Dead-ends verified & discarded: (1) inline `WRITE_Q8_H2` in `hc_attn_up` (`+0.45 us/call`, `ffn_down_shexp` TP2 is `K=512`, warm ABBA `tg128 82.09 -> 81.94`, reverted); (2) raising `GGML_Q_HFMA2_TILED_MAX_N` above `96` (`cuBLAS` beats tiled warm by `+4.7%` at `pp512` and `+15.0%` at `pp2048 -ub 2048`); (3) `NV_OPT_AR_Q8=1` (`27B-QAD` PPL `4.7798 -> 4.7920`, rejected to keep lossless `FP16` P2P AllReduce).
