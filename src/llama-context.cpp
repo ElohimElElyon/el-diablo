@@ -964,6 +964,23 @@ void llama_context::synchronize() {
                     row_cands[s * k_per + m] += off;
                 }
             }
+            if (sampling.logits.data != nullptr && row < sampling.logits_count.size() && sampling.logits_count[row] == cnt) {
+                float * row_logits = sampling.logits.data + (size_t) row * stride;
+                std::vector<std::pair<float, llama_token>> merged(cnt);
+                for (uint32_t m = 0; m < cnt; ++m) {
+                    merged[m] = { row_logits[m], row_cands[m] };
+                }
+                std::partial_sort(merged.begin(), merged.begin() + k_per, merged.end(),
+                    [](const std::pair<float, llama_token> & a, const std::pair<float, llama_token> & b) {
+                        return a.first > b.first || (a.first == b.first && a.second < b.second);
+                    });
+                for (uint32_t m = 0; m < k_per; ++m) {
+                    row_logits[m] = merged[m].first;
+                    row_cands[m]  = merged[m].second;
+                }
+                sampling.candidates_count[row] = k_per;
+                sampling.logits_count[row]     = k_per;
+            }
         }
     }
 
@@ -1738,16 +1755,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
     if (sampler && model.dev_output_is_meta()) {
-        // Allow vocab-sharded Meta GPU top-k (each shard computes local top-k, host merges n_devs*k candidates).
-        bool meta_supported = false;
-        if (llama_sampler_chain_n(sampler) == 1) {
-            const auto * s0 = llama_sampler_chain_get(sampler, 0);
-            const char * nm = s0 ? llama_sampler_name(s0) : nullptr;
-            if (nm && std::strncmp(nm, "top-k", 5) == 0) {
-                meta_supported = true;
-            }
-        }
-        if (!meta_supported) {
+        // Allow vocab-sharded Meta GPU top-k prefix (each shard computes local top-k, host merges to exact global top-k).
+        extern bool llama_sampler_meta_supported(const struct llama_sampler * smpl);
+        if (!llama_sampler_meta_supported(sampler)) {
             static bool warned = false;
             if (!warned) {
                 LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);

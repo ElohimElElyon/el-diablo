@@ -731,6 +731,38 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     delete chain;
 }
 
+extern "C" size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev);
+
+static bool llama_sampler_is_top_k(const struct llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface == &llama_sampler_empty_i) {
+        return false;
+    }
+    const char * nm = llama_sampler_name(smpl);
+    return nm != nullptr && std::strncmp(nm, "top-k", 5) == 0;
+}
+
+bool llama_sampler_meta_supported(const struct llama_sampler * smpl);
+bool llama_sampler_meta_supported(const struct llama_sampler * smpl) {
+    if (smpl == nullptr) {
+        return false;
+    }
+    const int n = llama_sampler_chain_n(smpl);
+    if (n <= 0) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        const auto * item = llama_sampler_chain_get(const_cast<struct llama_sampler *>(smpl), i);
+        if (item == nullptr) {
+            return false;
+        }
+        if (item->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        return llama_sampler_is_top_k(item);
+    }
+    return false;
+}
+
 static bool llama_sampler_chain_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -741,11 +773,33 @@ static bool llama_sampler_chain_backend_init(
 
     chain->is_init = true;
 
+    const bool is_meta = buft != nullptr &&
+        ggml_backend_meta_dev_n_devs_pub(ggml_backend_buft_get_device(buft)) > 1;
+
     bool res = true;
     bool backend_prefix = true;
+    bool meta_offloaded_top_k = false;
 
     for (auto & smpl : chain->samplers) {
         bool cur_prefix = backend_prefix;
+
+        if (is_meta) {
+            if (cur_prefix && smpl.ptr->iface == &llama_sampler_empty_i) {
+                cur_prefix = smpl.ptr->iface->backend_init(smpl.ptr, buft, n_outputs_max_per_seq);
+            } else if (cur_prefix && llama_sampler_is_top_k(smpl.ptr)) {
+                cur_prefix = smpl.ptr->iface->backend_init(smpl.ptr, buft, n_outputs_max_per_seq);
+                if (cur_prefix) {
+                    meta_offloaded_top_k = true;
+                }
+                backend_prefix = false; // stop Meta backend prefix after vocab-sharded top-k
+            } else {
+                cur_prefix = false;
+                backend_prefix = false;
+            }
+            smpl.is_backend = cur_prefix;
+            res = res && cur_prefix;
+            continue;
+        }
 
         // to be able to run a sampler on the backend, it has to:
         // - have the .backend_init() API implemented
@@ -763,6 +817,14 @@ static bool llama_sampler_chain_backend_init(
         backend_prefix = cur_prefix;
 
         res = res && cur_prefix;
+    }
+
+    if (is_meta && !meta_offloaded_top_k) {
+        for (auto & smpl : chain->samplers) {
+            smpl.is_backend = false;
+        }
+        chain->n_nodes = 0;
+        return false;
     }
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
