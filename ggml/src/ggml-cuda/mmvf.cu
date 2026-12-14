@@ -770,6 +770,94 @@ static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
 #endif
 }
 
+template <int ncols_dst>
+static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr_nc_sm60(
+        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        float * __restrict__ dst_ptr,
+        const int ncols, const int nrows,
+        const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+#if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr int MR = (ncols_dst <= 4) ? 4 : 2;
+    const int row0 = (blockIdx.x * 2 + threadIdx.y) * MR;
+    if (row0 >= nrows) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y    = sample_dst;
+
+    const half  * x   = x_ptr   + int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row0)*stride_row;
+    const float * y   = y_ptr   + int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    float       * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    half2 sumh2[MR][ncols_dst];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            sumh2[r][c] = make_half2(0.0f, 0.0f);
+        }
+    }
+
+    const int ncols8 = ncols >> 3;
+    for (int col8 = tid; col8 < ncols8; col8 += 32) {
+        half2 hy0[ncols_dst], hy1[ncols_dst], hy2[ncols_dst], hy3[ncols_dst];
+#pragma unroll
+        for (int c = 0; c < ncols_dst; ++c) {
+            const float4 * yc = reinterpret_cast<const float4 *>(y + int64_t(c) * stride_col_y);
+            const float4 f0 = yc[col8 * 2 + 0];
+            const float4 f1 = yc[col8 * 2 + 1];
+            hy0[c] = __float22half2_rn(make_float2(f0.x, f0.y));
+            hy1[c] = __float22half2_rn(make_float2(f0.z, f0.w));
+            hy2[c] = __float22half2_rn(make_float2(f1.x, f1.y));
+            hy3[c] = __float22half2_rn(make_float2(f1.z, f1.w));
+        }
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            if (row0 + r < nrows) {
+                // Reuse each 16B weight load across all ncols_dst columns to stay HBM-bound on sm_60.
+                const uint4 uw = *reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col8 << 3));
+                const half2 w0 = *reinterpret_cast<const half2 *>(&uw.x);
+                const half2 w1 = *reinterpret_cast<const half2 *>(&uw.y);
+                const half2 w2 = *reinterpret_cast<const half2 *>(&uw.z);
+                const half2 w3 = *reinterpret_cast<const half2 *>(&uw.w);
+#pragma unroll
+                for (int c = 0; c < ncols_dst; ++c) {
+                    sumh2[r][c] = __hfma2(w0, hy0[c], sumh2[r][c]);
+                    sumh2[r][c] = __hfma2(w1, hy1[c], sumh2[r][c]);
+                    sumh2[r][c] = __hfma2(w2, hy2[c], sumh2[r][c]);
+                    sumh2[r][c] = __hfma2(w3, hy3[c], sumh2[r][c]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        if (row0 + r < nrows) {
+#pragma unroll
+            for (int c = 0; c < ncols_dst; ++c) {
+                float val = __low2float(sumh2[r][c]) + __high2float(sumh2[r][c]);
+                val = warp_reduce_sum<32>(val);
+                if (tid == 0) {
+                    dst[int64_t(c) * stride_col_dst + row0 + r] = val;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x_ptr, y_ptr, dst_ptr, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+#endif
+}
+
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
 void launch_mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -820,6 +908,29 @@ void launch_mul_mat_vec_f_cuda(
                     channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                     sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
             }
+            return;
+        }
+    }
+
+    if constexpr (std::is_same_v<T, half> && std::is_same_v<type_acc, half> &&
+                  std::is_same_v<T_y, float> && ncols_dst >= 2 && ncols_dst <= 8 && !is_multi_token_id) {
+        const bool has_any_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr ||
+                                    fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
+                                    fusion.gate_scale != nullptr;
+        if (nv_opt_global() && nv_is_130(cc) && ids == nullptr && !has_any_fusion &&
+            nrows >= 32 && (ncols % 8 == 0) && (stride_row % 8 == 0) &&
+            (((uintptr_t) x & 15) == 0) && (((uintptr_t) y & 15) == 0) &&
+            (stride_col_y % 4 == 0) &&
+            (stride_channel_x % 8 == 0) && (stride_sample_x % 8 == 0) &&
+            (stride_channel_y % 4 == 0) && (stride_sample_y % 4 == 0)) {
+            constexpr int MR = (ncols_dst <= 4) ? 4 : 2;
+            const dim3 grid_mr((unsigned int) ((nrows + 2 * MR - 1) / (2 * MR)), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+            const dim3 block_mr(32, 2, 1);
+            mul_mat_vec_f_mr_nc_sm60<ncols_dst><<<grid_mr, block_mr, 0, stream>>>(
+                x, y, dst, (int) ncols, (int) nrows,
+                (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
             return;
         }
     }
@@ -1045,7 +1156,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     // the fused GLU path gets the GLU node as dst, which carries no matmul precision, so it accumulates in F32
     // (FP8 E4M3 on NV130/NV168 uses HFMA2 accumulation when NV_OPT_FP8 != 0)
     const bool allow_fp16_acc = fast_fp16_available(cc) &&
-                                (!(fusion && fusion->gate) || (src0->type == GGML_TYPE_F8_E4M3 && nv_is_130(cc) && nv_opt_fp8())) &&
+                                (!(fusion && fusion->gate) || ((src0->type == GGML_TYPE_F8_E4M3 && nv_is_130(cc) && nv_opt_fp8()) || (src0->type == GGML_TYPE_F16 && nv_is_130(cc) && nv_opt_global()))) &&
                                 (src0->type != GGML_TYPE_F8_E4M3 || (nv_is_130(cc) && nv_opt_fp8()));
     const enum ggml_prec prec = allow_fp16_acc ? ggml_prec_get_acc(dst) : GGML_PREC_F32;
 

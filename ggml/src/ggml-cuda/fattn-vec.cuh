@@ -649,7 +649,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
-#if defined(FLASH_ATTN_AVAILABLE) && (NV130 || NV168)
+#if defined(FLASH_ATTN_AVAILABLE) && (NV130 || NV134 || NV168)
     const char * Q_ptr     = (const char *) Q_ptr_f2;
     const char * mask_ptr  = (const char *) mask_ptr_h;
     const char * sinks_ptr = (const char *) sinks_ptr_f;
@@ -700,6 +700,9 @@ static __global__ void flash_attn_ext_vec_hfma2(
     constexpr bool fast_hfma2_kv = fast_f8_kv || fast_fp4_v;
 #ifdef V_DOT2_F32_F16_AVAILABLE
     constexpr bool fp16_vec_acc = true;
+#elif NV134
+    // GP104 (sm_61) has 1/64-rate FP16; keep Q_reg, KQ, and VKQ in FP32.
+    constexpr bool fp16_vec_acc = false;
 #else
     constexpr bool fp16_vec_acc = fast_hfma2_kv;
 #endif
@@ -799,7 +802,8 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
         __syncthreads();
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3 || type_K == GGML_TYPE_NVFP4) {
-        const float q_scale = fast_f8_k ? (scale * 64.0f) : ((fast_fp4_k && fast_hfma2_kv) ? (scale * 256.0f) : scale);
+        const float q_scale = fast_f8_k ? (fp16_vec_acc ? (scale * 64.0f) : (scale * 256.0f))
+                                        : ((fast_fp4_k && fp16_vec_acc && fast_hfma2_kv) ? (scale * 256.0f) : scale);
         if constexpr ((fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) && (D % (nthreads_KQ * 16) == 0)) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -818,35 +822,59 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         ggml_cuda_memcpy_1<sizeof(f3)>(&f3, Q_j + i + 12);
                     }
                     const int base = i0 / (2 * nthreads_KQ);
-                    if constexpr (fast_f8_k) {
-                        Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.z*q_scale);
-                        Q_reg[j][base + 1] = make_half2(f0.y*q_scale, f0.w*q_scale);
-                        Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.z*q_scale);
-                        Q_reg[j][base + 3] = make_half2(f1.y*q_scale, f1.w*q_scale);
-                        Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.z*q_scale);
-                        Q_reg[j][base + 5] = make_half2(f2.y*q_scale, f2.w*q_scale);
-                        Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.z*q_scale);
-                        Q_reg[j][base + 7] = make_half2(f3.y*q_scale, f3.w*q_scale);
+                    if constexpr (fp16_vec_acc) {
+                        if constexpr (fast_f8_k) {
+                            Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.z*q_scale);
+                            Q_reg[j][base + 1] = make_half2(f0.y*q_scale, f0.w*q_scale);
+                            Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.z*q_scale);
+                            Q_reg[j][base + 3] = make_half2(f1.y*q_scale, f1.w*q_scale);
+                            Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.z*q_scale);
+                            Q_reg[j][base + 5] = make_half2(f2.y*q_scale, f2.w*q_scale);
+                            Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.z*q_scale);
+                            Q_reg[j][base + 7] = make_half2(f3.y*q_scale, f3.w*q_scale);
+                        } else {
+                            Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.y*q_scale);
+                            Q_reg[j][base + 1] = make_half2(f0.z*q_scale, f0.w*q_scale);
+                            Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.y*q_scale);
+                            Q_reg[j][base + 3] = make_half2(f1.z*q_scale, f1.w*q_scale);
+                            Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.y*q_scale);
+                            Q_reg[j][base + 5] = make_half2(f2.z*q_scale, f2.w*q_scale);
+                            Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.y*q_scale);
+                            Q_reg[j][base + 7] = make_half2(f3.z*q_scale, f3.w*q_scale);
+                        }
                     } else {
-                        Q_reg[j][base + 0] = make_half2(f0.x*q_scale, f0.y*q_scale);
-                        Q_reg[j][base + 1] = make_half2(f0.z*q_scale, f0.w*q_scale);
-                        Q_reg[j][base + 2] = make_half2(f1.x*q_scale, f1.y*q_scale);
-                        Q_reg[j][base + 3] = make_half2(f1.z*q_scale, f1.w*q_scale);
-                        Q_reg[j][base + 4] = make_half2(f2.x*q_scale, f2.y*q_scale);
-                        Q_reg[j][base + 5] = make_half2(f2.z*q_scale, f2.w*q_scale);
-                        Q_reg[j][base + 6] = make_half2(f3.x*q_scale, f3.y*q_scale);
-                        Q_reg[j][base + 7] = make_half2(f3.z*q_scale, f3.w*q_scale);
+                        if constexpr (fast_f8_k) {
+                            Q_reg[j][base + 0] = make_float2(f0.x*q_scale, f0.z*q_scale);
+                            Q_reg[j][base + 1] = make_float2(f0.y*q_scale, f0.w*q_scale);
+                            Q_reg[j][base + 2] = make_float2(f1.x*q_scale, f1.z*q_scale);
+                            Q_reg[j][base + 3] = make_float2(f1.y*q_scale, f1.w*q_scale);
+                            Q_reg[j][base + 4] = make_float2(f2.x*q_scale, f2.z*q_scale);
+                            Q_reg[j][base + 5] = make_float2(f2.y*q_scale, f2.w*q_scale);
+                            Q_reg[j][base + 6] = make_float2(f3.x*q_scale, f3.z*q_scale);
+                            Q_reg[j][base + 7] = make_float2(f3.y*q_scale, f3.w*q_scale);
+                        } else {
+                            Q_reg[j][base + 0] = make_float2(f0.x*q_scale, f0.y*q_scale);
+                            Q_reg[j][base + 1] = make_float2(f0.z*q_scale, f0.w*q_scale);
+                            Q_reg[j][base + 2] = make_float2(f1.x*q_scale, f1.y*q_scale);
+                            Q_reg[j][base + 3] = make_float2(f1.z*q_scale, f1.w*q_scale);
+                            Q_reg[j][base + 4] = make_float2(f2.x*q_scale, f2.y*q_scale);
+                            Q_reg[j][base + 5] = make_float2(f2.z*q_scale, f2.w*q_scale);
+                            Q_reg[j][base + 6] = make_float2(f3.x*q_scale, f3.y*q_scale);
+                            Q_reg[j][base + 7] = make_float2(f3.z*q_scale, f3.w*q_scale);
+                        }
                     }
                 }
+                if constexpr (fp16_vec_acc) {
 #pragma unroll
-                for (int k = 0; k < (D/2)/nthreads_KQ; ++k) {
-                    uint32_t q_bits;
-                    memcpy(&q_bits, &Q_reg[j][k], sizeof(q_bits));
-                    asm volatile("" : "+r"(q_bits));
-                    memcpy(&Q_reg[j][k], &q_bits, sizeof(q_bits));
+                    for (int k = 0; k < (D/2)/nthreads_KQ; ++k) {
+                        uint32_t q_bits;
+                        memcpy(&q_bits, &Q_reg[j][k], sizeof(q_bits));
+                        asm volatile("" : "+r"(q_bits));
+                        memcpy(&Q_reg[j][k], &q_bits, sizeof(q_bits));
+                    }
                 }
             }
-        } else if constexpr (fast_f8_k && (D % (nthreads_KQ * 8) == 0)) {
+        } else if constexpr (fp16_vec_acc && fast_f8_k && (D % (nthreads_KQ * 8) == 0)) {
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 const float * Q_j = (const float *) (Q + (j % ncols2)*nb02 + (j / ncols2)*nb01);
@@ -934,10 +962,20 @@ static __global__ void flash_attn_ext_vec_hfma2(
 
             if constexpr (fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) {
                 float sums[ncols];
-                if constexpr (fast_f8_k) {
-                    vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                if constexpr (fp16_vec_acc) {
+                    if constexpr (fast_f8_k) {
+                        vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                    } else {
+                        vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                    }
                 } else {
-                    vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    if constexpr (fast_f8_k) {
+                        vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                    } else {
+                        vec_dot_fattn_vec_KQ_nvfp4_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                    }
+#endif
                 }
                 const float mask_val = (ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
 #pragma unroll
@@ -1107,17 +1145,47 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 for (int j = 0; j < ncols; ++j) {
                     KQ_k[j] = KQ[j*nthreads + k];
                 }
+                if constexpr (fast_fp4_v) {
 #pragma unroll
-                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                    float2 tmp[V_rows_per_thread/2];
-                    dequantize_V(V + k*nb21, tmp,
-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*8) {
+                        const int i_V = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*16;
+                        const int ib  = i_V / QK_NVFP4;
+                        const int sub = (i_V / QK_NVFP4_SUB) & 3;
+                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_cur + ib;
+                        uint2 u2;
+                        ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, V_blk->qs + sub*(QK_NVFP4_SUB / 2));
+                        const float d_scaled = no_fp4_ue4m3_to_float(V_blk->d[sub]) * 16384.0f;
+                        half2 h[8];
+                        no_fp4_e2m1x8_to_half2x4_raw(u2.x, h[0], h[1], h[4], h[5]);
+                        no_fp4_e2m1x8_to_half2x4_raw(u2.y, h[2], h[3], h[6], h[7]);
+                        float2 tmp[8];
 #pragma unroll
-                    for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < 8; ++i_VKQ_1) {
+                            tmp[i_VKQ_1] = __half22float2(h[i_VKQ_1]);
+                        }
 #pragma unroll
                         for (int j = 0; j < ncols; ++j) {
-                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
-                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
+                            const float kd = KQ_k[j] * d_scaled;
+#pragma unroll
+                            for (int i_VKQ_1 = 0; i_VKQ_1 < 8; ++i_VKQ_1) {
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x * kd;
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y * kd;
+                            }
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                        float2 tmp[V_rows_per_thread/2];
+                        dequantize_V(V + k*nb21, tmp,
+                            2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
+#pragma unroll
+                        for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+#pragma unroll
+                            for (int j = 0; j < ncols; ++j) {
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
+                                VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
+                            }
                         }
                     }
                 }
@@ -1241,11 +1309,25 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 VKQ[j_VKQ][i_VKQ_0/nthreads_V].x *= kqmax_scale;
                 VKQ[j_VKQ][i_VKQ_0/nthreads_V].y *= kqmax_scale;
             }
+            if constexpr (fast_fp4_v) {
 #pragma unroll
-            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                const int i_VKQ = i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*(V_rows_per_thread/2);
-                ggml_cuda_memcpy_1<V_rows_per_thread/2*sizeof(float)>(VKQ_tmp + i_VKQ,                       &VKQ[j_VKQ][i_VKQ_0/nthreads_V]);
-                ggml_cuda_memcpy_1<V_rows_per_thread/2*sizeof(float)>(VKQ_tmp + i_VKQ + V_rows_per_thread/4, &VKQ[j_VKQ][i_VKQ_0/nthreads_V + V_rows_per_thread/4]);
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*8) {
+                    const int i_VKQ = i_VKQ_0 + (threadIdx.x % nthreads_V)*8;
+                    const int rb = i_VKQ_0 / nthreads_V;
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 0, &VKQ[j_VKQ][rb + 0]);
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 2, &VKQ[j_VKQ][rb + 2]);
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 4, &VKQ[j_VKQ][rb + 4]);
+                    ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + 6, &VKQ[j_VKQ][rb + 6]);
+                }
+            } else {
+#pragma unroll
+                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                    const int i_VKQ = i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*(V_rows_per_thread/2);
+#pragma unroll
+                    for (int j = 0; j < V_rows_per_thread/2; j += 2) {
+                        ggml_cuda_memcpy_1<16>(VKQ_tmp + i_VKQ + j, &VKQ[j_VKQ][i_VKQ_0/nthreads_V + j]);
+                    }
+                }
             }
         }
 
@@ -1300,7 +1382,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
               ne31, ne32, ne33,
               s31,  s32,  s33, bias);
     NO_DEVICE_CODE;
-#endif // defined(FLASH_ATTN_AVAILABLE) && (NV130 || NV168)
+#endif // defined(FLASH_ATTN_AVAILABLE) && (NV130 || NV134 || NV168)
 }
 
 template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1>
@@ -1345,9 +1427,10 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     const bool can_gqa_q8 = q8_kv && can_gqa && (gqa_ratio % 2 == 0) &&
         q8_gqa_blocks >= int64_t(nv_thresh::fa_q8_gqa_min_blk_per_sm) * nsm;
     const bool use_hfma2_chip = nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc);
+    const bool use_nv134_fp4  = nv_is_134(cc) && (type_V == GGML_TYPE_NVFP4);
     const bool f8_k_aligned = (type_K != GGML_TYPE_F8_E4M3) ||
         (dst->src[1]->nb[1] % 16 == 0 && reinterpret_cast<uintptr_t>(dst->src[1]->data) % 16 == 0);
-    if (nv_opt_fa() && use_hfma2_chip &&
+    if (nv_opt_fa() && (use_hfma2_chip || use_nv134_fp4) &&
             !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
             (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2])) &&
             (!fast_kv || f8_k_aligned)) {

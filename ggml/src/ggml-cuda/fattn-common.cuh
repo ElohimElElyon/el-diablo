@@ -293,6 +293,44 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
 #endif
 }
 
+#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int D, int nthreads, int ncols>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32(
+    const char * GGML_CUDA_RESTRICT K_c, const float2 (&Q_reg)[ncols][(D/2)/nthreads], float (&sums)[ncols]) {
+    static_assert(D % (nthreads * 16) == 0, "bad D");
+    const uint8_t * K_f8 = (const uint8_t *) K_c;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        sums[j] = 0.0f;
+    }
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 16) {
+        uint4 u4;
+        ggml_cuda_memcpy_1<sizeof(uint4)>(&u4, K_f8 + k_KQ_0 + (threadIdx.x % nthreads) * 16);
+        half2 h[8];
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.x, h[0], h[1]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.y, h[2], h[3]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.z, h[4], h[5]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.w, h[6], h[7]);
+        float2 kf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            kf[i] = __half22float2(h[i]);
+        }
+        const int q_off = k_KQ_0 / (2 * nthreads);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc += kf[i].x * Q_reg[j][q_off + i].x + kf[i].y * Q_reg[j][q_off + i].y;
+            }
+            sums[j] += acc;
+        }
+    }
+}
+#endif
+
 template <int D, int nthreads, int ncols>
 static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2(
     const char * GGML_CUDA_RESTRICT K_c, const half2 (&Q_reg)[ncols][(D/2)/nthreads], float (&sums)[ncols]) {
@@ -585,6 +623,51 @@ static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2(
 #endif
 }
 
+#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int D, int nthreads, int ncols>
+static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_nvfp4_multi_f32(
+    const char * GGML_CUDA_RESTRICT K_c, const float2 (&Q_reg)[ncols][(D/2)/nthreads], float (&sums)[ncols]) {
+    static_assert(D % (nthreads * 16) == 0, "bad D");
+    const block_nvfp4 * K_nvfp4 = (const block_nvfp4 *) K_c;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        sums[j] = 0.0f;
+    }
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads * 16) {
+        const int k_KQ = k_KQ_0 + (threadIdx.x % nthreads) * 16;
+        const int ib   = k_KQ / QK_NVFP4;
+        const int sub  = (k_KQ / QK_NVFP4_SUB) & 3;
+
+        uint2 u2;
+        // block_nvfp4 is 36 bytes (4-byte aligned).
+        ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, K_nvfp4[ib].qs + sub * (QK_NVFP4_SUB / 2));
+
+        half2 h[8];
+        no_fp4_e2m1x8_to_half2x4_raw(u2.x, h[0], h[1], h[4], h[5]);
+        no_fp4_e2m1x8_to_half2x4_raw(u2.y, h[2], h[3], h[6], h[7]);
+        float2 kf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            kf[i] = __half22float2(h[i]);
+        }
+
+        // w_raw is * 2^-14; fold 2^14 into the FP32 sub-block scale.
+        const float d = no_fp4_ue4m3_to_float(K_nvfp4[ib].d[sub]) * 16384.0f;
+        const int q_off = k_KQ_0 / (2 * nthreads);
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc += kf[i].x * Q_reg[j][q_off + i].x + kf[i].y * Q_reg[j][q_off + i].y;
+            }
+            sums[j] += acc * d;
+        }
+    }
+}
+#endif
+
 template <int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
@@ -608,11 +691,22 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_nvfp4(
         ggml_cuda_memcpy_1<sizeof(q4)>(&q4, K_nvfp4[ib].qs + sub*(QK_NVFP4_SUB / 2) + j0);
         q4 >>= shift;
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FP16_AVAILABLE)
+        // Register-only E2M1 unpack avoids per-nibble LDG.E.CI.U8 + I2F from kvalues_mxfp4.
+        const uint32_t u_lo = ((q4 << 4) & 0x80808080u) | ((q4 << 1) & 0x0E0E0E0Eu);
+        const uint32_t r01  = __byte_perm(u_lo, 0u, 0x1404u);
+        const uint32_t r23  = __byte_perm(u_lo, 0u, 0x3424u);
+        const float2 f01    = __half22float2(*reinterpret_cast<const half2 *>(&r01));
+        const float2 f23    = __half22float2(*reinterpret_cast<const half2 *>(&r23));
+        const float d       = no_fp4_ue4m3_to_float(K_nvfp4[ib].d[sub]) * 16384.0f;
+        const float k0 = f01.x, k1 = f01.y, k2 = f23.x, k3 = f23.y;
+#else
         const float d  = ggml_cuda_ue4m3_to_fp32(K_nvfp4[ib].d[sub]);
         const float k0 = kvalues_mxfp4[(q4 >>  0) & 0x0F];
         const float k1 = kvalues_mxfp4[(q4 >>  8) & 0x0F];
         const float k2 = kvalues_mxfp4[(q4 >> 16) & 0x0F];
         const float k3 = kvalues_mxfp4[(q4 >> 24) & 0x0F];
+#endif
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
         const half * qh = (const half *) Q_v + k_KQ_0/nthreads;
@@ -1038,6 +1132,27 @@ static __device__ __forceinline__ void dequantize_V_nvfp4(const void * GGML_CUDA
     const int     ins   = inb % QK_NVFP4_SUB;
     const int     j0    = ins % (QK_NVFP4_SUB / 2);
     const int     shift = (ins / (QK_NVFP4_SUB / 2)) * 4;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FP16_AVAILABLE)
+    if constexpr (std::is_same_v<T, float> && (ne == 4 || ne == 8)) {
+        // Register-only E2M1 unpack avoids per-nibble LDG.E.CI.U8 + I2F from kvalues_mxfp4.
+        const float d = no_fp4_ue4m3_to_float(x[ib].d[sub]) * 16384.0f;
+#pragma unroll
+        for (int c = 0; c < ne / 4; ++c) {
+            uint32_t q4;
+            ggml_cuda_memcpy_1<sizeof(q4)>(&q4, x[ib].qs + sub * (QK_NVFP4_SUB / 2) + j0 + c * 4);
+            q4 >>= shift;
+            const uint32_t u_lo = ((q4 << 4) & 0x80808080u) | ((q4 << 1) & 0x0E0E0E0Eu);
+            const uint32_t r01  = __byte_perm(u_lo, 0u, 0x1404u);
+            const uint32_t r23  = __byte_perm(u_lo, 0u, 0x3424u);
+            const float2 f01    = __half22float2(*reinterpret_cast<const half2 *>(&r01));
+            const float2 f23    = __half22float2(*reinterpret_cast<const half2 *>(&r23));
+            ((float2 *) dst)[c * 2 + 0] = make_float2(f01.x * d, f01.y * d);
+            ((float2 *) dst)[c * 2 + 1] = make_float2(f23.x * d, f23.y * d);
+        }
+        return;
+    }
+#endif
 
     uint8_t qs[ne];
     ggml_cuda_memcpy_1<ne>(qs, x[ib].qs + sub * (QK_NVFP4_SUB / 2) + j0);
