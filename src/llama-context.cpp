@@ -787,7 +787,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = { nullptr, nullptr };
+    last_gf_sched_idx  = -1;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1093,7 +1094,8 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = nullptr;
+        gf_res_prev_active = { nullptr, nullptr };
+        last_gf_sched_idx  = -1;
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1916,18 +1918,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
-    ggml_backend_sched_t active_sched = (n_outputs == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+    const int sched_idx = (n_outputs == 0 && sched_no_out) ? 0 : 1;
+    ggml_backend_sched_t active_sched = (sched_idx == 0) ? sched_no_out.get() : sched.get();
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && (gf_res_prev_active == res || sched_no_out != nullptr) && res->can_reuse(gparams)) {
+    const bool can_cross_reuse = (last_gf_sched_idx == sched_idx) || (ggml_backend_sched_get_n_splits(active_sched) == 1);
+    if (!graph_reuse_disable && gf_res_prev_active[sched_idx] == res && can_cross_reuse && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
-        gf_res_prev_active = nullptr;
+        gf_res_prev_active[sched_idx] = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(active_sched);
@@ -1951,7 +1955,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        gf_res_prev_active[sched_idx] = res;
     }
 
     // set the input data for the input tensors
@@ -1964,6 +1968,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    last_gf_sched_idx = sched_idx;
     const bool swap_sched = (active_sched != sched.get());
     if (swap_sched) {
         std::swap(sched, sched_no_out);
@@ -3184,7 +3189,8 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = nullptr;
+    gf_res_prev_active = { nullptr, nullptr };
+    last_gf_sched_idx  = -1;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4503,7 +4509,8 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
+            gf_res_prev_active = { nullptr, nullptr };
+            last_gf_sched_idx  = -1;
             res->reset();
 
             auto * gf = model.build_graph(gparams);

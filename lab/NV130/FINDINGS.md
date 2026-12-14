@@ -358,3 +358,15 @@
     - `P104 Qwen4-Q5` (`--moe-cache-mib 1900 --moe-cache-cpu-share 1.00`, `MTP n=2`): **`40.35 -> 42.25 t/s (+4.71%)`**.
     - `27B-QAD` (`150 W` vs `250 W` PL check): `pp512 432.69 -> 453.23 (+4.75%)`, `pp4 123.86 -> 125.31 (+1.17%)`, `tg128 43.67 -> 43.64 (-0.07%)`, `MTP n=3 CODE 85.30 -> 87.00 (+1.99%)` (peak `191.5 W`, `1227 -> 1328 MHz`).
   - Reverted dead-end: `q5k_gemm_small_n_hfma2_sm60` / `q6k_gemm_small_n_hfma2_sm60` pointer-hoisting increased register pressure and regressed `Qwen4-Q5` `pp2..pp4` by `-0.52..-1.11%`.
+
+- **2026-12-14 — MoE `sm_60` HFMA2 completion (`q5k_gemv_sb1` + in-CTA SMEM Y-pack + fused `IQ4_XS` + `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`Q2_0` PP512) + MTP CPU-sampling crash fix (`62_*`):**
+  - `src/llama-context.h`, `src/llama-context.cpp`: per-scheduler `gf_res_prev_active[2]` + `last_gf_sched_idx` gating cross-scheduler graph reuse on `ggml_backend_sched_get_n_splits(active_sched) == 1` — fixes `GGML_ASSERT(bcj.nodes[slot][i])` in `ggml-backend-meta.cpp` when CPU sampling (`--reasoning-budget`) splits graphs across Meta/CPU.
+  - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`, `nv130-q-hfma2.cuh`:
+    - Added `q5k_gemv_sb1_hfma2_sm60` (`8` lanes/row, `8` rows/CTA, `100%` active lanes vs `25%` in generic `q5k_gemv_n1` on TP-sharded `K=256` `ffn_down_exps`).
+    - Moved `Y` packing into `640B` in-CTA SMEM for both `q5k_gemv_sb1_hfma2_sm60` and `q6k_gemv_sb1_hfma2_sm60` (eliminates `q_pack_y16_sm60` launches on `n_sb == 1`).
+    - Added fused `gate+up` `IQ4_XS` MoE `mul_mat_id` `N=1..8` (`iq4_gemv_warp_hfma2_sm60<2, true, true>`) and tiled `q_hfma2_tiled_mmid_sm60` / `q_hfma2_load_tile_w` support for `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_0`.
+  - Gates: `STACK:0` on `sm_60` & `sm_61`; `test-backend-ops` `MUL_MAT` & `MUL_MAT_ID` PASS on `q4_K`, `q5_K`, `q6_K`, `iq4_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `q2_0`; `llama-server` `27B-QAD` `3859`-tok prompt + `reasoning_budget` PASS.
+  - Warm `ABBA` vs `bins/61_2207fbd` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`):
+    - `Qwen4 UD-Q4_K_M`: `tg128` **`75.48 -> 81.25 t/s (+7.64%)`**, `pp4` **`175.93 -> 203.83 (+15.86%)`**, `MTP2 CODE` **`82.90 -> 93.90 (+13.27%)`** (now faster than `UD-Q5_K_XL`).
+    - `Qwen4 UD-Q5_K_XL`: `tg128` **`79.03 -> 81.06 t/s (+2.58%)`**, `pp4` **`195.47 -> 200.70 (+2.68%)`**.
+    - `Flash-Next Coder Q4_K_M`: `pp512` **`600.50 -> 741.53 t/s (+23.48%)`**, `pp4` **`93.01 -> 95.09 (+2.24%)`**, `tg128` **`43.32 -> 43.84 (+1.21%)`**.

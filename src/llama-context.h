@@ -468,7 +468,8 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     ggml_backend_sched_ptr sched_no_out;
-    llm_graph_result * gf_res_prev_active = nullptr;
+    std::array<llm_graph_result *, 2> gf_res_prev_active = { nullptr, nullptr };
+    int last_gf_sched_idx = -1;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
