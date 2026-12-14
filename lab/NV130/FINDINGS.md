@@ -370,3 +370,19 @@
     - `Qwen4 UD-Q4_K_M`: `tg128` **`75.48 -> 81.25 t/s (+7.64%)`**, `pp4` **`175.93 -> 203.83 (+15.86%)`**, `MTP2 CODE` **`82.90 -> 93.90 (+13.27%)`** (now faster than `UD-Q5_K_XL`).
     - `Qwen4 UD-Q5_K_XL`: `tg128` **`79.03 -> 81.06 t/s (+2.58%)`**, `pp4` **`195.47 -> 200.70 (+2.68%)`**.
     - `Flash-Next Coder Q4_K_M`: `pp512` **`600.50 -> 741.53 t/s (+23.48%)`**, `pp4` **`93.01 -> 95.09 (+2.24%)`**, `tg128` **`43.32 -> 43.84 (+1.21%)`**.
+
+- **2026-12-14 — Pipelined `q_hfma2_tiled_mmid_sm60` (`BN=32` + SB cache + double-buffered SMEM + `LDS.128` `sY`) & HC `half2` pre-pack (`63_*`):**
+  - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`:
+    - Double-buffered `sW[2][64][17]` + `sY[2][BN][20]` in `q_hfma2_tiled_mmid_sm60` (1 `__syncthreads()` per `b32` instead of 2, keeping `CAP4` `16384B` dynamic SMEM cap).
+    - Added software-pipelined register super-block cache (`q_hfma2_sb_cache`: `LDG.128` `hdr`/`qs`/`qh` hoisted across `b32` for `Q4_K`/`Q5_K`, `uint2` for `Q6_K`, hoisted scales/prefetch for `IQ4_XS`/`IQ4_NL`/`IQ3_S`/`IQ3_XXS`/`IQ2_S`) issued ahead of the `HFMA2` loop, `LDS.128` broadcast reads on `sY`, and `bn = (n_eff < 16) ? 16 : 32` (`BN=32` at `pp512`).
+    - Total `q_hfma2_tiled_mmid_sm60` on `Qwen4 UD-Q4_K_M` `pp512`: **`250.3 -> 191.8 ms (-23.4%)`** (`Q5_K gate+up -35.7%`, `Q5_K down -25.1%`, `Q4_K gate+up -24.5%`, `Q6_K down -22.5%`).
+  - `ggml/src/ggml-cuda/nv130-norm-fp4.cu`:
+    - Replaced unused `sm_60` `block_q8_1` write in `dsv4_hc_post_rms_norm_mul_q8_1_f32` with pre-packed `hc_y_h2_blk` (`80B`/block tagged `GGML_TYPE_COUNT` in `q8_1_cache`) consumed directly by `q8_0_hc_down_scale_silu_packed_sm60` (eliminates 260x redundant `Y` packing: `pp4` `22.15 -> 16.80 us` `-24.2%`, `tg` `9.69 -> 9.32 us` at P100 launch+HBM2 floor).
+    - Refined `sm_60` `can_q8` consumer check in `ggml_cuda_try_hc_up_pre_q8_1` so MoE `hc_ffn_up` (40 layers) skips dead `WRITE_Q8` and launches `grid = n_embd / 8` (`256` CTAs, eliminating the 8-SM tail wave: `11.20 -> 10.39 us`). Note: `__frcp_rn`/`__expf` on `sm_60` expanded into 26 `SYNC` branches (`17.5 -> 26.7 us` on `BN=4`), reverted to standard `1.0f / (1.0f + expf(...))`.
+  - Gates: `372/372` checked kernels `STACK:0` (`sm_60`+`sm_61`+`sm_75`), `test-backend-ops` `MUL_MAT_ID` `292/292` (all 9 MoE quants) + `MUL_MAT` `q8_0` `127/127` PASS, greedy coherence verified on `Qwen4` and `Flash-Next` (`100%` char-exact on `Flash-Next`).
+  - Warm `ABBA` vs `bins/62_147e05a` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, warm `A2 -> B`):
+    - `Qwen4 UD-Q4_K_M`: `pp512` **`1342.91 -> 1455.68 t/s (+8.40%)`**, `pp2048` **`1281.44 -> 1390.63 (+8.52%)`**, `pp4` **`203.81 -> 207.04 (+1.58%)`**, `tg128` **`81.55 -> 81.92 (+0.46%)`**.
+    - `Qwen4 UD-Q5_K_XL`: `pp512` **`1257.26 -> 1435.17 t/s (+14.15%)`**, `pp2048` **`1208.75 -> 1372.01 (+13.51%)`**, `tg128` **`81.27 -> 81.48 (+0.27%)`**.
+    - `Qwen4 UD-Q6_K_XL`: `pp512` **`1186.63 -> 1417.44 t/s (+19.45%)`**, `pp2048` **`1151.26 -> 1355.97 (+17.78%)`**, `tg128` **`80.76 -> 81.19 (+0.53%)`**.
+    - `Flash-Next Coder Q4_K_M`: `pp512` **`747.15 -> 759.48 t/s (+1.65%)`**, `pp2048` **`723.57 -> 737.16 (+1.88%)`**, `tg128` `43.92 -> 43.79 (-0.30%)`.
+    - `27B-QAD (NVFP4)`: `pp512` `429.31 -> 429.24 (-0.02%)`, `tg128` `43.88 -> 43.89 (+0.02%)`.

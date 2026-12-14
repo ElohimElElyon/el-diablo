@@ -3391,10 +3391,324 @@ bool ggml_cuda_mul_mat_q_hfma2(
 
 
 // ---------------------------------------------------------------------------
-// MoE MUL_MAT_ID: Expert-Grouped SMEM-Tiled HFMA2 (Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K)
+// MoE MUL_MAT_ID: Expert-Grouped SMEM-Tiled HFMA2 (Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K / IQ*)
 // Uses mm_ids_helper (tile_spec + ids_dst) to group tokens per expert (BN=16/32)
 // and fuses [gate, up] -> GLU in a single pass sharing sY when HAS_GATE=true.
+// Double-buffers sW/sY (1 barrier/b32) and caches Q4_K/Q5_K/IQ4_XS super-block headers
+// and packed qs/qh words in registers across b32 steps within each 256-elem super-block.
 // ---------------------------------------------------------------------------
+#if NV130
+template <ggml_type TYPE, bool X_PADDED>
+struct q_hfma2_sb_cache {
+    uint4    hdr;
+    float    d_sb, m_sb;
+    uint32_t sc0, sc1, sc2;
+    uint4    qs_v;
+    uint4    qh_v;
+    half     d_raw;
+    int8_t   q6_sc_raw;
+    uint16_t iq4_sh;
+    uint32_t iq4_sl;
+    uint2    iq4_q2;
+    uint32_t iq_aux;
+    uint32_t iq_q32;
+    uint16_t iq_s16;
+    uint8_t  iq_qh8;
+    uint8_t  iq_sc8;
+
+    __device__ __forceinline__ void prefetch_w(
+            const uint8_t * __restrict__ mat_ptr, int row, int nb01, int n_sb, int b32, int w_h) {
+        if constexpr (TYPE == GGML_TYPE_Q4_K) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb      = b32 >> 3;
+            const int b_in_sb = b32 & 7;
+            const int il      = b_in_sb >> 1;
+            const block_q4_K * blk = reinterpret_cast<const block_q4_K *>(row_ptr) + sb;
+            if (b_in_sb == 0) {
+                hdr = __ldg(reinterpret_cast<const uint4 *>(blk));
+            }
+            if ((b_in_sb & 1) == 0) {
+                qs_v = __ldg(reinterpret_cast<const uint4 *>(blk->qs + 32 * il + w_h * 16));
+            }
+        } else if constexpr (TYPE == GGML_TYPE_Q5_K) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb      = b32 >> 3;
+            const int b_in_sb = b32 & 7;
+            const int il      = b_in_sb >> 1;
+            const block_q5_K * blk = reinterpret_cast<const block_q5_K *>(row_ptr) + sb;
+            if (b_in_sb == 0) {
+                hdr  = __ldg(reinterpret_cast<const uint4 *>(blk));
+                qh_v = __ldg(reinterpret_cast<const uint4 *>(blk->qh + w_h * 16));
+            }
+            if ((b_in_sb & 1) == 0) {
+                qs_v = __ldg(reinterpret_cast<const uint4 *>(blk->qs + 32 * il + w_h * 16));
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ4_XS) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq4_xs * blk = reinterpret_cast<const block_iq4_xs *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw  = __ldg(&blk->d);
+                iq4_sh = __ldg(&blk->scales_h);
+                iq4_sl = __ldg(reinterpret_cast<const uint32_t *>(blk->scales_l));
+            }
+            iq4_q2 = __ldg(reinterpret_cast<const uint2 *>(blk->qs + 16 * ib + w_h * 8));
+        } else if constexpr (TYPE == GGML_TYPE_IQ4_NL) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const block_iq4_nl * blk = reinterpret_cast<const block_iq4_nl *>(row_ptr) + b32;
+            d_raw    = __ldg(&blk->d);
+            iq4_q2.x = q_hfma2_load_u32_b2(blk->qs + w_h * 8 + 0);
+            iq4_q2.y = q_hfma2_load_u32_b2(blk->qs + w_h * 8 + 4);
+        } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq3_s * blk = reinterpret_cast<const block_iq3_s *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw  = __ldg(&blk->d);
+                iq4_sl = q_hfma2_load_u32_b2(blk->scales);
+            }
+            iq_qh8 = __ldg(&blk->qh[ib]);
+            iq_q32 = q_hfma2_load_u32_b2(blk->qs + 8 * ib + w_h * 4);
+            iq_s16 = __ldg(reinterpret_cast<const uint16_t *>(blk->signs + 4 * ib + w_h * 2));
+        } else if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq3_xxs * blk = reinterpret_cast<const block_iq3_xxs *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw = __ldg(&blk->d);
+            }
+            iq_aux = q_hfma2_load_u32_b2(blk->qs + QK_K / 4 + 4 * ib);
+            iq_q32 = q_hfma2_load_u32_b2(blk->qs + 8 * ib + w_h * 4);
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_S) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq2_s * blk = reinterpret_cast<const block_iq2_s *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw = __ldg(&blk->d);
+            }
+            iq_sc8 = __ldg(&blk->scales[ib]);
+            iq_qh8 = __ldg(&blk->qh[ib]);
+            iq_q32 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(blk->qs + 4 * ib + w_h * 2));
+            iq_s16 = __ldg(reinterpret_cast<const uint16_t *>(blk->qs + QK_K / 8 + 4 * ib + w_h * 2));
+        } else if constexpr (TYPE == GGML_TYPE_Q6_K && X_PADDED) {
+            const int sb      = b32 >> 3;
+            const int b_in_sb = b32 & 7;
+            const int ip      = b_in_sb >> 2;
+            const int b_pair  = b_in_sb & 1;
+            const int g_blk   = row * n_sb + sb;
+            const super_q6_K_x4 * sup = reinterpret_cast<const super_q6_K_x4 *>(mat_ptr) + (g_blk >> 2);
+            const int sub = g_blk & 3;
+            if (b_in_sb == 0) {
+                d_raw = __ldg(&sup->d[sub]);
+            }
+            if ((b_in_sb & 3) == 0) {
+                const uint2 * qhp2 = reinterpret_cast<const uint2 *>(sup->qh[sub] + 32 * ip + w_h * 16);
+                const uint2 ha = __ldg(&qhp2[0]);
+                const uint2 hb = __ldg(&qhp2[1]);
+                qh_v = make_uint4(ha.x, ha.y, hb.x, hb.y);
+            }
+            const uint2 * qlp2 = reinterpret_cast<const uint2 *>(sup->ql[sub] + 64 * ip + 32 * b_pair + w_h * 16);
+            const uint2 la = __ldg(&qlp2[0]);
+            const uint2 lb = __ldg(&qlp2[1]);
+            qs_v      = make_uint4(la.x, la.y, lb.x, lb.y);
+            q6_sc_raw = __ldg(&sup->scales[sub][2 * b_in_sb + w_h]);
+        }
+    }
+
+    __device__ __forceinline__ void dequant_to_smem(
+            const uint8_t * __restrict__ mat_ptr, int row, int nb01, int n_sb, int b32, int w_h,
+            half2 sW_row[17]) {
+        if constexpr (TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K) {
+            const int b_in_sb = b32 & 7;
+            const int il      = b_in_sb >> 1;
+            const int is_hi   = b_in_sb & 1;
+            if (b_in_sb == 0) {
+                half2 dm;
+                memcpy(&dm, &hdr.x, sizeof(half2));
+                const float2 dmf = __half22float2(dm);
+                d_sb = dmf.x;
+                m_sb = -dmf.y;
+                sc0  = hdr.y;
+                sc1  = hdr.z;
+                sc2  = hdr.w;
+            }
+            uint32_t sc_u, mn_u;
+            if (b_in_sb < 4) {
+                const int sh = b_in_sb << 3;
+                sc_u = (sc0 >> sh) & 63u;
+                mn_u = (sc1 >> sh) & 63u;
+            } else {
+                const int sh = (b_in_sb - 4) << 3;
+                const uint32_t b_hi = (sc2 >> sh) & 0xFFu;
+                sc_u = (b_hi & 0xFu) | (((sc0 >> (sh + 6)) & 3u) << 4);
+                mn_u = (b_hi >> 4)   | (((sc1 >> (sh + 6)) & 3u) << 4);
+            }
+            const half2 h_d     = __float2half2_rn(d_sb * (float) sc_u);
+            const half2 h_m     = __float2half2_rn(m_sb * (float) mn_u);
+            const half2 h_m1024 = make_half2(-1024.0f, -1024.0f);
+
+            const uint32_t q_arr[4] = { qs_v.x, qs_v.y, qs_v.z, qs_v.w };
+            if constexpr (TYPE == GGML_TYPE_Q4_K) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t qs = is_hi ? (q_arr[k] >> 4) : q_arr[k];
+                    const half2 a = q_hfma2_u16_bias1024_to_h2( qs       & 0x000F000Fu, h_m1024);
+                    const half2 b = q_hfma2_u16_bias1024_to_h2((qs >> 8) & 0x000F000Fu, h_m1024);
+                    sW_row[w_h * 8 + k * 2 + 0] = __hfma2(a, h_d, h_m);
+                    sW_row[w_h * 8 + k * 2 + 1] = __hfma2(b, h_d, h_m);
+                }
+            } else {
+                const uint32_t h_arr[4] = { qh_v.x, qh_v.y, qh_v.z, qh_v.w };
+                const int h_shift = il * 2;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t ql = q_arr[k];
+                    const uint32_t h  = h_arr[k] >> h_shift;
+                    uint32_t ba, bb;
+                    if (is_hi) {
+                        ba = ((ql >> 4)  & 0x000F000Fu) | ((h << 3) & 0x00100010u);
+                        bb = ((ql >> 12) & 0x000F000Fu) | ((h >> 5) & 0x00100010u);
+                    } else {
+                        ba = ( ql        & 0x000F000Fu) | ((h << 4) & 0x00100010u);
+                        bb = ((ql >> 8)  & 0x000F000Fu) | ((h >> 4) & 0x00100010u);
+                    }
+                    const half2 a = q_hfma2_u16_bias1024_to_h2(ba, h_m1024);
+                    const half2 b = q_hfma2_u16_bias1024_to_h2(bb, h_m1024);
+                    sW_row[w_h * 8 + k * 2 + 0] = __hfma2(a, h_d, h_m);
+                    sW_row[w_h * 8 + k * 2 + 1] = __hfma2(b, h_d, h_m);
+                }
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ4_XS || TYPE == GGML_TYPE_IQ4_NL) {
+            half2 h_dw;
+            if constexpr (TYPE == GGML_TYPE_IQ4_NL) {
+                h_dw = __half2half2(d_raw);
+            } else {
+                const int ib = b32 & 7;
+                if (ib == 0) {
+                    d_sb = __half2float(d_raw);
+                }
+                const int sc = (int) ((((iq4_sl >> (4 * ib)) & 0xFu) | (((iq4_sh >> (2 * ib)) & 3u) << 4))) - 32;
+                h_dw = __float2half2_rn(d_sb * (float) sc);
+            }
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            const uint32_t q4[2] = { iq4_q2.x, iq4_q2.y };
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint2 v  = q_hfma2_iq4nl_lut_u32(q4[k]);
+                const half2 le = q_hfma2_u16_bias1024_to_h2( v.x       & 0x00FF00FFu, h_m1152);
+                const half2 lo = q_hfma2_u16_bias1024_to_h2((v.x >> 8) & 0x00FF00FFu, h_m1152);
+                const half2 he = q_hfma2_u16_bias1024_to_h2( v.y       & 0x00FF00FFu, h_m1152);
+                const half2 ho = q_hfma2_u16_bias1024_to_h2((v.y >> 8) & 0x00FF00FFu, h_m1152);
+                sW_row[0 + w_h * 4 + k * 2 + 0] = __hmul2(le, h_dw);
+                sW_row[0 + w_h * 4 + k * 2 + 1] = __hmul2(lo, h_dw);
+                sW_row[8 + w_h * 4 + k * 2 + 0] = __hmul2(he, h_dw);
+                sW_row[8 + w_h * 4 + k * 2 + 1] = __hmul2(ho, h_dw);
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
+            const int ib = b32 & 7;
+            if (ib == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const int ls = 1 + 2 * (int) ((iq4_sl >> (4 * ib)) & 0xFu);
+            const half2 h_dw    = __float2half2_rn(d_sb * (float) ls);
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            const int qh = (int) iq_qh8;
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int il = w_h * 2 + t;
+                const uint32_t q0 = (iq_q32 >> (16 * t)) & 0xFFu;
+                const uint32_t q1 = (iq_q32 >> (16 * t + 8)) & 0xFFu;
+                const uint32_t g0 = iq3s_grid[q0 | ((qh << (8 - 2 * il)) & 256)];
+                const uint32_t g1 = iq3s_grid[q1 | ((qh << (7 - 2 * il)) & 256)];
+                const uint8_t sbyte = (uint8_t) ((iq_s16 >> (8 * t)) & 0xFFu);
+                const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+                const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+                const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(g0) ^ signs0, signs0)) ^ 0x80808080u;
+                const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(g1) ^ signs1, signs1)) ^ 0x80808080u;
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
+            const int ib = b32 & 7;
+            if (ib == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const float d = d_sb * (0.5f + (float) (iq_aux >> 28)) * 0.5f;
+            const half2 h_dw    = __float2half2_rn(d);
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int il = w_h * 2 + t;
+                const uint32_t g0 = iq3xxs_grid[(iq_q32 >> (16 * t)) & 0xFFu];
+                const uint32_t g1 = iq3xxs_grid[(iq_q32 >> (16 * t + 8)) & 0xFFu];
+                const uint8_t sbyte = ksigns_iq2xs[(iq_aux >> (7 * il)) & 127];
+                const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+                const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+                const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(g0) ^ signs0, signs0)) ^ 0x80808080u;
+                const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(g1) ^ signs1, signs1)) ^ 0x80808080u;
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_S) {
+            const int ib = b32 & 7;
+            if (ib == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const float d = d_sb * (0.5f + (float) ((iq_sc8 >> (4 * w_h)) & 0xF)) * 0.25f;
+            const half2 h_dw    = __float2half2_rn(d);
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            const int qh = (int) iq_qh8;
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int il = w_h * 2 + t;
+                const uint8_t qbyte = (uint8_t) ((iq_q32 >> (8 * t)) & 0xFFu);
+                const uint8_t sbyte = (uint8_t) ((iq_s16 >> (8 * t)) & 0xFFu);
+                const uint64_t g64  = iq2s_grid[qbyte | ((qh << (8 - 2 * il)) & 0x300)];
+                const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+                const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+                const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64)) ^ signs0, signs0)) ^ 0x80808080u;
+                const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64 >> 32)) ^ signs1, signs1)) ^ 0x80808080u;
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            }
+        } else if constexpr (TYPE == GGML_TYPE_Q6_K && X_PADDED) {
+            const int b_in_sb = b32 & 7;
+            const int b_pair  = b_in_sb & 1;
+            const int is_hi   = (b_in_sb >> 1) & 1;
+            const int nib_sh  = is_hi * 4;
+            const int qh_sh   = 2 * b_pair + is_hi * 4;
+            if (b_in_sb == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const half2 h_sc    = __float2half2_rn(d_sb * (float) q6_sc_raw);
+            const half2 h_m1056 = make_half2(-1056.0f, -1056.0f);
+            const uint32_t ql[4] = { qs_v.x, qs_v.y, qs_v.z, qs_v.w };
+            const uint32_t qh[4] = { qh_v.x, qh_v.y, qh_v.z, qh_v.w };
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t q6 = ((ql[k] >> nib_sh) & 0x0F0F0F0Fu) | (((qh[k] >> qh_sh) << 4) & 0x30303030u);
+                const half2 ev = q_hfma2_u16_bias1024_to_h2( q6       & 0x003F003Fu, h_m1056);
+                const half2 od = q_hfma2_u16_bias1024_to_h2((q6 >> 8) & 0x003F003Fu, h_m1056);
+                sW_row[w_h * 8 + k * 2 + 0] = __hmul2(ev, h_sc);
+                sW_row[w_h * 8 + k * 2 + 1] = __hmul2(od, h_sc);
+            }
+        } else {
+            q_hfma2_load_tile_w<TYPE, X_PADDED>(mat_ptr, row, nb01, n_sb, b32, w_h, sW_row);
+        }
+    }
+};
+#endif
+
 template <ggml_type TYPE, int BN, bool X_PADDED, bool HAS_GATE>
 __launch_bounds__(128, 4)
 static __global__ void q_hfma2_tiled_mmid_sm60(
@@ -3421,8 +3735,8 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     const int block_m = blockIdx.x * BM_OUT;
     if (block_m >= M) return;
 
-    __shared__ half2  sW[64][17];
-    __shared__ alignas(16) half2 sY[BN][20];
+    __shared__ half2  sW[2][64][17];
+    __shared__ alignas(16) half2 sY[2][BN][20];
     __shared__ int    s_dst_idx[BN];
     __shared__ int    s_y_vec[BN];
 
@@ -3467,92 +3781,82 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     const int tm = (BN == 16) ? ((tid & 31) * TM) : ((tid & 15) * TM);
     const int tn = (BN == 16) ? ((tid >> 5) * 4)  : ((tid >> 4) * 4);
     const int n_b32 = K >> 5;
+    const int n_sb  = K >> 8;
     const int r_local = HAS_GATE ? (w_row & 31) : w_row;
     const uint8_t * mat_base = (HAS_GATE && w_row >= 32) ? G_exp : W_exp;
     const bool w_valid = (block_m + r_local < M);
     const int64_t y_row_base = (my_y_vec >= 0) ? (int64_t(my_y_vec) * n_b32) : 0;
 
-    uint4 y_pre = make_uint4(0u, 0u, 0u, 0u);
-    if (n_b32 > 0 && my_y_vec >= 0) {
-        y_pre = __ldg(&y_q[y_row_base * 4 + y_k4]);
+    q_hfma2_sb_cache<TYPE, X_PADDED> w_cache;
+
+    if (n_b32 > 0) {
+        uint4 y_pre = make_uint4(0u, 0u, 0u, 0u);
+        if (tid < BN * 4 && my_y_vec >= 0) {
+            y_pre = __ldg(&y_q[y_row_base * 4 + y_k4]);
+        }
+        if (w_valid) {
+            w_cache.prefetch_w(mat_base, block_m + r_local, nb01, n_sb, 0, w_h);
+            w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, 0, w_h, sW[0][w_row]);
+        } else {
+            const half2 z = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) sW[0][w_row][w_h * 8 + kk] = z;
+        }
+        if (tid < BN * 4) {
+            reinterpret_cast<uint4 *>(&sY[0][y_row][0])[y_k4] = y_pre;
+        }
+        __syncthreads();
     }
 
     constexpr int FLUSH_B32 = 8;
     for (int b32 = 0; b32 < n_b32; ++b32) {
-        if (w_valid) {
-            q_hfma2_load_tile_w<TYPE, X_PADDED>(mat_base, block_m + r_local, nb01, K >> 8, b32, w_h, sW[w_row]);
-        } else {
-            const half2 z = make_half2(0.0f, 0.0f);
-            #pragma unroll
-            for (int kk = 0; kk < 8; ++kk) sW[w_row][w_h * 8 + kk] = z;
-        }
+        const int cur  = b32 & 1;
+        const int next = cur ^ 1;
+        const int nb32 = b32 + 1;
 
-        if (tid < BN * 4) {
-            uint4 * sy_u4 = reinterpret_cast<uint4 *>(&sY[y_row][0]);
-            sy_u4[y_k4] = y_pre;
-        }
-        __syncthreads();
-
-        if (b32 + 1 < n_b32) {
-            if (my_y_vec >= 0) {
-                y_pre = __ldg(&y_q[(y_row_base + b32 + 1) * 4 + y_k4]);
+        // Issue next tile's global loads BEFORE the 256-HFMA2 compute loop so HBM2/L2 latency is hidden.
+        uint4 y_next = make_uint4(0u, 0u, 0u, 0u);
+        if (nb32 < n_b32) {
+            if (tid < BN * 4 && my_y_vec >= 0) {
+                y_next = __ldg(&y_q[(y_row_base + nb32) * 4 + y_k4]);
             }
             if (w_valid) {
-                const uint8_t * w_row_ptr = mat_base + int64_t(block_m + r_local) * nb01;
-                if constexpr (TYPE == GGML_TYPE_Q5_K) {
-                    const block_q5_K * blk = reinterpret_cast<const block_q5_K *>(w_row_ptr) + ((b32 + 1) >> 3);
-                    const uint8_t * p = blk->qs + ((((b32 + 1) & 7) >> 1) << 5) + w_h * 16;
-                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
-                } else if constexpr (TYPE == GGML_TYPE_Q4_K) {
-                    const block_q4_K * blk = reinterpret_cast<const block_q4_K *>(w_row_ptr) + ((b32 + 1) >> 3);
-                    const uint8_t * p = blk->qs + ((((b32 + 1) & 7) >> 1) << 5) + w_h * 16;
-                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
-                } else if constexpr (TYPE == GGML_TYPE_Q6_K) {
-                    const int nb32 = b32 + 1;
-                    const int sb_n = nb32 >> 3;
-                    const int b_in_sb_n = nb32 & 7;
-                    const int ip_n = b_in_sb_n >> 2;
-                    const int b_pair_n = b_in_sb_n & 1;
-                    const uint8_t * p_ql;
-                    const uint8_t * p_qh;
-                    if constexpr (X_PADDED) {
-                        const int g_blk_n = (block_m + r_local) * (K >> 8) + sb_n;
-                        const super_q6_K_x4 * sup = reinterpret_cast<const super_q6_K_x4 *>(mat_base) + (g_blk_n >> 2);
-                        const int sub_n = g_blk_n & 3;
-                        p_ql = sup->ql[sub_n] + 64 * ip_n + 32 * b_pair_n + w_h * 16;
-                        p_qh = sup->qh[sub_n] + 32 * ip_n + w_h * 16;
-                    } else {
-                        const block_q6_K * blk = reinterpret_cast<const block_q6_K *>(w_row_ptr) + sb_n;
-                        p_ql = blk->ql + 64 * ip_n + 32 * b_pair_n + w_h * 16;
-                        p_qh = blk->qh + 32 * ip_n + w_h * 16;
-                    }
-                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p_ql));
-                    asm volatile("prefetch.global.L1 [%0];" :: "l"(p_qh));
-                }
+                w_cache.prefetch_w(mat_base, block_m + r_local, nb01, n_sb, nb32, w_h);
             }
         }
 
+        // Compute HFMA2 using LDS.128 broadcast reads on sY (4 half2 per load, zero bank conflicts).
         #pragma unroll
-        for (int kk = 0; kk < 16; ++kk) {
-            half2 w_reg[TM];
-            half2 g_reg[TM];
-            #pragma unroll
-            for (int mi = 0; mi < TM; ++mi) {
-                w_reg[mi] = sW[tm + mi][kk];
-                if constexpr (HAS_GATE) g_reg[mi] = sW[32 + tm + mi][kk];
-            }
+        for (int kk4 = 0; kk4 < 4; ++kk4) {
+            half2 y_v[TN][4];
             #pragma unroll
             for (int ni = 0; ni < TN; ++ni) {
-                const half2 y_reg = sY[tn + ni][kk];
+                const uint4 y_u4 = reinterpret_cast<const uint4 *>(&sY[cur][tn + ni][0])[kk4];
+                memcpy(y_v[ni], &y_u4, sizeof(y_v[ni]));
+            }
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int kk = kk4 * 4 + sub;
+                half2 w_reg[TM];
+                half2 g_reg[TM];
                 #pragma unroll
                 for (int mi = 0; mi < TM; ++mi) {
-                    h_acc[mi][ni] = __hfma2(w_reg[mi], y_reg, h_acc[mi][ni]);
-                    if constexpr (HAS_GATE) h_acc_g[mi][ni] = __hfma2(g_reg[mi], y_reg, h_acc_g[mi][ni]);
+                    w_reg[mi] = sW[cur][tm + mi][kk];
+                    if constexpr (HAS_GATE) g_reg[mi] = sW[cur][32 + tm + mi][kk];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < TN; ++ni) {
+                    const half2 y_reg = y_v[ni][sub];
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        h_acc[mi][ni] = __hfma2(w_reg[mi], y_reg, h_acc[mi][ni]);
+                        if constexpr (HAS_GATE) h_acc_g[mi][ni] = __hfma2(g_reg[mi], y_reg, h_acc_g[mi][ni]);
+                    }
                 }
             }
         }
 
-        if (((b32 + 1) & (FLUSH_B32 - 1)) == 0) {
+        if ((nb32 & (FLUSH_B32 - 1)) == 0) {
             #pragma unroll
             for (int mi = 0; mi < TM; ++mi) {
                 #pragma unroll
@@ -3566,7 +3870,20 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
                 }
             }
         }
-        __syncthreads();
+
+        if (nb32 < n_b32) {
+            if (w_valid) {
+                w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, nb32, w_h, sW[next][w_row]);
+            } else {
+                const half2 z = make_half2(0.0f, 0.0f);
+                #pragma unroll
+                for (int kk = 0; kk < 8; ++kk) sW[next][w_row][w_h * 8 + kk] = z;
+            }
+            if (tid < BN * 4) {
+                reinterpret_cast<uint4 *>(&sY[next][y_row][0])[y_k4] = y_next;
+            }
+            __syncthreads();
+        }
     }
 
     if (n_b32 & (FLUSH_B32 - 1)) {
@@ -3639,8 +3956,12 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     if (!ggml_cuda_is_aligned(src1, 16) || (nb11 % 16) != 0 || (nb12 % 16) != 0) {
         return false;
     }
-    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
-            (!ggml_cuda_is_aligned(src0, 4) || (nb01 % 4) != 0 || (nb02 % 4) != 0)) {
+    if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+            (!ggml_cuda_is_aligned(src0, 16) || (nb01 % 16) != 0 || (nb02 % 16) != 0)) {
+        return false;
+    }
+    if (src0->type == GGML_TYPE_IQ4_XS &&
+            (!ggml_cuda_is_aligned(src0, 8) || (nb01 % 8) != 0 || (nb02 % 8) != 0)) {
         return false;
     }
 
@@ -3687,13 +4008,17 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         if (gate->type != src0->type || !ggml_are_same_shape(gate, src0) || !ggml_are_same_stride(gate, src0)) {
             return false;
         }
-        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_IQ4_XS) &&
-                (!ggml_cuda_is_aligned(gate, 4) || (gate->nb[1] % 4) != 0 || (gate->nb[2] % 4) != 0)) {
+        if ((src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+                (!ggml_cuda_is_aligned(gate, 16) || (gate->nb[1] % 16) != 0 || (gate->nb[2] % 16) != 0)) {
+            return false;
+        }
+        if (src0->type == GGML_TYPE_IQ4_XS &&
+                (!ggml_cuda_is_aligned(gate, 8) || (gate->nb[1] % 8) != 0 || (gate->nb[2] % 8) != 0)) {
             return false;
         }
     }
 
-    const int     bn          = (n_eff <= 16) ? 16 : 32;
+    const int     bn          = (n_eff < 16) ? 16 : 32;
     const int     bm_out      = has_gate ? 32 : 64;
     const int64_t ne_get_rows = n_tokens * n_expert_used;
     const int64_t ntj         = (ne_get_rows + bn - 1) / bn + ne02;
@@ -3735,7 +4060,8 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     const int64_t s2 = dst->nb[2] / sizeof(float);
 
     // Cap concurrent CTAs/SM to 4 via dynamic SMEM so active experts fit GP100 4MB L2 cache.
-    const size_t base_smem = (bn == 16) ? 5760u : 7168u;
+    // Double-buffered SMEM: sW[2][64][17] (8704B) + sY[2][BN][20] (2560B/5120B) + idx (128B/256B).
+    const size_t base_smem = (bn == 16) ? 11392u : 14080u;
     const size_t dyn_smem  = 16384u - base_smem;
 
     auto launch_type = [&](auto type_tag, bool can_pad) {
