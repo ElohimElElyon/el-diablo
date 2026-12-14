@@ -319,3 +319,10 @@
   - **Dead-ends verified & reverted during `56_*` pass**:
     1. `fp4_gemm_pair_h2_sm60` `KU=2` (`128` sub-blocks/barrier, `nv130-fp4.cu`): doubled SMEM `9.2 -> 18.4 KB` (> `16 KB` 4-CTA/SM ceiling on GP100's 64 KB SMEM), dropping occupancy `4 -> 3` CTAs/SM and regressing `27B-QAD` `pp2..pp4` `-1.69%..-3.17%`. Reverted.
     2. `Q5_K [8..4]` shift cut (`no_uint5x8_q5k_to_half2x4_sub_b4_raw`): keeping 4 live per-lane shift regs instead of 1 blew the 80-reg budget, causing `STK=16` on `q5k_gemv_n1_hfma2_sm60<2,true>` and regressing `Qwen4 tg128` `79.75 -> 78.66 t/s`. Reverted.
+- **2026-12-14 — `Flash-Next` `F16` `K=320` `hc_up_pre` + `P104` `dp4a` `hc_up_pre` `BN=1..5` (`57_*`):**
+  - `nv130-norm-fp4.cu`: added `f16_hc_up_pre_hfma2_sm60<BN=1..4, WRITE_Q8>` (fuses `F16` `hc_up` `[320, 10240]` + `DSV4_HC_PRE` + `Q8_1` pre-pack on `sm_60`, `spills=0`) and templated `q8_0_hc_up_pre_q8_1<BN=1..5, HAS_LO_Q8, WRITE_Q8>` (`dp4a` multi-token verify on `sm_61` P104, `spills=0`).
+  - Verified A/B vs `bins/56_9345108` (`--temp 0 --backend-sampling -n 256`, `spills=0` on `sm_60` & `sm_61`):
+    - `Flash-Next 118B-A3B` (`2xP100 -sm tensor`, `llama-bench -r 3`): `pp3 80.55 -> 84.11 (+4.42%)`, `pp4 90.28 -> 94.50 (+4.67%)`, `tg64 41.22 -> 42.67 (+3.52%)`; live `MTP n=3`: `50.9 -> 52.6 t/s (+3.3%)`.
+    - `Flash-Next 118B-A3B` (`3-GPU -dev CUDA2,CUDA0+CUDA1 -sm layer -ts 5,26`, `MTP n=3`): `pp 76.1 -> 78.6 (+3.3%)`, **`tg 45.7 -> 47.6 t/s (+4.2%)`**.
+    - `P104 Qwen4-Q5 MTP n=4` (`q8_0` KV, `--moe-cache-mib 1900`): **`tg 37.2-37.9 -> 43.6-43.8 t/s (+15.6..17.2%)`**.
+  - **Dead-end verified & reverted during `57_*` pass**: `f16_hc_down_scale_silu_sm60` (converting `Y` `float4 -> half2` and flushing to `float` every 8 elems was slower than `mul_mat_vec_f_row_nc_sm60`, regressing `Flash-Next` `pp3/pp4` `-1.7..-1.9%` and `3-GPU` `-7.2%`). Reverted.
