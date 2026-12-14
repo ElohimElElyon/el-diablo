@@ -398,3 +398,13 @@
     - `Qwen4 UD-Q4_K_M`: `tg128` **`81.98 -> 82.49 (+0.62%)`**, `pp512` `1455.74 -> 1456.28 (+0.04%)` (`pp2048 -ub 2048` `1798.5 t/s` on `cuBLAS`), `MTP2 code` **`107.10 -> 111.00 (+3.64%)`**.
     - `Flash-Next Coder Q4_K_M`: `tg128` **`43.75 -> 44.09 (+0.78%)`**, `pp512` `758.52 -> 757.98 (-0.07%)`, `MTP2 code` **`47.67 -> 49.07 (+2.94%)`**.
   - Dead-ends verified & discarded: (1) inline `WRITE_Q8_H2` in `hc_attn_up` (`+0.45 us/call`, `ffn_down_shexp` TP2 is `K=512`, warm ABBA `tg128 82.09 -> 81.94`, reverted); (2) raising `GGML_Q_HFMA2_TILED_MAX_N` above `96` (`cuBLAS` beats tiled warm by `+4.7%` at `pp512` and `+15.0%` at `pp2048 -ub 2048`); (3) `NV_OPT_AR_Q8=1` (`27B-QAD` PPL `4.7798 -> 4.7920`, rejected to keep lossless `FP16` P2P AllReduce).
+
+- **2026-12-15 — `NV130` `F32` small-N GEMV (`mul_mat_vec_f32_nc_sm60`, `N=1..8`) (`65_*`):**
+  - `ggml/src/ggml-cuda/mmvf.cu`:
+    - Added `mul_mat_vec_f32_nc_sm60<1..8>` (`1` row/CTA, `128` threads = 4 warps cooperating on `K`, `float4` `LDG.128`, `REG:63-64 STACK:0 LOCAL:0`) and extended `ggml_cuda_should_use_mmvf` for `GGML_TYPE_F32` on `NV130` (`src0_ne[1] <= 1024`) from `ne11 <= 3` to `ne11 <= 8` (`MMVF_MAX_BATCH_SIZE`), eliminating `cuBLAS SGEMM/SGEMV` fallbacks on MoE `F32` routers (`ffn_gate_inp [2048, 256]` + `ffn_gate_inp_shexp [2048, 1]`) at `N=4..8`.
+    - `nsys` (`Qwen4 UD-Q4_K_M pp4`): `F32` router `30.28 ms (7.2%, cuBLAS gemmSN_TN + gemv2T) -> 12.12 ms (3.0%)` (**`-60.0%`**); `tg64`: `61.99 -> 57.86 ms`.
+  - Gates: `STACK:0` across `sm_60`/`sm_61`/`sm_75`, `test-backend-ops MUL_MAT f32` `3/3` PASS, greedy coherence verified on `Qwen4 MTP2/MTP3`.
+  - Warm `LD_LIBRARY_PATH`-isolated `ABBA` vs `bins/64_b2d1ba1` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`):
+    - `Qwen4 UD-Q4_K_M`: `tg128` **`82.52 -> 82.94 t/s (+0.51%)`**, `pp2` **`134.26 -> 135.10 (+0.62%)`**, `pp3` **`174.97 -> 177.63 (+1.52%)`**, `pp4` **`207.06 -> 215.87 (+4.25%)`**, `MTP2 code` **`104.45 -> 106.25 (+1.72%)`**, `MTP3 code` **`102.75 -> 109.25 (+6.33%, peak 113.3)`**.
+    - `Flash-Next Coder Q4_K_M`: `pp4` `95.16 -> 95.24 (+0.09%)`, `tg128` `44.09 -> 44.05 (-0.08%)`.
+  - Dead-end discarded: 4-warp `STG.128` `dequantize_block_q8_0_f16_sm60` in `convert.cu` (`26.57 -> 28.08 ms`, `pp512 -0.12%`, reverted cleanly — 1-warp `dequantize_block_q8_0_f16` already saturates HBM2).
