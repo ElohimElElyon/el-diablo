@@ -1427,10 +1427,10 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     const bool can_gqa_q8 = q8_kv && can_gqa && (gqa_ratio % 2 == 0) &&
         q8_gqa_blocks >= int64_t(nv_thresh::fa_q8_gqa_min_blk_per_sm) * nsm;
     const bool use_hfma2_chip = nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc);
-    const bool use_nv134_fp4  = nv_is_134(cc) && (type_V == GGML_TYPE_NVFP4);
+    const bool use_nv134_vec  = nv_is_134(cc) && (type_V == GGML_TYPE_NVFP4 || q8_kv || f8_kv);
     const bool f8_k_aligned = (type_K != GGML_TYPE_F8_E4M3) ||
         (dst->src[1]->nb[1] % 16 == 0 && reinterpret_cast<uintptr_t>(dst->src[1]->data) % 16 == 0);
-    if (nv_opt_fa() && (use_hfma2_chip || use_nv134_fp4) &&
+    if (nv_opt_fa() && (use_hfma2_chip || use_nv134_vec) &&
             !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
             (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2])) &&
             (!fast_kv || f8_k_aligned)) {

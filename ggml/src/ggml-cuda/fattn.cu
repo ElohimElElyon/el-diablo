@@ -1109,7 +1109,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+            const int max_vec_q = (nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc))) ? 8 : 2;
+            if (Q->ne[1] <= max_vec_q) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }

@@ -1789,7 +1789,7 @@ void ggml_cuda_mul_mat_vec_q(
     bool x_padded = false;
     const bool mmvq_pad_type = src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q6_K;
     const bool row_ok = (s01 % 4 == 0) ||
-        (src0->type == GGML_TYPE_Q6_K && (s01 % 2 == 0) && ((s01 * ne01) % 4 == 0));
+        (src0->type == GGML_TYPE_Q6_K && ((s01 * ne01) % 4 == 0));
     const bool strides_ok = row_ok && (ne02 == 1 || s02 % 4 == 0) && (ne03 == 1 || s03 % 4 == 0);
     if (mmvq_pad_type && strides_ok) {
         bool ok = false;
