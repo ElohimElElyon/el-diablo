@@ -62,13 +62,22 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
         case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
         case GGML_TYPE_IQ2_XS:  return vec_dot_iq2_xs_q8_1;
+#if NV130
+        case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1_smem;
+        case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1_smem;
+#else
         case GGML_TYPE_IQ2_S:   return vec_dot_iq2_s_q8_1;
         case GGML_TYPE_IQ3_XXS: return vec_dot_iq3_xxs_q8_1;
+#endif
         case GGML_TYPE_IQ1_S:   return vec_dot_iq1_s_q8_1;
         case GGML_TYPE_IQ1_M:   return vec_dot_iq1_m_q8_1;
         case GGML_TYPE_IQ4_NL:  return vec_dot_iq4_nl_q8_1;
         case GGML_TYPE_IQ4_XS:  return vec_dot_iq4_xs_q8_1;
+#if NV130
+        case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1_smem;
+#else
         case GGML_TYPE_IQ3_S:   return vec_dot_iq3_s_q8_1;
+#endif
         default:                return nullptr;
     }
 }
@@ -769,6 +778,24 @@ static __global__ void mul_mat_vec_q(
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda<x_padded>(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+#if NV130
+    if constexpr (type == GGML_TYPE_IQ2_S) {
+        for (int i = tid; i < 1024; i += nwarps * warp_size) {
+            s_iq2s_grid[i] = iq2s_grid[i];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+        for (int i = tid; i < 256; i += nwarps * warp_size) {
+            s_iq3xxs_grid[i] = iq3xxs_grid[i];
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        for (int i = tid; i < 512; i += nwarps * warp_size) {
+            s_iq3s_grid[i] = iq3s_grid[i];
+        }
+        __syncthreads();
+    }
+#endif
     const     int row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
@@ -1074,6 +1101,27 @@ static __global__ void mul_mat_vec_q_moe(
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
+
+#if NV130
+    if constexpr (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S) {
+        const int tid_cta = threadIdx.y * warp_size + threadIdx.x;
+        const int nthreads_cta = blockDim.y * warp_size;
+        if constexpr (type == GGML_TYPE_IQ2_S) {
+            for (int i = tid_cta; i < 1024; i += nthreads_cta) {
+                s_iq2s_grid[i] = iq2s_grid[i];
+            }
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            for (int i = tid_cta; i < 256; i += nthreads_cta) {
+                s_iq3xxs_grid[i] = iq3xxs_grid[i];
+            }
+        } else if constexpr (type == GGML_TYPE_IQ3_S) {
+            for (int i = tid_cta; i < 512; i += nthreads_cta) {
+                s_iq3s_grid[i] = iq3s_grid[i];
+            }
+        }
+        __syncthreads();
+    }
+#endif
 
     if (token_idx >= ncols_dst) {
         return;
