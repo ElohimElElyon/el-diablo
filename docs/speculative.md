@@ -273,7 +273,7 @@ If a draft model is combined with a draftless decoding the draftless decoding ha
 
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
 
-Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
+Unsupported samplers and device layouts fall back to CPU sampling. In tensor split mode, backend sampling supports chains with optional `logit-bias` and `penalties` samplers before `top-k`, followed by samplers that run on CPU over the reduced candidate list; other chains fall back to CPU sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
 
 ### Synthetic Acceptance
 

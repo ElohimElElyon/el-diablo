@@ -60,6 +60,7 @@
 - `[Done]` `68_*` `NV130` small-K sub-warp `MUL_MAT_ID` for `IQ4_NL`/`Q2_0` (`K=256/384` TP2 split, `NB=8/10/12`, shared SMEM Y, q8_1 cache): `Flash-Next` `pp4 101.47 -> 107.98 (+6.41%)`, `tg128 45.68 -> 46.13 (+0.97%)`; `IQ4_NL` `N=1` stays legacy MMVQ
 - `[Done]` `69_*` `NV130` single-launch 20-way split-K `F16` GEMV for small-M dense `MUL_MAT` (`M<=4`, `N=2..8`, per-stream WS + retire counter): `Flash-Next` `pp4 107.92 -> 109.04 (+1.04%)`, `tg128` flat
 - `[Done]` `exp/own-streaming` `NV130` IQ MoE GEMV `uint4` LUT copy + `IQ2_S` independent-warp path (`N=1..4` `NW=4`, `N=5..8` `NW=2`): real nsys IQ2_S `N=1 -3.6%`, IQ3_XXS `N=1 -3.2%`; `Flash-Next` `pp4 109.03 -> 109.42 (+0.35%)`, `tg128` flat
+ - `[Done]` `exp/own-streaming` tensor-split Meta backend sampling for `logit-bias`/`penalties` before `top-k` (`--backend-sampling` warning gone, host merge unchanged, suffix on CPU): forced-token checks pass; server spot check decode `42.70 -> 44.12 t/s (+3.3%)`
 
 ## Queue
 - `NV130`: `Qwen4` MoE `tg` launch-gap / CUDA Graph feasibility per Meta subgraph + `Flash-Next` `pp512` breakdown (`758 t/s`)

@@ -19,6 +19,10 @@
 #include <utility>
 #include <vector>
 
+// Input tensors marked with these op_params values split like the model output weight.
+static constexpr int32_t GGML_META_SPLIT_LIKE_MAGIC0 = 0x4d455441; // "META"
+static constexpr int32_t GGML_META_SPLIT_LIKE_MAGIC1 = 0x53504c54; // "SPLT"
+
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
 struct ggml_backend_meta_buffer;
@@ -1059,6 +1063,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
         if (ggml_nelements(tensor) == 0) {
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+        }
+        if (tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
+                tensor->op_params[0] == GGML_META_SPLIT_LIKE_MAGIC0 &&
+                tensor->op_params[1] == GGML_META_SPLIT_LIKE_MAGIC1) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+            const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+            ggml_tensor tmp = *tensor;
+            ggml_set_name(&tmp, "output.weight");
+            const ggml_backend_meta_split_state ret = dev_ctx->get_split_state(&tmp, dev_ctx->get_split_state_ud);
+            GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+            if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
+                int64_t ne_sum = 0;
+                for (size_t s = 0; s < ret.n_segments; s++) {
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        ne_sum += ret.ne[s*n_bufs + j] * ret.nr[s];
+                    }
+                }
+                GGML_ASSERT(ne_sum == tensor->ne[ret.axis]);
+            }
+            return ret;
         }
         if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
@@ -3740,6 +3764,7 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
 extern "C" {
 GGML_API size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev);
 GGML_API struct ggml_backend_meta_split_state ggml_backend_meta_tensor_split_state_pub(const struct ggml_tensor * tensor);
+GGML_API void ggml_backend_meta_tensor_set_output_split(struct ggml_tensor * tensor);
 }
 
 size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev) {
@@ -3754,4 +3779,11 @@ struct ggml_backend_meta_split_state ggml_backend_meta_tensor_split_state_pub(co
         return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
     }
     return ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+}
+
+void ggml_backend_meta_tensor_set_output_split(struct ggml_tensor * tensor) {
+    GGML_ASSERT(tensor != nullptr);
+    GGML_ASSERT(tensor->op == GGML_OP_NONE && tensor->view_src == nullptr);
+    tensor->op_params[0] = GGML_META_SPLIT_LIKE_MAGIC0;
+    tensor->op_params[1] = GGML_META_SPLIT_LIKE_MAGIC1;
 }
