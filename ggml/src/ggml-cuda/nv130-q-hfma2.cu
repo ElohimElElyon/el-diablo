@@ -2972,6 +2972,27 @@ static __device__ __forceinline__ float iq_dot_block_sm60(
         return (__half2float(__ldg(&blk->d)) * dy) * (float) sumi;
     }
 }
+
+// Cooperative copy of the IQ codebook into SMEM using 16-byte vector loads.
+template <ggml_type TYPE>
+static __device__ __forceinline__ void iq_prepare_lut_sm60(
+        int tid, int tpb,
+        uint64_t * s_iq2s, uint32_t * s_iq3x, uint32_t * s_iq3s) {
+    if constexpr (TYPE == GGML_TYPE_IQ2_S) {
+        const uint4 * src = reinterpret_cast<const uint4 *>(iq2s_grid);
+        uint4 * dst = reinterpret_cast<uint4 *>(s_iq2s);
+        for (int i = tid; i < 512; i += tpb) dst[i] = src[i];
+    } else if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
+        const uint4 * src = reinterpret_cast<const uint4 *>(iq3xxs_grid);
+        uint4 * dst = reinterpret_cast<uint4 *>(s_iq3x);
+        for (int i = tid; i < 64; i += tpb) dst[i] = src[i];
+    } else {
+        const uint4 * src = reinterpret_cast<const uint4 *>(iq3s_grid);
+        uint4 * dst = reinterpret_cast<uint4 *>(s_iq3s);
+        for (int i = tid; i < 128; i += tpb) dst[i] = src[i];
+    }
+    __syncthreads();
+}
 #endif
 
 // Fused gate+up+GLU GEMV for IQ2_S/IQ3_XXS/IQ3_S small batches on NV130.
@@ -2992,10 +3013,10 @@ static __global__ void iq_gemv_glu_hfma2_sm60(
 #if NV130
     constexpr int RPB = 2;
     constexpr int CPA = 2;
-    __shared__ uint64_t s_iq2s[(TYPE == GGML_TYPE_IQ2_S) ? 1024 : 1];
-    __shared__ uint32_t s_iq3x[(TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1];
-    __shared__ uint32_t s_iq3s[(TYPE == GGML_TYPE_IQ3_S) ? 512 : 1];
-    __shared__ float    s_gate[CPA][RPB];
+    __shared__ alignas(16) uint64_t s_iq2s[(TYPE == GGML_TYPE_IQ2_S) ? 1024 : 1];
+    __shared__ alignas(16) uint32_t s_iq3x[(TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_iq3s[(TYPE == GGML_TYPE_IQ3_S) ? 512 : 1];
+    __shared__ float s_gate[CPA][RPB];
 
     const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
     const int tpb  = blockDim.x * blockDim.y;
@@ -3007,14 +3028,7 @@ static __global__ void iq_gemv_glu_hfma2_sm60(
     const int row0  = (blockIdx.x * (TOK_SHARED ? 1 : CPA) + pair) * RPB;
     const int slot  = blockIdx.y;
 
-    if constexpr (TYPE == GGML_TYPE_IQ2_S) {
-        for (int i = tid; i < 1024; i += tpb) s_iq2s[i] = iq2s_grid[i];
-    } else if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
-        for (int i = tid; i < 256; i += tpb) s_iq3x[i] = iq3xxs_grid[i];
-    } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
-        for (int i = tid; i < 512; i += tpb) s_iq3s[i] = iq3s_grid[i];
-    }
-    __syncthreads();
+    iq_prepare_lut_sm60<TYPE>(tid, tpb, s_iq2s, s_iq3x, s_iq3s);
 
     const int32_t id = ids_ptr[slot + int64_t(tok) * ids_s1];
     const bool valid = (id >= 0 && id < n_experts);
@@ -3101,6 +3115,95 @@ static __global__ void iq_gemv_glu_hfma2_sm60(
                 if (row0 + r < M) {
                     D_exp[row0 + r] = q_hfma2_apply_glu(tmp[r], s_gate[pair][r], glu_op, glu_limit);
                 }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Y_ptr, ids_ptr, D_ptr, M, n_sb, n_experts, ne11,
+                     nb01, nb02, y_row_stride, s1, s2, ids_s1, glu_op, glu_limit);
+#endif
+}
+
+// Independent-warp variant: NW warps per token, each warp computes both gate and up
+// for RPB rows. Avoids gate/up pairing and the end-of-kernel barrier.
+template <ggml_type TYPE, int RPB, int NW, int MAXT>
+__launch_bounds__(MAXT)
+static __global__ void iq_gemv_glu_indep_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const block_q8_1 * __restrict__ Y_ptr,
+        const int32_t * __restrict__ ids_ptr,
+        float * __restrict__ D_ptr,
+        int M, int n_sb, int n_experts, int ne11,
+        int64_t nb01, int64_t nb02, int64_t y_row_stride,
+        int64_t s1, int64_t s2, int64_t ids_s1,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    __shared__ alignas(16) uint64_t s_iq2s[(TYPE == GGML_TYPE_IQ2_S) ? 1024 : 1];
+    __shared__ alignas(16) uint32_t s_iq3x[(TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1];
+    __shared__ alignas(16) uint32_t s_iq3s[(TYPE == GGML_TYPE_IQ3_S) ? 512 : 1];
+
+    const int tid  = threadIdx.y * blockDim.x + threadIdx.x;
+    const int tpb  = blockDim.x * blockDim.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.y;
+    const int tok  = warp / NW;
+    const int wsub = warp - tok * NW;
+    const int row0 = (blockIdx.x * NW + wsub) * RPB;
+    const int slot = blockIdx.y;
+
+    iq_prepare_lut_sm60<TYPE>(tid, tpb, s_iq2s, s_iq3x, s_iq3s);
+
+    const int32_t id = ids_ptr[slot + int64_t(tok) * ids_s1];
+    const bool valid = (id >= 0 && id < n_experts);
+    if (!valid && lane == 0) {
+        float * D_exp = D_ptr + int64_t(slot) * s1 + int64_t(tok) * s2;
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            if (row0 + r < M) D_exp[row0 + r] = 0.0f;
+        }
+    }
+
+    const int sub = lane & 7;
+    float gate_acc[RPB] = {0.0f, 0.0f};
+    float up_acc[RPB]   = {0.0f, 0.0f};
+    if (valid && row0 < M) {
+        const int y_slot = (ne11 == 1) ? 0 : (slot < ne11 ? slot : (slot % ne11));
+        const int64_t y_row = int64_t(tok) * ne11 + y_slot;
+        const block_q8_1 * y_base = Y_ptr + y_row * y_row_stride;
+        const uint8_t * gate_exp = G_ptr + int64_t(id) * nb02;
+        const uint8_t * up_exp   = W_ptr + int64_t(id) * nb02;
+        const int n_iter = (n_sb + 3) >> 2;
+        for (int it = 0; it < n_iter; ++it) {
+            const int kbx = (lane >> 3) + 4 * it;
+            const bool act = kbx < n_sb;
+            if (!act) continue;
+            const int kv = act ? kbx : 0;
+            const block_q8_1 * yk = y_base + int64_t(kv) * 8 + sub;
+            const int * yq = reinterpret_cast<const int *>(yk->qs);
+            no_dp4a_odd yv[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) yv[k] = no_dp4a_unpack_odd(__ldg(&yq[k]));
+            const float dy = __low2float(__ldg(&yk->ds));
+            #pragma unroll
+            for (int r = 0; r < RPB; ++r) {
+                const int row = row0 + r;
+                if (row >= M) break;
+                const int64_t row_off = int64_t(row) * nb01;
+                const float g = iq_dot_block_sm60<TYPE>(gate_exp + row_off, kv, sub, yv, dy, s_iq2s, s_iq3x, s_iq3s);
+                const float u = iq_dot_block_sm60<TYPE>(up_exp   + row_off, kv, sub, yv, dy, s_iq2s, s_iq3x, s_iq3s);
+                if (act) { gate_acc[r] += g; up_acc[r] += u; }
+            }
+        }
+    }
+    if (valid) {
+        float * D_exp = D_ptr + int64_t(slot) * s1 + int64_t(tok) * s2;
+        #pragma unroll
+        for (int r = 0; r < RPB; ++r) {
+            gate_acc[r] = warp_reduce_sum<32>(gate_acc[r]);
+            up_acc[r]   = warp_reduce_sum<32>(up_acc[r]);
+            if (lane == 0 && row0 + r < M) {
+                D_exp[row0 + r] = q_hfma2_apply_glu(up_acc[r], gate_acc[r], glu_op, glu_limit);
             }
         }
     }
@@ -3205,6 +3308,37 @@ static bool iq_try_gemv_glu_sm60(
 
     auto launch = [&](auto type_tag) {
         constexpr ggml_type T = decltype(type_tag)::value;
+        auto run_indep = [&](auto n_tag) {
+            constexpr int NT = decltype(n_tag)::value;
+            constexpr int NW = (NT <= 4) ? 4 : 2;
+            constexpr int RPB = 2;
+            constexpr int MAXT = NT * NW * 32;
+            const dim3 g((unsigned int) ((ne01 + RPB * NW - 1) / (RPB * NW)), (unsigned int) n_slots, 1);
+            const dim3 b(32, (unsigned int) (NT * NW), 1);
+            iq_gemv_glu_indep_hfma2_sm60<T, RPB, NW, MAXT><<<g, b, 0, stream>>>(
+                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
+                (const block_q8_1 *) src1_q8_1_ptr, (const int32_t *) ids->data,
+                (float *) dst->data,
+                (int) ne01, n_sb, (int) ne02, (int) ne11,
+                (int64_t) nb01, (int64_t) nb02, y_row_stride, s1, s2, ids_s1, glu_op, glu_limit);
+        };
+        // IQ2_S is faster with independent gate+up warps on M=256/384 splits;
+        // IQ3_XXS/IQ3_S stay on the paired-warp kernel (measured faster there).
+        if constexpr (T == GGML_TYPE_IQ2_S) {
+            if (n_tok >= 1 && n_tok <= 8) {
+                switch (n_tok) {
+                    case 1: run_indep(std::integral_constant<int, 1>{}); return;
+                    case 2: run_indep(std::integral_constant<int, 2>{}); return;
+                    case 3: run_indep(std::integral_constant<int, 3>{}); return;
+                    case 4: run_indep(std::integral_constant<int, 4>{}); return;
+                    case 5: run_indep(std::integral_constant<int, 5>{}); return;
+                    case 6: run_indep(std::integral_constant<int, 6>{}); return;
+                    case 7: run_indep(std::integral_constant<int, 7>{}); return;
+                    case 8: run_indep(std::integral_constant<int, 8>{}); return;
+                    default: break;
+                }
+            }
+        }
         auto run = [&](auto shared_tag) {
             constexpr bool TS = decltype(shared_tag)::value;
             const dim3 block = TS ? dim3(32, (unsigned int) n_tok, 1) : dim3(128, 1, 1);
