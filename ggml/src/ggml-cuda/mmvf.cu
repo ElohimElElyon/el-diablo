@@ -999,6 +999,107 @@ static __global__ void __launch_bounds__(128, 8) mul_mat_vec_f32_nc_sm60(
 #endif
 }
 
+// Single-launch split-K F16 GEMV for small-M dense MUL_MAT on NV130.
+// All M<=4 rows share each block's Y load; last retiring CTA reduces WS -> D.
+template <int ncols_dst>
+static __global__ void __launch_bounds__(64, 4) mul_mat_vec_f16_splitk_sm60(
+        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        float * __restrict__ dst_ptr, float * __restrict__ ws_ptr, int * __restrict__ retire_ptr,
+        const int ncols, const int nrows, const int stride_row, const int stride_col_y, const int stride_col_dst) {
+#if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr int SPLIT_K = 20;
+    constexpr int NW = 2;
+    const int sk  = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lid = tid & 31;
+    const int K8  = ncols >> 3;
+    const int c0  = (K8 * sk) / SPLIT_K;
+    const int c1  = (K8 * (sk + 1)) / SPLIT_K;
+    const int ldy4 = stride_col_y >> 2;
+    const float4 * y4 = reinterpret_cast<const float4 *>(y_ptr);
+
+    half2 sumh2[4][ncols_dst];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            sumh2[r][j] = make_half2(0.0f, 0.0f);
+        }
+    }
+
+    for (int c = c0 + tid; c < c1; c += 64) {
+        half2 hy0[ncols_dst], hy1[ncols_dst], hy2[ncols_dst], hy3[ncols_dst];
+        #pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            const int64_t yoff = int64_t(j) * ldy4 + 2 * c;
+            const float4 f0 = __ldg(y4 + yoff + 0);
+            const float4 f1 = __ldg(y4 + yoff + 1);
+            hy0[j] = __float22half2_rn(make_float2(f0.x, f0.y));
+            hy1[j] = __float22half2_rn(make_float2(f0.z, f0.w));
+            hy2[j] = __float22half2_rn(make_float2(f1.x, f1.y));
+            hy3[j] = __float22half2_rn(make_float2(f1.z, f1.w));
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r >= nrows) break;
+            const uint4 w = __ldg(reinterpret_cast<const uint4 *>(x_ptr + int64_t(r) * stride_row) + c);
+            const half2 * wh = reinterpret_cast<const half2 *>(&w);
+            #pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                sumh2[r][j] = __hfma2(wh[0], hy0[j], sumh2[r][j]);
+                sumh2[r][j] = __hfma2(wh[1], hy1[j], sumh2[r][j]);
+                sumh2[r][j] = __hfma2(wh[2], hy2[j], sumh2[r][j]);
+                sumh2[r][j] = __hfma2(wh[3], hy3[j], sumh2[r][j]);
+            }
+        }
+    }
+
+    __shared__ float s[NW][4][ncols_dst];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (r >= nrows) break;
+        #pragma unroll
+        for (int j = 0; j < ncols_dst; ++j) {
+            float v = __low2float(sumh2[r][j]) + __high2float(sumh2[r][j]);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, o);
+            }
+            if (lid == 0) s[wid][r][j] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < nrows * ncols_dst) {
+        const int r = tid % nrows;
+        const int j = tid / nrows;
+        ws_ptr[(int64_t(j) * nrows + r) * SPLIT_K + sk] = s[0][r][j] + s[1][r][j];
+    }
+    __syncthreads();
+    __shared__ int is_last;
+    if (tid == 0) {
+        __threadfence();
+        const int old = atomicAdd(retire_ptr, 1);
+        is_last = (old == SPLIT_K - 1);
+    }
+    __syncthreads();
+    if (is_last) {
+        if (tid < nrows * ncols_dst) {
+            const int r = tid % nrows;
+            const int j = tid / nrows;
+            const float * p = ws_ptr + (int64_t(j) * nrows + r) * SPLIT_K;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int si = 0; si < SPLIT_K; ++si) sum += p[si];
+            dst_ptr[int64_t(j) * stride_col_dst + r] = sum;
+        }
+        if (tid == 0) *retire_ptr = 0;
+    }
+#else
+    GGML_UNUSED_VARS(x_ptr, y_ptr, dst_ptr, ws_ptr, retire_ptr, ncols, nrows, stride_row, stride_col_y, stride_col_dst);
+#endif
+}
+
 template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
 void launch_mul_mat_vec_f_cuda(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1407,6 +1508,37 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+    const bool no_fusion = fusion == nullptr || (fusion->gate == nullptr && fusion->x_bias == nullptr &&
+            fusion->gate_bias == nullptr && fusion->x_scale == nullptr && fusion->gate_scale == nullptr);
+    if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ids == nullptr &&
+            prec == GGML_PREC_UNDEFINED && nv_is_130(cc) && no_fusion &&
+            ne00 >= 4096 && ne00 <= 0x7fffffffLL && ne01 >= 1 && ne01 <= 4 &&
+            ncols_dst >= 2 && ncols_dst <= 8 &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne2 == 1 && ne3 == 1 &&
+            (ne00 % 8) == 0 && (s01 % 8) == 0 && (s11 % 4) == 0 &&
+            s01 <= 0x7fffffffLL && s11 <= 0x7fffffffLL && s1 <= 0x7fffffffLL &&
+            (((uintptr_t) src0->data & 15) == 0) && (((uintptr_t) src1_d & 15) == 0) &&
+            ctx.mmvf_splitk_ws != nullptr && ctx.mmvf_splitk_retire != nullptr &&
+            ctx.curr_stream_no >= 0 && ctx.curr_stream_no < GGML_CUDA_MAX_STREAMS) {
+        float * ws = ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS;
+        int * retire = ctx.mmvf_splitk_retire + ctx.curr_stream_no;
+        const int K = (int) ne00;
+        const int M = (int) ne01;
+        const int sr = (int) s01;
+        const int sy = (int) s11;
+        const int sd = (int) s1;
+        switch (ncols_dst) {
+            case 2: mul_mat_vec_f16_splitk_sm60<2><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 3: mul_mat_vec_f16_splitk_sm60<3><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 4: mul_mat_vec_f16_splitk_sm60<4><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 5: mul_mat_vec_f16_splitk_sm60<5><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 6: mul_mat_vec_f16_splitk_sm60<6><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 7: mul_mat_vec_f16_splitk_sm60<7><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            case 8: mul_mat_vec_f16_splitk_sm60<8><<<20, 64, 0, ctx.stream()>>>((const half *) src0->data, src1_d, dst_d, ws, retire, K, M, sr, sy, sd); return;
+            default: break;
+        }
+    }
 
     switch (src0->type) {
         case GGML_TYPE_F32: {

@@ -1556,6 +1556,14 @@ struct ggml_backend_cuda_context {
     q8_1_cache_slot q8_1_cache[Q8_1_CACHE_SLOTS];
     uint64_t        q8_1_cache_tick = 0;
 
+    // NV130 small-M F16 GEMV split-K scratch (one workspace + retire counter per stream).
+    static constexpr int MMVF_SPLITK_SK = 20;
+    static constexpr int MMVF_SPLITK_MAX_M = 4;
+    static constexpr int MMVF_SPLITK_MAX_N = 8;
+    static constexpr int MMVF_SPLITK_WS_FLOATS = MMVF_SPLITK_MAX_M * MMVF_SPLITK_MAX_N * MMVF_SPLITK_SK;
+    float * mmvf_splitk_ws = nullptr;
+    int   * mmvf_splitk_retire = nullptr;
+
     // 1-slot lazy cache for NV130 Path 4 FP16-converted src1 across shared-input projections.
     static constexpr size_t FP4_X_F16_CACHE_MAX_BYTES = 24 * 1024 * 1024;
     half *       fp4_x_f16_buf        = nullptr;

@@ -905,6 +905,12 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&q8_1_cache_buf, Q8_1_CACHE_SLOTS * Q8_1_CACHE_SLOT_BYTES));
     }
+    if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_global()) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&mmvf_splitk_ws, (size_t) GGML_CUDA_MAX_STREAMS * MMVF_SPLITK_WS_FLOATS * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&mmvf_splitk_retire, (size_t) GGML_CUDA_MAX_STREAMS * sizeof(int)));
+        CUDA_CHECK(cudaMemset(mmvf_splitk_retire, 0, (size_t) GGML_CUDA_MAX_STREAMS * sizeof(int)));
+    }
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1033,7 +1039,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
-    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr || fp4_x_f16_buf != nullptr) {
+    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr || fp4_x_f16_buf != nullptr ||
+            mmvf_splitk_ws != nullptr || mmvf_splitk_retire != nullptr) {
         ggml_cuda_set_device(device);
         if (fp4_yq_scratch != nullptr) {
             CUDA_CHECK(cudaFree(fp4_yq_scratch));
@@ -1046,6 +1053,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
         if (fp4_x_f16_buf != nullptr) {
             CUDA_CHECK(cudaFree(fp4_x_f16_buf));
+        }
+        if (mmvf_splitk_ws != nullptr) {
+            CUDA_CHECK(cudaFree(mmvf_splitk_ws));
+        }
+        if (mmvf_splitk_retire != nullptr) {
+            CUDA_CHECK(cudaFree(mmvf_splitk_retire));
         }
     }
     if (host_stage_buf != nullptr) {

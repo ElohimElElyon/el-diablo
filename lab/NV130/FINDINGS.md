@@ -426,3 +426,11 @@
   - Warm `LD_LIBRARY_PATH`-isolated ABBA vs `bins/67_6b87120` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `-ot per_layer_token_embd=CPU`, `-p 4 -n 128 -r 3`):
     - `Flash-Next Coder Q4_K_M`: `pp4` `101.47 -> 107.98 t/s (+6.41%)`, `tg128` `45.68 -> 46.13 t/s (+0.97%)`.
   - Dead-end discarded: `IQ4_NL` `N=1` sub-warp (slower than generic MMVQ; gated off).
+
+- **2026-12-16 -- `NV130` single-launch split-K `F16` GEMV for small-M dense `MUL_MAT` (`69_*`):**
+  - `ggml/src/ggml-cuda/common.cuh`, `ggml-cuda.cu`, `mmvf.cu`:
+    - Added per-stream split-K workspace/retire counter in `ggml_backend_cuda_context` (20-way split, `M<=4`, `N<=8`; zeroed once at context init; last retiring CTA reduces `WS -> D` and resets counter to 0, no per-call `cudaMemsetAsync`).
+    - Added `mul_mat_vec_f16_splitk_sm60<N=2..8>` (`64` threads, `20` CTAs, all `M<=4` rows share Y loads, `half2` FMA accumulation, 2-warp shared reduction, `REG:48-112 STACK:0 LOCAL:0`); dispatch in dense `F16`/`F32` `ggml_cuda_mul_mat_vec_f` for `K>=4096`, `K%8==0`, `M=1..4`, `N=2..8`, 16B alignment, unit channel/sample dims, no fusion, `prec==UNDEFINED`.
+  - Gates: `cuobjdump` `STACK:0 LOCAL:0`; `test-backend-ops MUL_MAT` `2883/2883` PASS; Flash-Next long greedy bit-identical, short coherent (EOS boundary differs); tiny PPL probe `4.1279 -> 4.2434` (same MoE routing sensitivity as step 2); standalone split-K vs generic max abs diff `0.053` on `~10` outputs (float accumulation order; backend NMSE pass).
+  - Warm `LD_LIBRARY_PATH`-isolated ABBA vs `bins/68_9ee73a7` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `-ot per_layer_token_embd=CPU`, `-p 4 -n 128 -r 3`):
+    - `Flash-Next Coder Q4_K_M`: `pp4` `107.92 -> 109.04 t/s (+1.04%)`, `tg128` `46.15 -> 46.16 t/s (+0.03%)`.
