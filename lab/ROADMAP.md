@@ -57,6 +57,7 @@
 - `[Done]` `64_b2d1ba1` `ggml-backend-meta` flat open-addressing maps + shared per-GPU `cgraph` hash (`258 -> 2` tables, rebuild `-37..-42%`) + `-sm tensor` `gather_gdn_prologue` & `F16/BF16` pair `add_alloc_deps` (`f16_gemv_pair` `12,480 -> 6,240` launches, `-40%`): `27B-QAD` `tg128 43.87 -> 44.27 (+0.9%)`, `pp4 +0.9%`, `MTP3 code 63.5 -> 67.2 (+5.8%)` / `prose 66.0 -> 70.5 (+6.8%)`; `Qwen4 Q4_K_M` `tg128 81.98 -> 82.49 (+0.6%)`, `MTP2 code 107.1 -> 111.0 (+3.6%)`; `Flash-Next` `tg128 43.75 -> 44.09 (+0.8%)`, `MTP2 code 47.7 -> 49.1 (+2.9%)`
 - `[Done]` `65_*` `NV130` `mul_mat_vec_f32_nc_sm60` (`1` row/CTA, `128` threads, `float4` `LDG.128`, `N=1..8`, `STACK:0`): replaces `cuBLAS SGEMM/SGEMV` on MoE `F32` routers (`30.3 -> 12.1 ms` `-60%` on `pp4`): `Qwen4 Q4_K_M` `tg128 82.52 -> 82.94 (+0.51%)`, `pp3 174.97 -> 177.63 (+1.52%)`, `pp4 207.06 -> 215.87 (+4.25%)`, `MTP2 +1.72%`, `MTP3 102.75 -> 109.25 (+6.33%)`
 - `[Done]` `67_*` `NV130` fused `IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE `gate+up+GLU` (`N=1..8`, q8_1 cache reuse, single-warp token-shared `N>1`): `Flash-Next` `pp4 101.26 -> 101.55 (+0.29%)`, `tg128 44.36 -> 45.74 (+3.10%)`
+- `[Done]` `68_*` `NV130` small-K sub-warp `MUL_MAT_ID` for `IQ4_NL`/`Q2_0` (`K=256/384` TP2 split, `NB=8/10/12`, shared SMEM Y, q8_1 cache): `Flash-Next` `pp4 101.47 -> 107.98 (+6.41%)`, `tg128 45.68 -> 46.13 (+0.97%)`; `IQ4_NL` `N=1` stays legacy MMVQ
 
 ## Queue
 - `NV130`: `Qwen4` MoE `tg` launch-gap / CUDA Graph feasibility per Meta subgraph + `Flash-Next` `pp512` breakdown (`758 t/s`)

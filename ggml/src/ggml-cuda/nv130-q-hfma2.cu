@@ -3226,6 +3226,213 @@ static bool iq_try_gemv_glu_sm60(
     }
 }
 
+#if NV130
+static __device__ __forceinline__ uint2 q_hfma2_iq4nl_lut_s8_u32(uint32_t q4) {
+    constexpr uint32_t t0 = 0xBFAD9881u; // kvalues_iq4nl[0..3]   as int8 bytes
+    constexpr uint32_t t1 = 0xF6EADDCFu; // kvalues_iq4nl[4..7]   as int8 bytes
+    constexpr uint32_t t2 = 0x26190D01u; // kvalues_iq4nl[8..11]  as int8 bytes
+    constexpr uint32_t t3 = 0x71594535u; // kvalues_iq4nl[12..15] as int8 bytes
+    const uint32_t sel  = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+    const uint32_t lo0  = __byte_perm(t0, t1, q4);
+    const uint32_t hi0  = __byte_perm(t2, t3, q4);
+    const uint32_t tmp0 = __byte_perm(lo0, hi0, sel);
+    const uint32_t q4h  = q4 >> 16;
+    const uint32_t lo1  = __byte_perm(t0, t1, q4h);
+    const uint32_t hi1  = __byte_perm(t2, t3, q4h);
+    const uint32_t tmp1 = __byte_perm(lo1, hi1, sel >> 16);
+    return make_uint2(__byte_perm(tmp0, tmp1, 0x6420u), __byte_perm(tmp0, tmp1, 0x7531u));
+}
+#endif
+
+// Small-K (320) MUL_MAT_ID sub-warp GEMV for IQ4_NL/Q2_0 on NV130.
+// 4 lanes per row, 4 warps/CTA -> 32 rows/CTA; Y is preloaded once per CTA.
+template <ggml_type TYPE, int NB>
+__launch_bounds__(128, 8)
+static __global__ void iq_smallk_mmid_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const block_q8_1 * __restrict__ Y_ptr,
+        const int32_t * __restrict__ ids_ptr,
+        float * __restrict__ D_ptr,
+        int M, int n_experts, int ne11,
+        int64_t nb01, int64_t nb02, int64_t y_row_stride,
+        int64_t s1, int64_t s2, int64_t ids_s1) {
+#if NV130
+    __shared__ int   s_y[NB][8];
+    __shared__ int   s_yh[NB][8];
+    __shared__ float s_dy[NB];
+
+    const int tid  = threadIdx.x;
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    const int row  = blockIdx.x * 32 + (tid >> 2);
+    const int sub  = tid & 3;
+    const int32_t id = ids_ptr[slot + int64_t(tok) * ids_s1];
+    float * D_exp = D_ptr + int64_t(slot) * s1 + int64_t(tok) * s2;
+
+    if (id < 0 || id >= n_experts) {
+        if (row < M && sub == 0) D_exp[row] = 0.0f;
+        return;
+    }
+
+    const int y_slot = (ne11 == 1) ? 0 : (slot < ne11 ? slot : (slot % ne11));
+    const block_q8_1 * y_base = Y_ptr + (int64_t(tok) * ne11 + y_slot) * y_row_stride;
+    for (int i = tid; i < NB * 8; i += 128) {
+        const int b = i >> 3;
+        const int k = i & 7;
+        const block_q8_1 * yb = y_base + b;
+        const int v = __ldg(reinterpret_cast<const int *>(yb->qs) + k);
+        s_y[b][k]  = v;
+        s_yh[b][k] = no_dp4a_unpack_odd(v).hi;
+        if (k == 0) s_dy[b] = __low2float(__ldg(&yb->ds));
+    }
+    __syncthreads();
+
+    if (row >= M) return;
+    const uint8_t * row_ptr = W_ptr + int64_t(id) * nb02 + int64_t(row) * nb01;
+    float acc = 0.0f;
+    if constexpr (TYPE == GGML_TYPE_IQ4_NL) {
+        const block_iq4_nl * W_row = reinterpret_cast<const block_iq4_nl *>(row_ptr);
+        #pragma unroll
+        for (int it = 0; it < NB; ++it) {
+            const int w_idx = it * 4 + sub;
+            const int b = w_idx >> 2;
+            const int j = w_idx & 3;
+            const block_iq4_nl * blk = W_row + b;
+            const uint32_t q4 = q_hfma2_load_u32_b2(blk->qs + 4 * j);
+            const uint2 lut = q_hfma2_iq4nl_lut_s8_u32(q4);
+            int s = q_hfma2_iq_vmad_pre_y((int) lut.x, no_dp4a_odd{ s_y[b][j], s_yh[b][j] }, 0);
+            s = q_hfma2_iq_vmad_pre_y((int) lut.y, no_dp4a_odd{ s_y[b][j + 4], s_yh[b][j + 4] }, s);
+            acc += (__half2float(__ldg(&blk->d)) * s_dy[b]) * (float) s;
+        }
+    } else {
+        const block_q2_0 * W_row = reinterpret_cast<const block_q2_0 *>(row_ptr);
+        #pragma unroll
+        for (int it = 0; it < NB; ++it) {
+            const int w_idx = it * 4 + sub;
+            const int b = w_idx >> 3;
+            const int iqs = (w_idx >> 2) & 1;
+            const int j = w_idx & 3;
+            const block_q2_0 * blk = W_row + b;
+            const int16_t * qs = reinterpret_cast<const int16_t *>(blk->qs) + iqs * 4;
+            const int q = qs[j];
+            const int qe = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+            const int qo = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+            const int qx = __byte_perm(qe, qo, 0x5140);
+            const int qy = __byte_perm(qe, qo, 0x7362);
+            const int yb = b * 2 + iqs;
+            int s = q_hfma2_iq_vmad_pre_y(qx, no_dp4a_odd{ s_y[yb][j * 2 + 0], s_yh[yb][j * 2 + 0] }, 0);
+            s = q_hfma2_iq_vmad_pre_y(qy, no_dp4a_odd{ s_y[yb][j * 2 + 1], s_yh[yb][j * 2 + 1] }, s);
+            acc += (__half2float(__ldg(&blk->d)) * s_dy[yb]) * (float) s;
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1, 4);
+    if (sub == 0) D_exp[row] = acc;
+#else
+    GGML_UNUSED_VARS(W_ptr, Y_ptr, ids_ptr, D_ptr, M, n_experts, ne11,
+                     nb01, nb02, y_row_stride, s1, s2, ids_s1);
+#endif
+}
+
+static bool iq_smallk_try_mmid_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    const ggml_type type = src0->type;
+    if (!ids || (type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_Q2_0)) return false;
+    GGML_TENSOR_BINARY_OP_LOCALS;
+    const size_t blk_sz = (type == GGML_TYPE_IQ4_NL) ? sizeof(block_iq4_nl) : sizeof(block_q2_0);
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+            ids->nb[0] != sizeof(int32_t) || (ids->nb[1] % sizeof(int32_t)) != 0 ||
+            (ne00 != 256 && ne00 != 320 && ne00 != 384) || ne01 <= 0 || ne10 != ne00 || nb00 != blk_sz ||
+            nb10 != sizeof(float) || nb0 != sizeof(float) ||
+            ne03 != 1 || ne13 != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_cuda_is_aligned(src0, 2) || (nb01 % 2) != 0 || (nb02 % 2) != 0) return false;
+    const int64_t n_slots = ids->ne[0];
+    const int64_t n_tok   = dst->ne[2];
+    if (type == GGML_TYPE_IQ4_NL && n_tok == 1) return false;
+    const int64_t m_blocks = (ne01 + 31) / 32;
+    if (m_blocks <= 0 || m_blocks > 65535 || n_slots <= 0 || n_slots > 65535 ||
+            n_tok <= 0 || n_tok > 8) {
+        return false;
+    }
+
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    const size_t  nbytes_q8_1 = (size_t) (ne13 * ne12 * ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    const int64_t y_row_stride = ne10_padded / QK8_1;
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
+    char * src1_q8_1_ptr = nullptr;
+    {
+        const int64_t n_rows = ne11 * ne12 * ne13;
+        const bool can_cache = ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
+                               ggml_is_contiguous(src1) && nbytes_q8_1 <= ctx.Q8_1_CACHE_SLOT_BYTES;
+        bool cache_hit = false;
+        if (can_cache) {
+            int lru = 0;
+            for (int s = 0; s < ctx.Q8_1_CACHE_SLOTS; ++s) {
+                auto & slot = ctx.q8_1_cache[s];
+                if (slot.src_data == src1->data && slot.src_type == src1->type &&
+                        slot.ne10 == ne10 && slot.n_rows == n_rows) {
+                    slot.tick = ++ctx.q8_1_cache_tick;
+                    src1_q8_1_ptr = ctx.q8_1_cache_buf + (size_t) s * ctx.Q8_1_CACHE_SLOT_BYTES;
+                    cache_hit = true;
+                    break;
+                }
+                if (slot.src_data == nullptr ||
+                        (ctx.q8_1_cache[lru].src_data != nullptr && slot.tick < ctx.q8_1_cache[lru].tick)) {
+                    lru = s;
+                }
+            }
+            if (!cache_hit) {
+                src1_q8_1_ptr = ctx.q8_1_cache_buf + (size_t) lru * ctx.Q8_1_CACHE_SLOT_BYTES;
+                auto & slot = ctx.q8_1_cache[lru];
+                slot.src_data   = src1->data;
+                slot.src_nbytes = ggml_nbytes(src1);
+                slot.src_type   = src1->type;
+                slot.ne10       = ne10;
+                slot.n_rows     = n_rows;
+                slot.tick       = ++ctx.q8_1_cache_tick;
+            }
+        } else {
+            src1_q8_1_pool.alloc(nbytes_q8_1);
+            src1_q8_1_ptr = src1_q8_1_pool.get();
+        }
+        if (!cache_hit) {
+            const int64_t ts_src1 = (int64_t) sizeof(float);
+            const int64_t s11 = nb11 / ts_src1;
+            const int64_t s12 = nb12 / ts_src1;
+            const int64_t s13 = nb13 / ts_src1;
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, ne10,
+                    s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        }
+    }
+
+    const int64_t s1     = dst->nb[1] / (int64_t) sizeof(float);
+    const int64_t s2     = dst->nb[2] / (int64_t) sizeof(float);
+    const int64_t ids_s1 = ids->nb[1] / (int64_t) sizeof(int32_t);
+    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
+    auto launch = [&](auto type_tag, auto nb_tag) {
+        constexpr ggml_type T = decltype(type_tag)::value;
+        constexpr int NB = decltype(nb_tag)::value;
+        iq_smallk_mmid_sm60<T, NB><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) src0->data, (const block_q8_1 *) src1_q8_1_ptr,
+            (const int32_t *) ids->data, (float *) dst->data,
+            (int) ne01, (int) ne02, (int) ne11,
+            (int64_t) nb01, (int64_t) nb02, y_row_stride, s1, s2, ids_s1);
+    };
+    auto launch_nb = [&](auto type_tag) {
+        if (ne00 == 256)      launch(type_tag, std::integral_constant<int, 8>{});
+        else if (ne00 == 320) launch(type_tag, std::integral_constant<int, 10>{});
+        else                  launch(type_tag, std::integral_constant<int, 12>{});
+    };
+    if (type == GGML_TYPE_IQ4_NL) launch_nb(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});
+    else                          launch_nb(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+    return true;
+}
+
 // Pack Y [N, K] FP32 -> per-16-half-block even/odd scaled half2 [-2048, 2048] + float2(amax*2048, -128*ysum16)
 // for zero-PRMT/zero-HADD2 subnormal INT8 HFMA2 dot products on sm_60.
 __launch_bounds__(128, 8)
@@ -4339,6 +4546,12 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     if ((src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS ||
          src0->type == GGML_TYPE_IQ3_S) && gate != nullptr && n_tokens >= 1 && n_tokens <= 8) {
         if (iq_try_gemv_glu_sm60(ctx, src0, src1, ids, dst, gate, glu_op, glu_limit)) {
+            return true;
+        }
+    }
+    if (gate == nullptr && n_tokens >= 1 && n_tokens <= 8 &&
+            (src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_Q2_0)) {
+        if (iq_smallk_try_mmid_sm60(ctx, src0, src1, ids, dst)) {
             return true;
         }
     }

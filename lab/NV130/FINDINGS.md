@@ -417,3 +417,12 @@
   - Warm `LD_LIBRARY_PATH`-isolated ABBA vs `bins/66_b3d6c6b` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `-ot per_layer_token_embd=CPU`, `-p 4 -n 128 -r 3`):
     - `Flash-Next Coder Q4_K_M`: `pp4` `101.26 -> 101.55 t/s (+0.29%)`, `tg128` `44.36 -> 45.74 t/s (+3.10%)`.
   - Dead-ends discarded during tuning: (1) `grid.z=n_tokens` 2-warp pair at `N=4` (`pp4 -1.3%`, tg `+3.0%`); (2) CTA token loop to amortize LUT (`pp4 -2.05%`, IQ kernel `27.30 -> 28.37 ms`); (3) 2-warp token-shared `block=(32,2N)` (`pp4 -1.62%`); (4) microbench probe 4-lane IQ mapping only covered half the weights, so its speedup numbers are not trustworthy.
+
+- **2026-12-16 -- `NV130` small-K sub-warp `MUL_MAT_ID` for `IQ4_NL`/`Q2_0` (`68_*`):**
+  - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`:
+    - Added `q_hfma2_iq4nl_lut_s8_u32` and `iq_smallk_mmid_sm60<TYPE, NB>`: 4 lanes/row, 128 threads, 32 rows/CTA, cooperative 10-block (`NB=8/10/12` for runtime `K=256/320/384` after TP2 K split) Y preload into SMEM (`544-816 B`), gate-less `MUL_MAT_ID` entry before the `n_tokens<=8` fallback; reuses 2-slot `q8_1` LRU cache, validates 2B alignment/even strides and `K=256/320/384`, handles negative ids and strided ids; IQ4_NL uses signed `kvalues_iq4nl` table, Q2_0 matches vecdotq decode. `REG:46-61 STACK:0 LOCAL:0`.
+    - `IQ4_NL` `N=1` stays on legacy MMVQ (new kernel slower there); `Q2_0` `N=1` and both types `N=2..8` use the new path.
+  - Gates: `test-backend-ops MUL_MAT_ID,GLU` `1516/1518` (same 2 pre-existing bf16 `wide_range=1` failures); standalone vs real `vecdotq.cuh` functions max abs diff `<=6e-5` on `~20000`-scale outputs (relative `~3e-7`); live Flash-Next new-vs-old op max abs diff `<=1.2e-7` over 594 calls; greedy `--temp 0` long-32 tokens bit-identical, short code block identical and trailing continuation differs coherently at EOS; tiny PPL probes drift within chunk noise (`4.1257 -> 4.2570` at 2 chunks, `8.3107 -> 8.1027` at 8 chunks; opposite sign, stderr `~1.0`) due MoE top-k sensitivity.
+  - Warm `LD_LIBRARY_PATH`-isolated ABBA vs `bins/67_6b87120` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `-ot per_layer_token_embd=CPU`, `-p 4 -n 128 -r 3`):
+    - `Flash-Next Coder Q4_K_M`: `pp4` `101.47 -> 107.98 t/s (+6.41%)`, `tg128` `45.68 -> 46.13 t/s (+0.97%)`.
+  - Dead-end discarded: `IQ4_NL` `N=1` sub-warp (slower than generic MMVQ; gated off).
