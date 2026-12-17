@@ -656,6 +656,10 @@ static __global__ void fp8_block128_gemv_sm60(
         X = X_base + (int64_t) i1 * nb11_f + (int64_t) i2 * nb12_f + (int64_t) i3 * nb13_f;
         S = S_base + (int64_t) (row >> 7) * s_nb1;
         D = D_base + (int64_t) i1 * d_nb1_f + (int64_t) i2 * d_nb2_f + (int64_t) i3 * d_nb3_f;
+        if constexpr (HAS_GATE) {
+            G  = G_base  + (int64_t) row * g_nb01 + (int64_t) (i2 / r2) * g_nb02 + (int64_t) (i3 / r3) * nb03;
+            SG = SG_base + (int64_t) (row >> 7) * sg_nb1;
+        }
     }
 
     float acc_u = 0.0f;
@@ -949,12 +953,372 @@ static __global__ void fp8_block128_mmid_tiled_sm60(
 #endif
 }
 
+// NV130 (sm_60) Cooperative-SMEM Small-N (2 <= N <= 8) HFMA2 FP8 E4M3 block128 GEMM (+ optional fused GLU).
+template <int BN, bool HAS_GATE>
+__launch_bounds__(128, HAS_GATE ? 4 : 6)
+static __global__ void fp8_block128_gemm_small_n_sm60(
+        const uint8_t * __restrict__ W_base,
+        const uint8_t * __restrict__ G_base,
+        const float   * __restrict__ X_base,
+        const char    * __restrict__ S_base,
+        const char    * __restrict__ SG_base,
+        float         * __restrict__ D_base,
+        int M, int N, int K,
+        int64_t nb01, int64_t g_nb01, int64_t nb11_f,
+        int64_t s_nb0, int64_t s_nb1, int64_t sg_nb0, int64_t sg_nb1,
+        int64_t d_nb1_f, ggml_glu_op glu_op) {
+#if NV130
+    const int tid         = threadIdx.x;
+    const int warp_id     = tid >> 5;
+    const int lane_id     = tid & 31;
+    const int row_in_warp = lane_id >> 3; // 0..3 (16 rows/CTA)
+    const int k_lane      = lane_id & 7;  // 0..7 (16 elems/lane -> 128 elems/chunk)
+    const int row         = blockIdx.x * 16 + warp_id * 4 + row_in_warp;
+
+    __shared__ half2 sX[BN][64];
+    __shared__ float sXd[BN];
+
+    float acc_u[BN];
+    float acc_g[HAS_GATE ? BN : 1];
+    #pragma unroll
+    for (int c = 0; c < BN; ++c) {
+        acc_u[c] = 0.0f;
+        if constexpr (HAS_GATE) acc_g[c] = 0.0f;
+    }
+
+    const uint8_t * W  = (row < M) ? (W_base + (int64_t) row * nb01) : nullptr;
+    const char    * S  = (row < M) ? (S_base + (int64_t) (row >> 7) * s_nb1) : nullptr;
+    const uint8_t * G  = (HAS_GATE && row < M) ? (G_base  + (int64_t) row * g_nb01) : nullptr;
+    const char    * SG = (HAS_GATE && row < M) ? (SG_base + (int64_t) (row >> 7) * sg_nb1) : nullptr;
+
+    const int lc = tid >> 4; // 0..7 (16 threads per column -> 8 floats/thread)
+    const int lp = tid & 15; // 0..15
+    const int k_full = K & ~127;
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < k_full; k0 += 128) {
+        if (lc < N) {
+            const float * Xp = X_base + (int64_t) lc * nb11_f + k0 + lp * 8;
+            const float4 f0 = __ldg(reinterpret_cast<const float4 *>(Xp));
+            const float4 f1 = __ldg(reinterpret_cast<const float4 *>(Xp + 4));
+            float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off, 16));
+            }
+            const float inv_x = (amax > 0.0f) ? (16.0f / amax) : 0.0f;
+            if (lp == 0) {
+                sXd[lc] = amax * 16.0f;
+            }
+            const int base = lp * 4;
+            sX[lc][base + 0] = __floats2half2_rn(f0.x * inv_x, f0.z * inv_x);
+            sX[lc][base + 1] = __floats2half2_rn(f0.y * inv_x, f0.w * inv_x);
+            sX[lc][base + 2] = __floats2half2_rn(f1.x * inv_x, f1.z * inv_x);
+            sX[lc][base + 3] = __floats2half2_rn(f1.y * inv_x, f1.w * inv_x);
+        }
+        __syncthreads();
+
+        if (row < M) {
+            const int idx = k0 + (k_lane << 4);
+            const int xb  = k_lane << 3;
+            {
+                const uint4 w16 = __ldg(reinterpret_cast<const uint4 *>(W + idx));
+                const float sc_w = *(const float *) (S + (int64_t) (k0 >> 7) * s_nb0);
+                half2 we0, wo0, we1, wo1, we2, wo2, we3, wo3;
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w16.x, we0, wo0);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w16.y, we1, wo1);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w16.z, we2, wo2);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w16.w, we3, wo3);
+                #pragma unroll
+                for (int c = 0; c < BN; ++c) {
+                    if (c < N) {
+                        half2 h = __hmul2(we0, sX[c][xb + 0]);
+                        h = __hfma2(wo0, sX[c][xb + 1], h);
+                        h = __hfma2(we1, sX[c][xb + 2], h);
+                        h = __hfma2(wo1, sX[c][xb + 3], h);
+                        h = __hfma2(we2, sX[c][xb + 4], h);
+                        h = __hfma2(wo2, sX[c][xb + 5], h);
+                        h = __hfma2(we3, sX[c][xb + 6], h);
+                        h = __hfma2(wo3, sX[c][xb + 7], h);
+                        acc_u[c] += (__low2float(h) + __high2float(h)) * (sc_w * sXd[c]);
+                    }
+                }
+            }
+            if constexpr (HAS_GATE) {
+                const uint4 g16 = __ldg(reinterpret_cast<const uint4 *>(G + idx));
+                const float sc_g = *(const float *) (SG + (int64_t) (k0 >> 7) * sg_nb0);
+                half2 ge0, go0, ge1, go1, ge2, go2, ge3, go3;
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(g16.x, ge0, go0);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(g16.y, ge1, go1);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(g16.z, ge2, go2);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(g16.w, ge3, go3);
+                #pragma unroll
+                for (int c = 0; c < BN; ++c) {
+                    if (c < N) {
+                        half2 h = __hmul2(ge0, sX[c][xb + 0]);
+                        h = __hfma2(go0, sX[c][xb + 1], h);
+                        h = __hfma2(ge1, sX[c][xb + 2], h);
+                        h = __hfma2(go1, sX[c][xb + 3], h);
+                        h = __hfma2(ge2, sX[c][xb + 4], h);
+                        h = __hfma2(go2, sX[c][xb + 5], h);
+                        h = __hfma2(ge3, sX[c][xb + 6], h);
+                        h = __hfma2(go3, sX[c][xb + 7], h);
+                        acc_g[c] += (__low2float(h) + __high2float(h)) * (sc_g * sXd[c]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (k_full < K && row < M) {
+        const float sc_w = *(const float *) (S + (int64_t) (k_full >> 7) * s_nb0);
+        const float sc_g = HAS_GATE ? (*(const float *) (SG + (int64_t) (k_full >> 7) * sg_nb0)) : 0.0f;
+        for (int k = k_full + k_lane; k < K; k += 8) {
+            const float wv = no_fp8_e4m3_to_float(W[k]) * sc_w;
+            const float gv = HAS_GATE ? (no_fp8_e4m3_to_float(G[k]) * sc_g) : 0.0f;
+            #pragma unroll
+            for (int c = 0; c < BN; ++c) {
+                if (c < N) {
+                    const float xv = X_base[(int64_t) c * nb11_f + k];
+                    acc_u[c] += wv * xv;
+                    if constexpr (HAS_GATE) acc_g[c] += gv * xv;
+                }
+            }
+        }
+    }
+
+    if (row < M) {
+        #pragma unroll
+        for (int c = 0; c < BN; ++c) {
+            if (c < N) {
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    acc_u[c] += __shfl_xor_sync(0xFFFFFFFFu, acc_u[c], off, 8);
+                    if constexpr (HAS_GATE) {
+                        acc_g[c] += __shfl_xor_sync(0xFFFFFFFFu, acc_g[c], off, 8);
+                    }
+                }
+                if (k_lane == 0) {
+                    D_base[(int64_t) c * d_nb1_f + row] = HAS_GATE ? fp8_apply_glu(acc_g[c], acc_u[c], glu_op) : acc_u[c];
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_base, G_base, X_base, S_base, SG_base, D_base, M, N, K,
+        nb01, g_nb01, nb11_f, s_nb0, s_nb1, sg_nb0, sg_nb1, d_nb1_f, glu_op);
+#endif
+}
+
+// Pack X [N, K] FP32 -> per-128-K normalized even/odd half2 ([-16, 16]) + float scale (amax * 16.0f).
+__launch_bounds__(128, 8)
+static __global__ void fp8_block128_pack_y128_sm60(
+        const float * __restrict__ X_base,
+        half2       * __restrict__ Yh_base,
+        float       * __restrict__ Yd_base,
+        int N, int n_k128, int64_t nb11_f) {
+#if NV130
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total   = N * n_k128;
+    if (warp_id >= total) return;
+
+    const int n  = warp_id / n_k128;
+    const int kc = warp_id - n * n_k128;
+    const float4 f = __ldg(reinterpret_cast<const float4 *>(X_base + (int64_t) n * nb11_f + (kc << 7) + (lane << 2)));
+
+    float amax = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float inv_y = (amax > 0.0f) ? (16.0f / amax) : 0.0f;
+    if (lane == 0) {
+        Yd_base[warp_id] = amax * 16.0f;
+    }
+    const half2 ye = __floats2half2_rn(f.x * inv_y, f.z * inv_y);
+    const half2 yo = __floats2half2_rn(f.y * inv_y, f.w * inv_y);
+    half2 * out = Yh_base + (int64_t) warp_id * 64 + (lane << 1);
+    out[0] = ye;
+    out[1] = yo;
+#else
+    GGML_UNUSED_VARS(X_base, Yh_base, Yd_base, N, n_k128, nb11_f);
+#endif
+}
+
+// NV130 (sm_60) DualSMEM Tiled HFMA2 FP8 E4M3 block128 GEMM (BM=64, BN=16/32/64, BK=16 x 8 = 128).
+// Because BM=64 divides 128, all 64 rows x 128 K-elements share one scalar weight block scale w_d.
+template <int BN, bool EPILOGUE_GLU>
+__launch_bounds__(128, (BN == 64) ? 3 : 4)
+static __global__ void fp8_block128_gemm_tiled_sm60(
+        const uint8_t * __restrict__ W_base,
+        const char    * __restrict__ S_base,
+        const uint4   * __restrict__ Yh_u4,
+        const float   * __restrict__ Yd_base,
+        float         * __restrict__ D_base,
+        const float   * __restrict__ gate_tmp,
+        int M, int N, int K,
+        int64_t nb01, int64_t s_nb0, int64_t s_nb1, int64_t d_nb1_f,
+        ggml_glu_op glu_op) {
+#if NV130
+    constexpr int BM = 64;
+    constexpr int GROUP_M = 8;
+    const int tid = threadIdx.x;
+    const int linear = blockIdx.y * gridDim.x + blockIdx.x;
+    const int num_in_group = GROUP_M * gridDim.y;
+    const int group_id = linear / num_in_group;
+    const int first_m = group_id * GROUP_M;
+    const int group_size_m = min((int) gridDim.x - first_m, GROUP_M);
+    const int rem = linear % num_in_group;
+    const int block_m = (first_m + (rem % group_size_m)) * BM;
+    const int block_n = (rem / group_size_m) * BN;
+
+    __shared__ half2 sW[BM][9];
+    __shared__ half2 sY[BN][9];
+    __shared__ float sYd[BN];
+
+    constexpr int TM = (BN == 16) ? 2 : 4;
+    constexpr int TN = (BN == 64) ? 8 : 4;
+    float f_acc[TM][TN];
+    #pragma unroll
+    for (int mi = 0; mi < TM; ++mi) {
+        #pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            f_acc[mi][ni] = 0.0f;
+        }
+    }
+
+    const int w_row = tid >> 1; // 0..63
+    const int w_h   = tid & 1;  // 0..1 (8 FP8 bytes = 4 half2s per thread)
+    const int tm = (BN == 16) ? ((tid & 31) * 2) : ((tid & 15) * 4);
+    const int tn = (BN == 16) ? ((tid >> 5) * 4) : ((tid >> 4) * TN);
+
+    const int n_k128 = K >> 7;
+    const char * S_row = S_base + (int64_t) (block_m >> 7) * s_nb1;
+    const bool w_valid = (block_m + w_row) < M;
+    const uint8_t * W_row = w_valid ? (W_base + (int64_t) (block_m + w_row) * nb01) : nullptr;
+    const bool y_valid = (w_row < BN) && ((block_n + w_row) < N);
+
+    #pragma unroll 1
+    for (int kc = 0; kc < n_k128; ++kc) {
+        if (tid < BN) {
+            sYd[tid] = (block_n + tid < N) ? __ldg(&Yd_base[(int64_t) (block_n + tid) * n_k128 + kc]) : 0.0f;
+        }
+        const float w_d = *(const float *) (S_row + (int64_t) kc * s_nb0);
+
+        half2 h_acc[TM][TN];
+        #pragma unroll
+        for (int mi = 0; mi < TM; ++mi) {
+            #pragma unroll
+            for (int ni = 0; ni < TN; ++ni) {
+                h_acc[mi][ni] = make_half2(0.0f, 0.0f);
+            }
+        }
+
+        const int k_base = kc << 7;
+        const int64_t y_blk_base = ((int64_t) (block_n + w_row) * n_k128 + kc) * 16;
+
+        #pragma unroll 1
+        for (int sub = 0; sub < 8; ++sub) {
+            if (w_valid) {
+                const uint2 w8 = __ldg(reinterpret_cast<const uint2 *>(W_row + k_base + (sub << 4) + (w_h << 3)));
+                half2 we0, wo0, we1, wo1;
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w8.x, we0, wo0);
+                no_fp8_e4m3x4_to_half2x2_eo_raw_finite(w8.y, we1, wo1);
+                sW[w_row][w_h * 4 + 0] = we0;
+                sW[w_row][w_h * 4 + 1] = wo0;
+                sW[w_row][w_h * 4 + 2] = we1;
+                sW[w_row][w_h * 4 + 3] = wo1;
+            } else {
+                const half2 z = make_half2(0.0f, 0.0f);
+                sW[w_row][w_h * 4 + 0] = z;
+                sW[w_row][w_h * 4 + 1] = z;
+                sW[w_row][w_h * 4 + 2] = z;
+                sW[w_row][w_h * 4 + 3] = z;
+            }
+
+            if (w_row < BN) {
+                if (y_valid) {
+                    const uint4 u = __ldg(&Yh_u4[y_blk_base + sub * 2 + w_h]);
+                    sY[w_row][w_h * 4 + 0] = *reinterpret_cast<const half2 *>(&u.x);
+                    sY[w_row][w_h * 4 + 1] = *reinterpret_cast<const half2 *>(&u.y);
+                    sY[w_row][w_h * 4 + 2] = *reinterpret_cast<const half2 *>(&u.z);
+                    sY[w_row][w_h * 4 + 3] = *reinterpret_cast<const half2 *>(&u.w);
+                } else {
+                    const half2 z = make_half2(0.0f, 0.0f);
+                    sY[w_row][w_h * 4 + 0] = z;
+                    sY[w_row][w_h * 4 + 1] = z;
+                    sY[w_row][w_h * 4 + 2] = z;
+                    sY[w_row][w_h * 4 + 3] = z;
+                }
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                half2 w_reg[TM];
+                #pragma unroll
+                for (int mi = 0; mi < TM; ++mi) {
+                    w_reg[mi] = sW[tm + mi][kk];
+                }
+                #pragma unroll
+                for (int ni = 0; ni < TN; ++ni) {
+                    const half2 y_reg = sY[tn + ni][kk];
+                    #pragma unroll
+                    for (int mi = 0; mi < TM; ++mi) {
+                        h_acc[mi][ni] = __hfma2(w_reg[mi], y_reg, h_acc[mi][ni]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int ni = 0; ni < TN; ++ni) {
+            const float sc = w_d * sYd[tn + ni];
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                f_acc[mi][ni] += (__low2float(h_acc[mi][ni]) + __high2float(h_acc[mi][ni])) * sc;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int ni = 0; ni < TN; ++ni) {
+        const int gn = block_n + tn + ni;
+        if (gn < N) {
+            #pragma unroll
+            for (int mi = 0; mi < TM; ++mi) {
+                const int gm = block_m + tm + mi;
+                if (gm < M) {
+                    float val = f_acc[mi][ni];
+                    if constexpr (EPILOGUE_GLU) {
+                        val = fp8_apply_glu(gate_tmp[(int64_t) gn * M + gm], val, glu_op);
+                    }
+                    D_base[(int64_t) gn * d_nb1_f + gm] = val;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_base, S_base, Yh_u4, Yd_base, D_base, gate_tmp, M, N, K,
+        nb01, s_nb0, s_nb1, d_nb1_f, glu_op);
+#endif
+}
+
 bool ggml_cuda_mul_mat_fp8_block128_nv(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor *         src0,
         const ggml_tensor *         src1,
         ggml_tensor *               dst,
-        const ggml_tensor *         weight_scale) {
+        const ggml_tensor *         weight_scale,
+        const ggml_tensor *         gate,
+        const ggml_tensor *         gate_scale,
+        ggml_glu_op                 glu_op,
+        float                       glu_limit) {
+    GGML_UNUSED(glu_limit);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!nv_is_130(cc) || src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
@@ -963,25 +1327,134 @@ bool ggml_cuda_mul_mat_fp8_block128_nv(
         return false;
     }
 
+    const bool has_gate = gate != nullptr;
+    if (has_gate) {
+        if (gate->type != GGML_TYPE_F8_E4M3 || !ggml_are_same_shape(gate, src0) || !ggml_are_same_stride(gate, src0) ||
+            !ggml_cuda_fp8_is_block128(gate, gate_scale, false)) {
+            return false;
+        }
+        if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU && glu_op != GGML_GLU_OP_REGLU) {
+            return false;
+        }
+    }
+
+    const int64_t M = src0->ne[1];
+    const int64_t K = src0->ne[0];
+    const int64_t N = src1->ne[1];
     const int64_t n_batch = src1->ne[2] * src1->ne[3];
-    if (src1->ne[1] > 65535 || n_batch > 65535) {
+    if (N > 65535 || n_batch > 65535) {
         return false;
     }
-    const dim3 grid((unsigned int) ((src0->ne[1] + 15) / 16), (unsigned int) src1->ne[1], (unsigned int) n_batch);
-    fp8_block128_gemv_sm60<false, false><<<grid, 128, 0, ctx.stream()>>>(
-        (const uint8_t *) src0->data, nullptr, (const float *) src1->data, nullptr,
-        (const char *) weight_scale->data, nullptr, (float *) dst->data,
-        (int) src0->ne[1], (int) src0->ne[0],
-        src0->nb[1], src0->nb[2], src0->nb[3],
-        0, 0,
-        src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float),
-        0, 0,
-        weight_scale->nb[0], weight_scale->nb[1], weight_scale->nb[2],
-        0, 0, 0,
-        dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), dst->nb[3] / sizeof(float),
-        (int) src1->ne[1], (int) src1->ne[2],
-        (int) (src1->ne[2] / src0->ne[2]), (int) (src1->ne[3] / src0->ne[3]),
-        GGML_GLU_OP_SWIGLU);
+
+    cudaStream_t stream = ctx.stream();
+    const bool x_aligned16 = (((uintptr_t) src1->data & 15u) == 0u) && ((src1->nb[1] & 15u) == 0u);
+    const bool w_aligned16 = (((uintptr_t) src0->data & 15u) == 0u) && ((src0->nb[1] & 15u) == 0u) &&
+                             (!has_gate || ((((uintptr_t) gate->data & 15u) == 0u) && ((gate->nb[1] & 15u) == 0u)));
+    const bool w_aligned8  = (((uintptr_t) src0->data & 7u) == 0u) && ((src0->nb[1] & 7u) == 0u) &&
+                             (!has_gate || ((((uintptr_t) gate->data & 7u) == 0u) && ((gate->nb[1] & 7u) == 0u)));
+
+    // 1. Small-N (2 <= N <= 8) cooperative-SMEM HFMA2 GEMM (reads W once across all N columns).
+    if (n_batch == 1 && N >= 2 && N <= 8 && x_aligned16 && w_aligned16) {
+        const dim3 grid((unsigned int) ((M + 15) / 16));
+        auto launch_sn = [&](auto bn_tag, auto gate_tag) {
+            constexpr int  BN = decltype(bn_tag)::value;
+            constexpr bool GT = decltype(gate_tag)::value;
+            fp8_block128_gemm_small_n_sm60<BN, GT><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, GT ? (const uint8_t *) gate->data : nullptr,
+                (const float *) src1->data,
+                (const char *) weight_scale->data, GT ? (const char *) gate_scale->data : nullptr,
+                (float *) dst->data,
+                (int) M, (int) N, (int) K,
+                src0->nb[1], GT ? gate->nb[1] : 0, src1->nb[1] / sizeof(float),
+                weight_scale->nb[0], weight_scale->nb[1],
+                GT ? gate_scale->nb[0] : 0, GT ? gate_scale->nb[1] : 0,
+                dst->nb[1] / sizeof(float), glu_op);
+        };
+        if (has_gate) {
+            if      (N <= 2) launch_sn(std::integral_constant<int, 2>{}, std::true_type{});
+            else if (N <= 4) launch_sn(std::integral_constant<int, 4>{}, std::true_type{});
+            else             launch_sn(std::integral_constant<int, 8>{}, std::true_type{});
+        } else {
+            if      (N <= 2) launch_sn(std::integral_constant<int, 2>{}, std::false_type{});
+            else if (N <= 4) launch_sn(std::integral_constant<int, 4>{}, std::false_type{});
+            else             launch_sn(std::integral_constant<int, 8>{}, std::false_type{});
+        }
+        return true;
+    }
+
+    // 2. Prefill (N >= 9) DualSMEM Tiled HFMA2 GEMM (BM=64, BN=16/32/64).
+    if (n_batch == 1 && N >= 9 && (K % 128) == 0 && x_aligned16 && w_aligned8) {
+        const int n_k128 = (int) (K >> 7);
+        const int64_t total_blk = N * n_k128;
+        ggml_cuda_pool_alloc<half2> yh_buf(ctx.pool(), (size_t) total_blk * 64);
+        ggml_cuda_pool_alloc<float> yd_buf(ctx.pool(), (size_t) total_blk);
+        const int pack_blocks = (int) ((total_blk + 3) / 4);
+        fp8_block128_pack_y128_sm60<<<pack_blocks, 128, 0, stream>>>(
+            (const float *) src1->data, yh_buf.ptr, yd_buf.ptr, (int) N, n_k128, src1->nb[1] / sizeof(float));
+
+        const int64_t bn = (N <= 16) ? 16 : ((N <= 48) ? 32 : 64);
+        const dim3 grid((unsigned int) ((M + 63) / 64), (unsigned int) ((N + bn - 1) / bn));
+        auto launch_tiled = [&](auto bn_tag, auto glu_tag,
+                                const uint8_t * w_p, const ggml_tensor * sc_t,
+                                float * out_p, const float * g_tmp_p, int64_t ldc_out) {
+            constexpr int  BN_T = decltype(bn_tag)::value;
+            constexpr bool GLU  = decltype(glu_tag)::value;
+            fp8_block128_gemm_tiled_sm60<BN_T, GLU><<<grid, 128, 0, stream>>>(
+                w_p, (const char *) sc_t->data,
+                reinterpret_cast<const uint4 *>(yh_buf.ptr), yd_buf.ptr,
+                out_p, g_tmp_p, (int) M, (int) N, (int) K,
+                src0->nb[1], sc_t->nb[0], sc_t->nb[1], ldc_out, glu_op);
+        };
+        if (has_gate) {
+            ggml_cuda_pool_alloc<float> gate_tmp(ctx.pool(), (size_t) M * N);
+            auto run_fused = [&](auto bn_tag) {
+                launch_tiled(bn_tag, std::false_type{}, (const uint8_t *) gate->data, gate_scale, gate_tmp.ptr, nullptr, M);
+                launch_tiled(bn_tag, std::true_type{},  (const uint8_t *) src0->data, weight_scale, (float *) dst->data, gate_tmp.ptr, dst->nb[1] / sizeof(float));
+            };
+            if      (bn == 16) run_fused(std::integral_constant<int, 16>{});
+            else if (bn == 32) run_fused(std::integral_constant<int, 32>{});
+            else               run_fused(std::integral_constant<int, 64>{});
+        } else {
+            if      (bn == 16) launch_tiled(std::integral_constant<int, 16>{}, std::false_type{}, (const uint8_t *) src0->data, weight_scale, (float *) dst->data, nullptr, dst->nb[1] / sizeof(float));
+            else if (bn == 32) launch_tiled(std::integral_constant<int, 32>{}, std::false_type{}, (const uint8_t *) src0->data, weight_scale, (float *) dst->data, nullptr, dst->nb[1] / sizeof(float));
+            else               launch_tiled(std::integral_constant<int, 64>{}, std::false_type{}, (const uint8_t *) src0->data, weight_scale, (float *) dst->data, nullptr, dst->nb[1] / sizeof(float));
+        }
+        return true;
+    }
+
+    // 3. N == 1 (decode) and unaligned/batched fallback.
+    const dim3 grid((unsigned int) ((M + 15) / 16), (unsigned int) N, (unsigned int) n_batch);
+    if (has_gate) {
+        fp8_block128_gemv_sm60<false, true><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) src0->data, (const uint8_t *) gate->data, (const float *) src1->data, nullptr,
+            (const char *) weight_scale->data, (const char *) gate_scale->data, (float *) dst->data,
+            (int) M, (int) K,
+            src0->nb[1], src0->nb[2], src0->nb[3],
+            gate->nb[1], gate->nb[2],
+            src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float),
+            0, 0,
+            weight_scale->nb[0], weight_scale->nb[1], weight_scale->nb[2],
+            gate_scale->nb[0], gate_scale->nb[1], gate_scale->nb[2],
+            dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), dst->nb[3] / sizeof(float),
+            (int) N, (int) src1->ne[2],
+            (int) (src1->ne[2] / src0->ne[2]), (int) (src1->ne[3] / src0->ne[3]),
+            glu_op);
+    } else {
+        fp8_block128_gemv_sm60<false, false><<<grid, 128, 0, stream>>>(
+            (const uint8_t *) src0->data, nullptr, (const float *) src1->data, nullptr,
+            (const char *) weight_scale->data, nullptr, (float *) dst->data,
+            (int) M, (int) K,
+            src0->nb[1], src0->nb[2], src0->nb[3],
+            0, 0,
+            src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float),
+            0, 0,
+            weight_scale->nb[0], weight_scale->nb[1], weight_scale->nb[2],
+            0, 0, 0,
+            dst->nb[1] / sizeof(float), dst->nb[2] / sizeof(float), dst->nb[3] / sizeof(float),
+            (int) N, (int) src1->ne[2],
+            (int) (src1->ne[2] / src0->ne[2]), (int) (src1->ne[3] / src0->ne[3]),
+            GGML_GLU_OP_SWIGLU);
+    }
     return true;
 }
 
@@ -1116,8 +1589,9 @@ bool ggml_cuda_fp8_is_block128(const ggml_tensor * w, const ggml_tensor * s, boo
 
 bool ggml_cuda_mul_mat_fp8_block128_nv(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_tensor * weight_scale) {
-    GGML_UNUSED_VARS(ctx, src0, src1, dst, weight_scale);
+        ggml_tensor * dst, const ggml_tensor * weight_scale,
+        const ggml_tensor * gate, const ggml_tensor * gate_scale, ggml_glu_op glu_op, float glu_limit) {
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
     return false;
 }
 

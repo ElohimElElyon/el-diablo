@@ -34,6 +34,28 @@ static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
         (mm->src[0]->type == GGML_TYPE_NVFP4 || mm->src[0]->type == GGML_TYPE_F8_E4M3);
 }
 
+static bool ggml_cuda_should_fuse_fp8_block128(const ggml_tensor * ffn_up,
+                                               const ggml_tensor * ffn_gate,
+                                               const ggml_tensor * glu) {
+    if (!nv_opt_fp8()) {
+        return false;
+    }
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    if (!nv_is_130(cc)) {
+        return false;
+    }
+    const bool is_mmid = ffn_up->op == GGML_OP_MUL_MAT_ID;
+    if (ffn_up->src[0]->type != GGML_TYPE_F8_E4M3 || ffn_gate->src[0]->type != GGML_TYPE_F8_E4M3 ||
+        ffn_up->src[1]->type != GGML_TYPE_F32     || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * up_s   = ggml_get_src_scale(ffn_up, 0);
+    const ggml_tensor * gate_s = ggml_get_src_scale(ffn_gate, 0);
+    return ggml_cuda_fp8_is_block128(ffn_up->src[0], up_s, is_mmid) &&
+           ggml_cuda_fp8_is_block128(ffn_gate->src[0], gate_s, is_mmid);
+}
+
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
@@ -55,7 +77,8 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     }
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
-        if (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate)) {
+        const bool block128_ok = !has_bias && ggml_cuda_should_fuse_fp8_block128(ffn_up, ffn_gate, glu);
+        if (!block128_ok && (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate))) {
             return false;
         }
     }
@@ -3194,16 +3217,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
 
-            if (nv_opt_fp8() && nv_is_130(cc_fp4) && ids != nullptr &&
+            if (nv_opt_fp8() && nv_is_130(cc_fp4) &&
                     src0->type == GGML_TYPE_F8_E4M3 && gate->src[0]->type == GGML_TYPE_F8_E4M3 &&
                     glu->src[0] == gate && glu->src[1] == up &&
-                    up->src[1] == gate->src[1] && up->src[2] == gate->src[2]) {
+                    up->src[1] == gate->src[1] && (ids == nullptr || up->src[2] == gate->src[2])) {
+                const bool is_mmid = ids != nullptr;
                 const ggml_tensor * up_s   = ggml_get_src_scale(up, 0);
                 const ggml_tensor * gate_s = ggml_get_src_scale(gate, 0);
-                if (ggml_cuda_fp8_is_block128(src0, up_s, true) && ggml_cuda_fp8_is_block128(gate->src[0], gate_s, true)) {
+                if (ggml_cuda_fp8_is_block128(src0, up_s, is_mmid) && ggml_cuda_fp8_is_block128(gate->src[0], gate_s, is_mmid)) {
                     const ggml_glu_op glu_op = ggml_get_glu_op(glu);
                     const float glu_limit    = ggml_get_op_params_f32(glu, 3);
-                    if (ggml_cuda_mul_mat_id_fp8_block128_nv(*cuda_ctx, src0, src1, ids, glu, up_s, gate->src[0], gate_s, glu_op, glu_limit)) {
+                    const bool handled = is_mmid
+                        ? ggml_cuda_mul_mat_id_fp8_block128_nv(*cuda_ctx, src0, src1, ids, glu, up_s, gate->src[0], gate_s, glu_op, glu_limit)
+                        : ggml_cuda_mul_mat_fp8_block128_nv   (*cuda_ctx, src0, src1,      glu, up_s, gate->src[0], gate_s, glu_op, glu_limit);
+                    if (handled) {
                         fused_mul_mat_vec = true;
                         fused_node_count  = 3;
                         break;

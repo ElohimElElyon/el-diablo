@@ -997,7 +997,7 @@ static __device__ __forceinline__ void q_hfma2_load_tile_w(
 #endif
 
 template <ggml_type TYPE, int BN, bool X_PADDED, bool SPLIT_K, bool EPILOGUE_GLU>
-__launch_bounds__(128, 4)
+__launch_bounds__(128, (BN == 64) ? 3 : 4)
 static __global__ void q_hfma2_tiled_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint4   * __restrict__ y_q,
@@ -1023,7 +1023,7 @@ static __global__ void q_hfma2_tiled_sm60(
     __shared__ alignas(16) half2 sY[BN][20];
 
     constexpr int TM = (BN == 16) ? 2 : 4;
-    constexpr int TN = 4;
+    constexpr int TN = (BN == 64) ? 8 : 4;
     float f_acc[TM][TN] = {{0.0f}};
     half2 h_acc[TM][TN];
     #pragma unroll
@@ -1034,10 +1034,10 @@ static __global__ void q_hfma2_tiled_sm60(
 
     const int w_row = tid >> 1; // 0..63
     const int w_h   = tid & 1;  // 0..1
-    const int y_row = tid >> 2; // 0..BN-1
+    const int y_row = tid >> 2; // 0..31
     const int y_k4  = tid & 3;  // 0..3
     const int tm = (BN == 16) ? ((tid & 31) * 2) : ((tid & 15) * 4);
-    const int tn = (BN == 16) ? ((tid >> 5) * 4) : ((tid >> 4) * 4);
+    const int tn = (BN == 16) ? ((tid >> 5) * 4) : ((tid >> 4) * TN);
 
     const int n_b32 = K >> 5;
     const int c0 = SPLIT_K ? ((n_b32 * sk) / split_k) : 0;
@@ -1054,13 +1054,17 @@ static __global__ void q_hfma2_tiled_sm60(
             for (int kk = 0; kk < 8; ++kk) sW[w_row][w_h * 8 + kk] = z;
         }
 
-        if (tid < BN * 4) {
-            uint4 * sy_u4 = reinterpret_cast<uint4 *>(&sY[y_row][0]);
-            if (block_n + y_row < N) {
-                const int64_t y_idx = int64_t(block_n + y_row) * n_b32 + b32;
-                sy_u4[y_k4] = __ldg(&y_q[y_idx * 4 + y_k4]);
-            } else {
-                sy_u4[y_k4] = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int yr_off = 0; yr_off < BN; yr_off += 32) {
+            const int yr = yr_off + y_row;
+            if (yr < BN) {
+                uint4 * sy_u4 = reinterpret_cast<uint4 *>(&sY[yr][0]);
+                if (block_n + yr < N) {
+                    const int64_t y_idx = int64_t(block_n + yr) * n_b32 + b32;
+                    sy_u4[y_k4] = __ldg(&y_q[y_idx * 4 + y_k4]);
+                } else {
+                    sy_u4[y_k4] = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
         __syncthreads();
@@ -1168,7 +1172,8 @@ static bool q_hfma2_dispatch_type(
                 glu_op, glu_limit, split_k);
         };
         auto dispatch = [&](auto pad_tag, auto gate_tag, auto sk_tag) {
-            if (ne11 <= 2)      launch(std::integral_constant<int, 2>{}, pad_tag, gate_tag, sk_tag);
+            if (ne11 == 1)      launch(std::integral_constant<int, 1>{}, pad_tag, gate_tag, sk_tag);
+            else if (ne11 <= 2) launch(std::integral_constant<int, 2>{}, pad_tag, gate_tag, sk_tag);
             else if (ne11 <= 4) launch(std::integral_constant<int, 4>{}, pad_tag, gate_tag, sk_tag);
             else                launch(std::integral_constant<int, 8>{}, pad_tag, gate_tag, sk_tag);
         };
@@ -1190,7 +1195,10 @@ static bool q_hfma2_dispatch_type(
     q_hfma2_pack_y32_sm60<<<(unsigned int) ((total_b32 + 127) / 128), 128, 0, stream>>>(
         (const float *) src1->data, y_q_buf.ptr, n_b32, (int) ne11, 1, (int) (nb11 / sizeof(float)), 0);
 
-    const int64_t bn       = (ne11 <= 16) ? 16 : 32;
+    constexpr bool ALLOW_BN64 = (TYPE == GGML_TYPE_Q8_0 || TYPE == GGML_TYPE_Q4_0 ||
+                                 TYPE == GGML_TYPE_Q4_K || TYPE == GGML_TYPE_Q5_K ||
+                                 TYPE == GGML_TYPE_Q6_K);
+    const int64_t bn       = (ne11 <= 16) ? 16 : ((ALLOW_BN64 && ne11 >= 49) ? 64 : 32);
     const int64_t m_tiles  = (ne01 + 63) / 64;
     const int64_t n_tiles  = (ne11 + bn - 1) / bn;
     const int64_t xy_tiles = m_tiles * n_tiles;
@@ -1217,35 +1225,40 @@ static bool q_hfma2_dispatch_type(
             launch_tiled(bn_tag, pad_tag, std::false_type{}, std::false_type{}, (const uint8_t *) g_ptr, gate_tmp.ptr, nullptr, (int) ne01);
             launch_tiled(bn_tag, pad_tag, std::false_type{}, std::true_type{},  (const uint8_t *) w_ptr, (float *) dst->data, gate_tmp.ptr, (int) (nb1 / sizeof(float)));
         };
-        if (CAN_PAD && x_padded) {
-            if (bn == 16) run_fused(std::integral_constant<int, 16>{}, std::true_type{});
-            else          run_fused(std::integral_constant<int, 32>{}, std::true_type{});
-        } else {
-            if (bn == 16) run_fused(std::integral_constant<int, 16>{}, std::false_type{});
-            else          run_fused(std::integral_constant<int, 32>{}, std::false_type{});
-        }
+        auto dispatch_fused = [&](auto pad_tag) {
+            if (bn == 16) {
+                run_fused(std::integral_constant<int, 16>{}, pad_tag);
+            } else if constexpr (ALLOW_BN64) {
+                if (bn == 64) run_fused(std::integral_constant<int, 64>{}, pad_tag);
+                else          run_fused(std::integral_constant<int, 32>{}, pad_tag);
+            } else {
+                run_fused(std::integral_constant<int, 32>{}, pad_tag);
+            }
+        };
+        if (CAN_PAD && x_padded) dispatch_fused(std::true_type{});
+        else                     dispatch_fused(std::false_type{});
         return true;
     }
     if (split_k > 1) CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
     auto run_plain = [&](auto bn_tag, auto pad_tag, auto sk_tag) {
         launch_tiled(bn_tag, pad_tag, sk_tag, std::false_type{}, (const uint8_t *) w_ptr, (float *) dst->data, nullptr, (int) (nb1 / sizeof(float)));
     };
+    auto dispatch_plain = [&](auto pad_tag, auto sk_tag) {
+        if (bn == 16) {
+            run_plain(std::integral_constant<int, 16>{}, pad_tag, sk_tag);
+        } else if constexpr (ALLOW_BN64) {
+            if (bn == 64) run_plain(std::integral_constant<int, 64>{}, pad_tag, sk_tag);
+            else          run_plain(std::integral_constant<int, 32>{}, pad_tag, sk_tag);
+        } else {
+            run_plain(std::integral_constant<int, 32>{}, pad_tag, sk_tag);
+        }
+    };
     if (CAN_PAD && x_padded) {
-        if (bn == 16) {
-            if (split_k > 1) run_plain(std::integral_constant<int, 16>{}, std::true_type{}, std::true_type{});
-            else             run_plain(std::integral_constant<int, 16>{}, std::true_type{}, std::false_type{});
-        } else {
-            if (split_k > 1) run_plain(std::integral_constant<int, 32>{}, std::true_type{}, std::true_type{});
-            else             run_plain(std::integral_constant<int, 32>{}, std::true_type{}, std::false_type{});
-        }
+        if (split_k > 1) dispatch_plain(std::true_type{},  std::true_type{});
+        else             dispatch_plain(std::true_type{},  std::false_type{});
     } else {
-        if (bn == 16) {
-            if (split_k > 1) run_plain(std::integral_constant<int, 16>{}, std::false_type{}, std::true_type{});
-            else             run_plain(std::integral_constant<int, 16>{}, std::false_type{}, std::false_type{});
-        } else {
-            if (split_k > 1) run_plain(std::integral_constant<int, 32>{}, std::false_type{}, std::true_type{});
-            else             run_plain(std::integral_constant<int, 32>{}, std::false_type{}, std::false_type{});
-        }
+        if (split_k > 1) dispatch_plain(std::false_type{}, std::true_type{});
+        else             dispatch_plain(std::false_type{}, std::false_type{});
     }
     return true;
 }
@@ -4014,10 +4027,11 @@ bool ggml_cuda_mul_mat_q_hfma2(
         const char * e = getenv("GGML_Q_HFMA2_TILED_MAX_N");
         return (e && e[0]) ? std::max<int64_t>(0, atol(e)) : -1;
     }();
-    const int64_t default_min_n = nv_thresh::q_hfma2_min_batch;
-    const int64_t default_max_n = (src0->type == GGML_TYPE_Q6_K)
-        ? nv_thresh::q_hfma2_q6k_max
-        : nv_thresh::q_hfma2_max_batch;
+    const bool q4_small_n = (src0->type == GGML_TYPE_Q4_0 && (ne11 >= 2 || gate != nullptr) && ne11 <= 8);
+    const int64_t default_min_n = q4_small_n ? 1 : nv_thresh::q_hfma2_min_batch;
+    const int64_t default_max_n = (src0->type == GGML_TYPE_Q8_0)
+        ? 96
+        : ((src0->type == GGML_TYPE_Q6_K) ? nv_thresh::q_hfma2_q6k_max : nv_thresh::q_hfma2_max_batch);
     const bool tiled_only = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL ||
                              src0->type == GGML_TYPE_IQ2_S  || src0->type == GGML_TYPE_IQ3_XXS ||
                              src0->type == GGML_TYPE_IQ3_S  || src0->type == GGML_TYPE_Q2_0);

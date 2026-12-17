@@ -23,7 +23,11 @@ bool ggml_cuda_mul_mat_fp8_block128_nv(
         const ggml_tensor *         src0,
         const ggml_tensor *         src1,
         ggml_tensor *               dst,
-        const ggml_tensor *         weight_scale);
+        const ggml_tensor *         weight_scale,
+        const ggml_tensor *         gate        = nullptr,
+        const ggml_tensor *         gate_scale  = nullptr,
+        ggml_glu_op                 glu_op      = GGML_GLU_OP_SWIGLU,
+        float                       glu_limit   = 0.0f);
 
 bool ggml_cuda_mul_mat_id_fp8_block128_nv(
         ggml_backend_cuda_context & ctx,
