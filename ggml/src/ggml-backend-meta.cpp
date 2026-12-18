@@ -3605,8 +3605,9 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
                 cgraph->nodes[i]->ne[0] == 128) {
             add_alloc_deps(i, i + 3);
         }
-        // Pack C Phase 1C (NV130): MUL_MAT(w_down_inject Q8_0, xn) -> SCALE -> [VIEWs] -> SILU(lo), N=1..4.
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
+        // Pack C Phase 1C (NV130): MUL_MAT(w_down[_inject] Q8_0/F16, xn) -> SCALE -> [VIEWs] -> SILU(lo), N=1..4.
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                (cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16) &&
                 cgraph->nodes[i]->src[0]->ne[0] >= 4096 && cgraph->nodes[i]->src[0]->ne[1] <= 512 &&
                 cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4 &&
                 i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
@@ -3627,8 +3628,9 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             }
         }
         // Pack C Phase 1B: MUL_MAT(w_up, lo) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE (N=1..4).
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
-                cgraph->nodes[i]->src[0]->ne[0] == 256 &&
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[0]->ne[0] == 256) ||
+                 (cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16  && cgraph->nodes[i]->src[0]->ne[0] == 320)) &&
                 cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) {
             const int max_look = std::min(i + 5, cgraph->n_nodes - 1);
             for (int k = i + 1; k <= max_look; ++k) {

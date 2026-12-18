@@ -2472,6 +2472,109 @@ static __global__ void q8_0_hc_down_scale_silu_sm60(
 #endif
 }
 
+template <int BN, int NR, int NWARPS, bool WRITE_SCALE>
+__launch_bounds__(NWARPS * 32, (NWARPS == 2) ? 8 : 4)
+static __global__ void f16_hc_down_scale_silu_sm60(
+        const half  * __restrict__ W,
+        const float * __restrict__ Y,
+        float       * __restrict__ scale_dst,
+        float       * __restrict__ silu_dst,
+        const int M,
+        const int n_lo,
+        const int K,
+        const float scale,
+        const float bias) {
+#if NV130
+    const int row0 = blockIdx.x * NR;
+    if (row0 >= M) {
+        return;
+    }
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    half2 acc[NR][BN];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            acc[r][t] = make_half2(0.0f, 0.0f);
+        }
+    }
+
+    const int K8 = K >> 3;
+    const int K4 = K >> 2;
+    #pragma unroll 2
+    for (int col8 = tid; col8 < K8; col8 += NWARPS * 32) {
+        half2 y0[BN], y1[BN], y2[BN], y3[BN];
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            const float4 * yf4 = reinterpret_cast<const float4 *>(Y) + int64_t(t) * K4 + col8 * 2;
+            const float4 f0 = __ldg(&yf4[0]);
+            const float4 f1 = __ldg(&yf4[1]);
+            y0[t] = __float22half2_rn(make_float2(f0.x, f0.y));
+            y1[t] = __float22half2_rn(make_float2(f0.z, f0.w));
+            y2[t] = __float22half2_rn(make_float2(f1.x, f1.y));
+            y3[t] = __float22half2_rn(make_float2(f1.z, f1.w));
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int row = row0 + r;
+            if (row < M) {
+                const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(W + int64_t(row) * K) + col8);
+                const half2 * wh = reinterpret_cast<const half2 *>(&uw);
+                #pragma unroll
+                for (int t = 0; t < BN; ++t) {
+                    acc[r][t] = __hfma2(wh[0], y0[t], acc[r][t]);
+                    acc[r][t] = __hfma2(wh[1], y1[t], acc[r][t]);
+                    acc[r][t] = __hfma2(wh[2], y2[t], acc[r][t]);
+                    acc[r][t] = __hfma2(wh[3], y3[t], acc[r][t]);
+                }
+            }
+        }
+    }
+
+    __shared__ float s_w[NR][BN][NWARPS];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            float v = __low2float(acc[r][t]) + __high2float(acc[r][t]);
+            v += __shfl_xor_sync(0xffffffffu, v, 16);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane == 0) {
+                s_w[r][t][warp] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < NR * BN) {
+        const int r   = tid / BN;
+        const int t   = tid - r * BN;
+        const int row = row0 + r;
+        if (row < M) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NWARPS; ++w) {
+                sum += s_w[r][t][w];
+            }
+            const float sv = sum * scale + bias;
+            if constexpr (WRITE_SCALE) {
+                scale_dst[int64_t(t) * M + row] = sv;
+            }
+            if (row < n_lo) {
+                silu_dst[int64_t(t) * n_lo + row] = ggml_cuda_op_silu_single(sv);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W, Y, scale_dst, silu_dst, M, n_lo, K, scale, bias);
+#endif
+}
+
 int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i) {
@@ -2485,12 +2588,16 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
     }
 
     const ggml_tensor * mm = cgraph->nodes[i];
-    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 ||
-            mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32) {
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[1]->type != GGML_TYPE_F32) {
         return 0;
     }
     const ggml_tensor * w = mm->src[0];
     const ggml_tensor * y = mm->src[1];
+    const bool is_q8  = (w->type == GGML_TYPE_Q8_0);
+    const bool is_f16 = (w->type == GGML_TYPE_F16);
+    if (!is_q8 && !is_f16) {
+        return 0;
+    }
     const int64_t K  = w->ne[0];
     const int64_t M  = w->ne[1];
     const int64_t nt = y->ne[1];
@@ -2500,6 +2607,9 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
         return 0;
     }
     if (!ggml_cuda_is_aligned(y, 16) || (y->nb[1] % 16) != 0) {
+        return 0;
+    }
+    if (is_f16 && (!ggml_cuda_is_aligned(w, 16) || (w->nb[1] % 16) != 0)) {
         return 0;
     }
 
@@ -2553,15 +2663,63 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
         }
     }
     sub_idxs[sub_n] = silu_idx; sub_ops[sub_n++] = GGML_OP_UNARY;
-    const int out_idxs[2] = { i + 1, silu_idx };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, out_idxs, 2)) {
+
+    bool write_scale = true;
+    if (silu_in == scale_node) {
+        // Standalone hc_down (e.g. Flash-Next): only silu_node is an external output.
+        const int out_one[1] = { silu_idx };
+        if (ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, out_one, 1)) {
+            write_scale = false;
+        } else {
+            const int out_two[2] = { i + 1, silu_idx };
+            if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, out_two, 2)) {
+                return 0;
+            }
+        }
+    } else {
+        const int out_two[2] = { i + 1, silu_idx };
+        if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, out_two, 2)) {
+            return 0;
+        }
+    }
+
+    if (hc_span_overlaps(silu_node, y) || hc_span_overlaps(silu_node, w)) {
+        return 0;
+    }
+    if (write_scale && (hc_span_overlaps(scale_node, y) || hc_span_overlaps(scale_node, silu_node) ||
+            hc_span_overlaps(scale_node, w))) {
         return 0;
     }
 
-    if (hc_span_overlaps(scale_node, y) || hc_span_overlaps(silu_node, y) ||
-            hc_span_overlaps(scale_node, silu_node) || hc_span_overlaps(scale_node, w) ||
-            hc_span_overlaps(silu_node, w)) {
-        return 0;
+    float scale = 1.0f;
+    float bias  = 0.0f;
+    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
+    memcpy(&bias,  (const float *) scale_node->op_params + 1, sizeof(float));
+    const int n_lo = (int) silu_node->ne[0];
+
+    if (is_f16) {
+        auto launch_f16 = [&](auto bn_tag) {
+            constexpr int BN = decltype(bn_tag)::value;
+            constexpr int NR = 2;
+            constexpr int NW = (BN == 1) ? 2 : 4;
+            const unsigned int grid_x = (unsigned int) ((M + NR - 1) / NR);
+            if (write_scale) {
+                f16_hc_down_scale_silu_sm60<BN, NR, NW, true><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                    (const half *) w->data, (const float *) y->data,
+                    (float *) scale_node->data, (float *) silu_node->data,
+                    (int) M, n_lo, (int) K, scale, bias);
+            } else {
+                f16_hc_down_scale_silu_sm60<BN, NR, NW, false><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                    (const half *) w->data, (const float *) y->data,
+                    nullptr, (float *) silu_node->data,
+                    (int) M, n_lo, (int) K, scale, bias);
+            }
+        };
+        if      (nt == 1) launch_f16(std::integral_constant<int, 1>{});
+        else if (nt == 2) launch_f16(std::integral_constant<int, 2>{});
+        else if (nt == 3) launch_f16(std::integral_constant<int, 3>{});
+        else              launch_f16(std::integral_constant<int, 4>{});
+        return silu_idx - i;
     }
 
     bool x_padded = false;
@@ -2570,13 +2728,7 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
         return 0;
     }
 
-    float scale = 1.0f;
-    float bias  = 0.0f;
-    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
-    memcpy(&bias,  (const float *) scale_node->op_params + 1, sizeof(float));
-
     const int n_sup = (int) (K >> 7);
-    const int n_lo  = (int) silu_node->ne[0];
 
     const hc_y_h2_blk * y_h2 = nullptr;
     if (ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0) {
