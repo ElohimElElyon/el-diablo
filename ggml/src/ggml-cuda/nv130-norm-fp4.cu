@@ -2472,7 +2472,7 @@ static __global__ void q8_0_hc_down_scale_silu_sm60(
 #endif
 }
 
-template <int BN, int NR, int NWARPS, bool WRITE_SCALE>
+template <int BN, int NR, int NWARPS, bool WRITE_SCALE, bool HAS_INJ = false>
 __launch_bounds__(NWARPS * 32, (NWARPS == 2) ? 8 : 4)
 static __global__ void f16_hc_down_scale_silu_sm60(
         const half  * __restrict__ W,
@@ -2483,10 +2483,19 @@ static __global__ void f16_hc_down_scale_silu_sm60(
         const int n_lo,
         const int K,
         const float scale,
-        const float bias) {
+        const float bias,
+        const half  * __restrict__ W_inj = nullptr,
+        float       * __restrict__ inj_dst = nullptr,
+        const int M_inj = 0,
+        const int down_blocks = 0,
+        const float inj_scale = 1.0f,
+        const float inj_bias = 0.0f) {
 #if NV130
-    const int row0 = blockIdx.x * NR;
-    if (row0 >= M) {
+    const bool is_inj  = HAS_INJ && ((int) blockIdx.x >= down_blocks);
+    const int  row0    = is_inj ? (((int) blockIdx.x - down_blocks) * NR) : ((int) blockIdx.x * NR);
+    const half * W_cur = is_inj ? W_inj : W;
+    const int    M_cur = is_inj ? M_inj : M;
+    if (row0 >= M_cur) {
         return;
     }
     const int tid  = threadIdx.x;
@@ -2520,8 +2529,8 @@ static __global__ void f16_hc_down_scale_silu_sm60(
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
             const int row = row0 + r;
-            if (row < M) {
-                const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(W + int64_t(row) * K) + col8);
+            if (row < M_cur) {
+                const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(W_cur + int64_t(row) * K) + col8);
                 const half2 * wh = reinterpret_cast<const half2 *>(&uw);
                 #pragma unroll
                 for (int t = 0; t < BN; ++t) {
@@ -2555,23 +2564,27 @@ static __global__ void f16_hc_down_scale_silu_sm60(
         const int r   = tid / BN;
         const int t   = tid - r * BN;
         const int row = row0 + r;
-        if (row < M) {
+        if (row < M_cur) {
             float sum = 0.0f;
             #pragma unroll
             for (int w = 0; w < NWARPS; ++w) {
                 sum += s_w[r][t][w];
             }
-            const float sv = sum * scale + bias;
-            if constexpr (WRITE_SCALE) {
-                scale_dst[int64_t(t) * M + row] = sv;
-            }
-            if (row < n_lo) {
-                silu_dst[int64_t(t) * n_lo + row] = ggml_cuda_op_silu_single(sv);
+            if (is_inj) {
+                inj_dst[int64_t(t) * M_inj + row] = sum * inj_scale + inj_bias;
+            } else {
+                const float sv = sum * scale + bias;
+                if constexpr (WRITE_SCALE) {
+                    scale_dst[int64_t(t) * M + row] = sv;
+                }
+                if (row < n_lo) {
+                    silu_dst[int64_t(t) * n_lo + row] = ggml_cuda_op_silu_single(sv);
+                }
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(W, Y, scale_dst, silu_dst, M, n_lo, K, scale, bias);
+    GGML_UNUSED_VARS(W, Y, scale_dst, silu_dst, M, n_lo, K, scale, bias, W_inj, inj_dst, M_inj, down_blocks, inj_scale, inj_bias);
 #endif
 }
 
@@ -2698,28 +2711,97 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
     const int n_lo = (int) silu_node->ne[0];
 
     if (is_f16) {
+        const ggml_tensor * w_inj        = nullptr;
+        const ggml_tensor * inj_scale_nd = nullptr;
+        float inj_scale = 1.0f;
+        float inj_bias  = 0.0f;
+        int   inj_end_idx = silu_idx;
+        if (silu_idx + 2 < cgraph->n_nodes) {
+            const ggml_tensor * mm_inj  = cgraph->nodes[silu_idx + 1];
+            const ggml_tensor * scl_inj = cgraph->nodes[silu_idx + 2];
+            if (mm_inj->op == GGML_OP_MUL_MAT && mm_inj->type == GGML_TYPE_F32 &&
+                    mm_inj->src[1] == y && mm_inj->src[0]->type == GGML_TYPE_F16 &&
+                    mm_inj->src[0]->ne[0] == K && mm_inj->src[0]->ne[1] > 0 && mm_inj->src[0]->ne[1] <= 8 &&
+                    mm_inj->src[0]->ne[2] == 1 && mm_inj->src[0]->ne[3] == 1 &&
+                    ggml_is_contiguous(mm_inj->src[0]) && ggml_is_contiguous(mm_inj) &&
+                    ggml_cuda_is_aligned(mm_inj->src[0], 16) && (mm_inj->src[0]->nb[1] % 16) == 0 &&
+                    scl_inj->op == GGML_OP_SCALE && scl_inj->type == GGML_TYPE_F32 &&
+                    scl_inj->src[0] == mm_inj && ggml_is_contiguous(scl_inj)) {
+                int inj_sub[8];
+                ggml_op inj_ops[8];
+                int inj_n = sub_n;
+                for (int k = 0; k < sub_n; ++k) {
+                    inj_sub[k] = sub_idxs[k];
+                    inj_ops[k] = sub_ops[k];
+                }
+                inj_sub[inj_n] = silu_idx + 1; inj_ops[inj_n++] = GGML_OP_MUL_MAT;
+                inj_sub[inj_n] = silu_idx + 2; inj_ops[inj_n++] = GGML_OP_SCALE;
+                bool ok_inj = false;
+                if (!write_scale) {
+                    const int out_inj[2] = { silu_idx, silu_idx + 2 };
+                    ok_inj = ggml_can_fuse_subgraph_ext(cgraph, inj_sub, inj_n, inj_ops, out_inj, 2);
+                } else {
+                    const int out_inj[3] = { i + 1, silu_idx, silu_idx + 2 };
+                    ok_inj = ggml_can_fuse_subgraph_ext(cgraph, inj_sub, inj_n, inj_ops, out_inj, 3);
+                }
+                if (ok_inj &&
+                        !hc_span_overlaps(scl_inj, y) &&
+                        !hc_span_overlaps(scl_inj, w) &&
+                        !hc_span_overlaps(scl_inj, mm_inj->src[0]) &&
+                        !hc_span_overlaps(scl_inj, silu_node) &&
+                        (!write_scale || !hc_span_overlaps(scl_inj, scale_node))) {
+                    w_inj        = mm_inj->src[0];
+                    inj_scale_nd = scl_inj;
+                    inj_end_idx  = silu_idx + 2;
+                    memcpy(&inj_scale, (const float *) scl_inj->op_params + 0, sizeof(float));
+                    memcpy(&inj_bias,  (const float *) scl_inj->op_params + 1, sizeof(float));
+                }
+            }
+        }
         auto launch_f16 = [&](auto bn_tag) {
             constexpr int BN = decltype(bn_tag)::value;
             constexpr int NR = 2;
             constexpr int NW = (BN == 1) ? 2 : 4;
-            const unsigned int grid_x = (unsigned int) ((M + NR - 1) / NR);
-            if (write_scale) {
-                f16_hc_down_scale_silu_sm60<BN, NR, NW, true><<<grid_x, NW * 32, 0, ctx.stream()>>>(
-                    (const half *) w->data, (const float *) y->data,
-                    (float *) scale_node->data, (float *) silu_node->data,
-                    (int) M, n_lo, (int) K, scale, bias);
+            const int down_blocks = (int) ((M + NR - 1) / NR);
+            if (w_inj != nullptr) {
+                const int m_inj = (int) w_inj->ne[1];
+                const int inj_blocks = (m_inj + NR - 1) / NR;
+                const unsigned int grid_x = (unsigned int) (down_blocks + inj_blocks);
+                if (write_scale) {
+                    f16_hc_down_scale_silu_sm60<BN, NR, NW, true, true><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                        (const half *) w->data, (const float *) y->data,
+                        (float *) scale_node->data, (float *) silu_node->data,
+                        (int) M, n_lo, (int) K, scale, bias,
+                        (const half *) w_inj->data, (float *) inj_scale_nd->data,
+                        m_inj, down_blocks, inj_scale, inj_bias);
+                } else {
+                    f16_hc_down_scale_silu_sm60<BN, NR, NW, false, true><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                        (const half *) w->data, (const float *) y->data,
+                        nullptr, (float *) silu_node->data,
+                        (int) M, n_lo, (int) K, scale, bias,
+                        (const half *) w_inj->data, (float *) inj_scale_nd->data,
+                        m_inj, down_blocks, inj_scale, inj_bias);
+                }
             } else {
-                f16_hc_down_scale_silu_sm60<BN, NR, NW, false><<<grid_x, NW * 32, 0, ctx.stream()>>>(
-                    (const half *) w->data, (const float *) y->data,
-                    nullptr, (float *) silu_node->data,
-                    (int) M, n_lo, (int) K, scale, bias);
+                const unsigned int grid_x = (unsigned int) down_blocks;
+                if (write_scale) {
+                    f16_hc_down_scale_silu_sm60<BN, NR, NW, true, false><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                        (const half *) w->data, (const float *) y->data,
+                        (float *) scale_node->data, (float *) silu_node->data,
+                        (int) M, n_lo, (int) K, scale, bias);
+                } else {
+                    f16_hc_down_scale_silu_sm60<BN, NR, NW, false, false><<<grid_x, NW * 32, 0, ctx.stream()>>>(
+                        (const half *) w->data, (const float *) y->data,
+                        nullptr, (float *) silu_node->data,
+                        (int) M, n_lo, (int) K, scale, bias);
+                }
             }
         };
         if      (nt == 1) launch_f16(std::integral_constant<int, 1>{});
         else if (nt == 2) launch_f16(std::integral_constant<int, 2>{});
         else if (nt == 3) launch_f16(std::integral_constant<int, 3>{});
         else              launch_f16(std::integral_constant<int, 4>{});
-        return silu_idx - i;
+        return inj_end_idx - i;
     }
 
     bool x_padded = false;

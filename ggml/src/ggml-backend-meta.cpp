@@ -3623,6 +3623,22 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
                         params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], const_cast<ggml_tensor *>(cand));
                     }
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], const_cast<ggml_tensor *>(cand));
+                    // Optional adjacent F16 hc_inject: MUL_MAT(w_inj, xn) -> SCALE
+                    if (cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16 && k + 2 < cgraph->n_nodes &&
+                            cgraph->nodes[k + 1]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[k + 1]->src[0]->type == GGML_TYPE_F16 &&
+                            cgraph->nodes[k + 1]->src[0]->ne[0] == cgraph->nodes[i]->src[0]->ne[0] &&
+                            cgraph->nodes[k + 1]->src[0]->ne[1] <= 8 &&
+                            cgraph->nodes[k + 1]->src[1] == cgraph->nodes[i]->src[1] &&
+                            cgraph->nodes[k + 2]->op == GGML_OP_SCALE &&
+                            cgraph->nodes[k + 2]->src[0] == cgraph->nodes[k + 1]) {
+                        ggml_tensor * inj_s = cgraph->nodes[k + 2];
+                        if (cgraph->nodes[i]->src[1]) {
+                            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], inj_s);
+                        }
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], inj_s);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(cand), inj_s);
+                    }
                 }
                 break;
             }

@@ -391,6 +391,13 @@ llama_model_qwen4exp::graph::build_hc_mix(
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
+    if (!w_down_inject && w_inject) {
+        // Expand hc_down then hc_inject immediately so both projections over xn sit adjacent in the cgraph.
+        ggml_build_forward_expand(gf, lo);
+        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        cb(inject, "hc_inject", il);
+        ggml_build_forward_expand(gf, inject);
+    }
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
@@ -420,11 +427,6 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
-
-    if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
-        cb(inject, "hc_inject", il);
-    }
 
     return { mixed, inject };
 }
