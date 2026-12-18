@@ -865,8 +865,11 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         ggml_glu_op glu_op, float glu_limit, int split_k = 1) {
 #if NV130
     static_assert(!PACK_GLU || (8 * RPW == 16 && BN <= 4 && !SPLIT_K), "PACK_GLU requires 16 rows/CTA, BN <= 4, !SPLIT_K");
+    constexpr bool SINGLE_SB    = (BN > 8);
     constexpr int BLOCK_THREADS = 256;
-    constexpr int Y_ITERS       = (BN * 64 + BLOCK_THREADS - 1) / BLOCK_THREADS;
+    constexpr int Y_ITERS       = SINGLE_SB
+        ? ((BN * 32 + BLOCK_THREADS - 1) / BLOCK_THREADS)
+        : ((BN * 64 + BLOCK_THREADS - 1) / BLOCK_THREADS);
     constexpr int PAIRS         = HAS_GATE ? RPW : (RPW / 2);
 
     const int warp_id     = threadIdx.x >> 5;
@@ -879,9 +882,9 @@ static __global__ void fp4_gemm_pair_h2_sm60(
     const int s0          = SPLIT_K ? ((total_steps * sk) / split_k) : 0;
     const int s1          = SPLIT_K ? ((total_steps * (sk + 1)) / split_k) : total_steps;
 
-    __shared__ uint4 sYa[2][BN][32];
-    __shared__ uint4 sYb[2][BN][32];
-    __shared__ half2 sYd[2][BN][32];
+    __shared__ uint4 sYa[SINGLE_SB ? 1 : 2][BN][32];
+    __shared__ uint4 sYb[SINGLE_SB ? 1 : 2][BN][32];
+    __shared__ half2 sYd[SINGLE_SB ? 1 : 2][BN][32];
 
     half2 acc[RPW][BN];
     half2 acc_g[RPW][BN];
@@ -915,35 +918,71 @@ static __global__ void fp4_gemm_pair_h2_sm60(
     #pragma unroll
     for (int it = 0; it < Y_ITERS; ++it) {
         const int idx = threadIdx.x + it * BLOCK_THREADS;
-        const int j   = idx >> 6;
-        const int sb  = (idx >> 5) & 1;
-        const int p   = idx & 31;
-        const int s64 = (p << 1) | sb;
-        y_idx_it[it]  = j * n_sub + (s0 << 6) + s64;
+        if constexpr (SINGLE_SB) {
+            const int j   = idx >> 5;
+            const int p   = idx & 31;
+            const int s64 = p << 1;
+            y_idx_it[it]  = j * n_sub + (s0 << 6) + s64;
+        } else {
+            const int j   = idx >> 6;
+            const int sb  = (idx >> 5) & 1;
+            const int p   = idx & 31;
+            const int s64 = (p << 1) | sb;
+            y_idx_it[it]  = j * n_sub + (s0 << 6) + s64;
+        }
     }
 
     for (int step = s0; step < s1; ++step) {
         const int step_sub0 = step << 6;
-        #pragma unroll
-        for (int it = 0; it < Y_ITERS; ++it) {
-            const int idx = threadIdx.x + it * BLOCK_THREADS;
-            if (((BN * 64) % BLOCK_THREADS == 0) || idx < BN * 64) {
-                const int j     = idx >> 6;
-                const int sb    = (idx >> 5) & 1;
-                const int p     = idx & 31;
-                const int s64   = (p << 1) | sb;
-                const int y_idx = y_idx_it[it];
-                if (j < N && (step_sub0 + s64) < n_sub) {
-                    sYa[sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
-                    sYb[sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
-                    sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
-                } else {
-                    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-                    sYa[sb][j][p] = z4;
-                    sYb[sb][j][p] = z4;
-                    sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+        auto load_y_single_sb = [&](int sb_off) {
+            #pragma unroll
+            for (int it = 0; it < Y_ITERS; ++it) {
+                const int idx = threadIdx.x + it * BLOCK_THREADS;
+                if (((BN * 32) % BLOCK_THREADS == 0) || idx < BN * 32) {
+                    const int j     = idx >> 5;
+                    const int p     = idx & 31;
+                    const int s64   = (p << 1) | sb_off;
+                    const int y_idx = y_idx_it[it] + sb_off;
+                    if (j < N && (step_sub0 + s64) < n_sub) {
+                        sYa[0][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
+                        sYb[0][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
+                        sYd[0][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                    } else {
+                        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                        sYa[0][j][p] = z4;
+                        sYb[0][j][p] = z4;
+                        sYd[0][j][p] = make_half2(0.0f, 0.0f);
+                    }
+                    if (sb_off == 1) {
+                        y_idx_it[it] += 64;
+                    }
                 }
-                y_idx_it[it] = y_idx + 64;
+            }
+        };
+        if constexpr (SINGLE_SB) {
+            load_y_single_sb(0);
+        } else {
+            #pragma unroll
+            for (int it = 0; it < Y_ITERS; ++it) {
+                const int idx = threadIdx.x + it * BLOCK_THREADS;
+                if (((BN * 64) % BLOCK_THREADS == 0) || idx < BN * 64) {
+                    const int j     = idx >> 6;
+                    const int sb    = (idx >> 5) & 1;
+                    const int p     = idx & 31;
+                    const int s64   = (p << 1) | sb;
+                    const int y_idx = y_idx_it[it];
+                    if (j < N && (step_sub0 + s64) < n_sub) {
+                        sYa[sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
+                        sYb[sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
+                        sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                    } else {
+                        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                        sYa[sb][j][p] = z4;
+                        sYb[sb][j][p] = z4;
+                        sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+                    }
+                    y_idx_it[it] = y_idx + 64;
+                }
             }
         }
 
@@ -1017,34 +1056,69 @@ static __global__ void fp4_gemm_pair_h2_sm60(
             }
         };
 
-        #pragma unroll
-        for (int p = 0; p < PAIRS; ++p) {
+        if constexpr (SINGLE_SB) {
+            static_assert(PAIRS == 1, "SINGLE_SB expects PAIRS == 1");
             if constexpr (PF_MODE == 0) {
-                load_pair(p, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                load_pair(0, qA_cur, dpA_cur, qB_cur, dpB_cur);
             }
-            const int rA_off = HAS_GATE ? p : (p * 2);
-            const int rB_off = HAS_GATE ? p : (p * 2 + 1);
-            if (sup_valid && (row0 + rA_off) < M) {
+            const bool active = sup_valid && (row0 < M);
+            half2 dwA0 = make_half2(0.0f, 0.0f), dwA1 = make_half2(0.0f, 0.0f);
+            half2 dwB0 = make_half2(0.0f, 0.0f), dwB1 = make_half2(0.0f, 0.0f);
+            if (active) {
                 const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, ws_256_h2);
-                const half2 dwB01 = (HAS_GATE || (row0 + rB_off) < M)
+                const half2 dwB01 = (HAS_GATE || (row0 + 1) < M)
                     ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, sb_256_h2)
                     : make_half2(0.0f, 0.0f);
-                const half2 dwA0 = __low2half2(dwA01);
-                const half2 dwA1 = __high2half2(dwA01);
-                const half2 dwB0 = __low2half2(dwB01);
-                const half2 dwB1 = __high2half2(dwB01);
-
+                dwA0 = __low2half2(dwA01);
+                dwA1 = __high2half2(dwA01);
+                dwB0 = __low2half2(dwB01);
+                dwB1 = __high2half2(dwB01);
                 if constexpr (HAS_GATE) {
-                    dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[p], acc_g[p]);
-                    dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 1, acc[p], acc_g[p]);
+                    dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[0], acc_g[0]);
                 } else {
-                    dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[p * 2], acc[p * 2 + 1]);
-                    dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 1, acc[p * 2], acc[p * 2 + 1]);
+                    dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[0], acc[1]);
                 }
             }
-            if constexpr (PF_MODE == 1) {
-                if (p + 1 < PAIRS) {
-                    load_pair(p + 1, qA_cur, dpA_cur, qB_cur, dpB_cur);
+            __syncthreads();
+            load_y_single_sb(1);
+            __syncthreads();
+            if (active) {
+                if constexpr (HAS_GATE) {
+                    dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 0, acc[0], acc_g[0]);
+                } else {
+                    dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 0, acc[0], acc[1]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < PAIRS; ++p) {
+                if constexpr (PF_MODE == 0) {
+                    load_pair(p, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                }
+                const int rA_off = HAS_GATE ? p : (p * 2);
+                const int rB_off = HAS_GATE ? p : (p * 2 + 1);
+                if (sup_valid && (row0 + rA_off) < M) {
+                    const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, ws_256_h2);
+                    const half2 dwB01 = (HAS_GATE || (row0 + rB_off) < M)
+                        ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, sb_256_h2)
+                        : make_half2(0.0f, 0.0f);
+                    const half2 dwA0 = __low2half2(dwA01);
+                    const half2 dwA1 = __high2half2(dwA01);
+                    const half2 dwB0 = __low2half2(dwB01);
+                    const half2 dwB1 = __high2half2(dwB01);
+
+                    if constexpr (HAS_GATE) {
+                        dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[p], acc_g[p]);
+                        dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 1, acc[p], acc_g[p]);
+                    } else {
+                        dot_sub_pair(qA_cur.x, qA_cur.y, qB_cur.x, qB_cur.y, dwA0, dwB0, 0, acc[p * 2], acc[p * 2 + 1]);
+                        dot_sub_pair(qA_cur.z, qA_cur.w, qB_cur.z, qB_cur.w, dwA1, dwB1, 1, acc[p * 2], acc[p * 2 + 1]);
+                    }
+                }
+                if constexpr (PF_MODE == 1) {
+                    if (p + 1 < PAIRS) {
+                        load_pair(p + 1, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                    }
                 }
             }
         }
@@ -2858,6 +2932,33 @@ bool ggml_cuda_mul_mat_fp4(
             else if (split_k > 1) dispatch(std::false_type{}, std::false_type{}, std::true_type{});
             else               dispatch(std::false_type{}, std::false_type{}, std::false_type{});
         }
+        return true;
+    }
+
+    // Path 2b: NVFP4 N = 9..16 single-stage SMEM Y + fused pair HFMA2 (eliminates N=8->9 cliff)
+    if (!is_mxfp4 && allow_fp16_acc && x_padded && ne11 > 8 && ne11 <= 16) {
+        const int h2_rpw = has_gate ? 1 : 2;
+        const int h2_rows_per_cta = 8 * h2_rpw;
+        const int64_t h2_m_tiles = (ne01 + h2_rows_per_cta - 1) / h2_rows_per_cta;
+        const dim3 grid_h2((unsigned int) h2_m_tiles, 1, 1);
+        auto launch_h2_wide = [&](auto bn_tag, auto rpw_tag, auto gate_tag) {
+            constexpr int  BN_H = decltype(bn_tag)::value;
+            constexpr int  RPW  = decltype(rpw_tag)::value;
+            constexpr bool GT   = decltype(gate_tag)::value;
+            fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, 1, false, false><<<grid_h2, 256, 0, stream>>>(
+                (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
+                y_q_ptr, y_d_ptr, (float *) dst->data, nullptr, nullptr,
+                w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, 1);
+        };
+        if (has_gate) {
+            if (ne11 <= 12) launch_h2_wide(std::integral_constant<int, 12>{}, std::integral_constant<int, 1>{}, std::true_type{});
+            else            launch_h2_wide(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, std::true_type{});
+        } else {
+            if (ne11 <= 12) launch_h2_wide(std::integral_constant<int, 12>{}, std::integral_constant<int, 2>{}, std::false_type{});
+            else            launch_h2_wide(std::integral_constant<int, 16>{}, std::integral_constant<int, 2>{}, std::false_type{});
+        }
+        CUDA_CHECK(cudaGetLastError());
         return true;
     }
 
