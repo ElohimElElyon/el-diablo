@@ -26,7 +26,7 @@ bool ggml_cuda_mul_mat_fp4_pair(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
-    if ((M & 127) != 0 || (K & 63) != 0 || N < 32) {
+    if ((M & 63) != 0 || (K & 63) != 0 || N < 32) {
         return CUBLAS_GEMM_DEFAULT;
     }
     if (N < 256) {

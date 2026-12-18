@@ -2688,6 +2688,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return false;
         }
     }
+    if (nv_opt_q() && nv_is_130(cc) && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32) {
+        if (ggml_cuda_mul_mat_f16_regy_sm60(ctx, src0, src1, dst)) {
+            return false;
+        }
+    }
     if (nv_opt_fp8() && nv_is_130(cc) && src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_fp8_is_block128(src0, ggml_get_src_scale(dst, 0), false)) {
         if (ggml_cuda_mul_mat_fp8_block128_nv(ctx, src0, src1, dst, ggml_get_src_scale(dst, 0))) {
             return true;

@@ -26,3 +26,7 @@ bool ggml_cuda_mul_mat_f16_pair(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * w_a, const ggml_tensor * w_b, const ggml_tensor * src1,
         ggml_tensor * dst_a, ggml_tensor * dst_b);
+
+bool ggml_cuda_mul_mat_f16_regy_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
