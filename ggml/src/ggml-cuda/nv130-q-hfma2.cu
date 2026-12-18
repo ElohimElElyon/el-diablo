@@ -1968,58 +1968,71 @@ static bool q6k_try_gemv_n1_sm60(
         const char * e = getenv("GGML_Q_HFMA2_SB_SMALL");
         return !(e && e[0] == '0');
     }();
-    if (n_sb == 1 || (enable_sb_small && (n_sb == 2 || n_sb == 4))) {
-        auto launch_q6_sb = [&](auto nsb_tag) {
-            constexpr int NSB = decltype(nsb_tag)::value;
-            constexpr int RPC = 8 / NSB;
-            const int64_t m_blocks_sb = (ne01 + RPC - 1) / RPC;
-            const dim3 grid_sb((unsigned int) m_blocks_sb, (unsigned int) n_slots, (unsigned int) n_tok);
-            if (has_gate) {
-                q6k_gemv_sb1_hfma2_sm60<NSB, true><<<grid_sb, 64, 0, stream>>>(
-                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
-                    (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
-                    (float *) dst->data,
-                    (int) ne01, (int) ne02, (int) ne11,
-                    (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
-            } else {
-                q6k_gemv_sb1_hfma2_sm60<NSB, false><<<grid_sb, 64, 0, stream>>>(
-                    (const uint8_t *) w_ptr, nullptr,
-                    (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
-                    (float *) dst->data,
-                    (int) ne01, (int) ne02, (int) ne11,
-                    (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
-            }
-        };
-        if (n_sb == 1)      launch_q6_sb(std::integral_constant<int, 1>{});
-        else if (n_sb == 2) launch_q6_sb(std::integral_constant<int, 2>{});
-        else                launch_q6_sb(std::integral_constant<int, 4>{});
+    const bool can_sb_small = (n_sb == 1) || (enable_sb_small && (n_sb == 2 || n_sb == 4));
+    auto run_q6_ch = [&](int ch, float * out_ptr) -> bool {
+        if (ch == 0) {
+            if (!can_sb_small) return false;
+            auto launch_q6_sb = [&](auto nsb_tag) {
+                constexpr int NSB = decltype(nsb_tag)::value;
+                constexpr int RPC = 8 / NSB;
+                const int64_t m_blocks_sb = (ne01 + RPC - 1) / RPC;
+                const dim3 grid_sb((unsigned int) m_blocks_sb, (unsigned int) n_slots, (unsigned int) n_tok);
+                if (has_gate) {
+                    q6k_gemv_sb1_hfma2_sm60<NSB, true><<<grid_sb, 64, 0, stream>>>(
+                        (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                        (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+                        out_ptr, (int) ne01, (int) ne02, (int) ne11,
+                        (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+                } else {
+                    q6k_gemv_sb1_hfma2_sm60<NSB, false><<<grid_sb, 64, 0, stream>>>(
+                        (const uint8_t *) w_ptr, nullptr,
+                        (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+                        out_ptr, (int) ne01, (int) ne02, (int) ne11,
+                        (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+                }
+            };
+            if (n_sb == 1)      launch_q6_sb(std::integral_constant<int, 1>{});
+            else if (n_sb == 2) launch_q6_sb(std::integral_constant<int, 2>{});
+            else                launch_q6_sb(std::integral_constant<int, 4>{});
+            return true;
+        }
+        ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
+        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
+        const int pack_total = n_y_rows * n_b16;
+        q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
+            (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
+            n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
+
+        const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
+        if (has_gate) {
+            q6k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                out_ptr, (int) ne01, n_sb, (int) ne02, (int) ne11,
+                (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+        } else {
+            q6k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr,
+                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                out_ptr, (int) ne01, n_sb, (int) ne02, (int) ne11,
+                (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+        }
         return true;
-    }
+    };
 
-    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
-    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
-    const int pack_total = n_y_rows * n_b16;
-    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-        n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
-
-    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
-    if (has_gate) {
-        q6k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
-            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
-            (float *) dst->data,
-            (int) ne01, n_sb, (int) ne02, (int) ne11,
-            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
-    } else {
-        q6k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
-            (const uint8_t *) w_ptr, nullptr,
-            yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
-            (float *) dst->data,
-            (int) ne01, n_sb, (int) ne02, (int) ne11,
-            (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
+    const int def_ch = can_sb_small ? 0 : 1;
+    int best_ch = def_ch;
+    if (nv130_autotune::enabled() && can_sb_small) {
+        const nv130_autotune::Key key{5, (int) src0->type, (int) ne01, (int) n_tok, (int) ne00,
+                                      (has_gate ? 1 : 0) | ((int) n_slots << 1)};
+        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
+            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
+            best_ch = nv130_autotune::select_or_tune(key, 2, def_ch, stream, [&](int c) {
+                return run_q6_ch(c, scratch.get());
+            });
+        }
     }
-    return true;
+    return run_q6_ch(best_ch, (float *) dst->data);
 }
 
 #if NV130

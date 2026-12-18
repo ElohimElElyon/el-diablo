@@ -1,4 +1,5 @@
 #include "nv130-fp4.cuh"
+#include "nv130-autotune.cuh"
 #include "nv-pad.cuh"
 #include "convert.cuh"
 #include "mmid.cuh"
@@ -2357,8 +2358,34 @@ bool ggml_cuda_mul_mat_fp4(
     const float * w_scale_ptr = weight_scale ? (const float *) weight_scale->data : nullptr;
     const float * g_scale_ptr = (has_gate && gate_scale) ? (const float *) gate_scale->data : nullptr;
 
+    static thread_local int tl_force_fp4_path = -1;
+    if (tl_force_fp4_path == -1 && nv130_autotune::enabled() && allow_fp16_acc && !is_mxfp4 &&
+            ne11 >= 64 && ne11 <= 512 && (ne00 % 256 == 0) && ctx.cublas_handle() != nullptr) {
+        const nv130_autotune::Key key{4, (int) src0->type, (int) ne01, (int) ne11, (int) ne00,
+                                      (has_gate ? 1 : 0) | (x_padded ? 2 : 0)};
+        const int def_ch = (ne11 > 256) ? 1 : ((ne11 >= 65) ? 0 : 2);
+        int best_ch = def_ch;
+        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
+            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
+            ggml_tensor dst_tmp = *dst;
+            dst_tmp.data = scratch.get();
+            best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
+                if (c == 2 && ne11 > 256) return false;
+                tl_force_fp4_path = c;
+                const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, &dst_tmp, weight_scale, gate, gate_scale, glu_op, glu_limit);
+                tl_force_fp4_path = -1;
+                return ok;
+            });
+        }
+        tl_force_fp4_path = best_ch;
+        const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
+        tl_force_fp4_path = -1;
+        return ok;
+    }
+
     // Path 4 (N > 256, NVFP4): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
-    if (allow_fp16_acc && ne11 > 256 && ctx.cublas_handle() != nullptr && (ne00 % 2 == 0)) {
+    if (allow_fp16_acc && ((tl_force_fp4_path == 1) || (tl_force_fp4_path == -1 && ne11 > 256)) &&
+            ctx.cublas_handle() != nullptr && (ne00 % 2 == 0)) {
         const int M = (int) ne01;
         const int N = (int) ne11;
         const int K = (int) ne00;
@@ -2489,7 +2516,9 @@ bool ggml_cuda_mul_mat_fp4(
     }
 
     // Path 3-NEW (N = 65..256, NVFP4): Exp/16-17 Reg-Y + .H0_H0/.H1_H1 + Stream-K 168
-    if (allow_fp16_acc && !is_mxfp4 && ne11 >= 65 && ne11 <= 256 && (ne00 % 256 == 0)) {
+    if (allow_fp16_acc && !is_mxfp4 &&
+            ((tl_force_fp4_path == 0) || (tl_force_fp4_path == -1 && ne11 >= 65 && ne11 <= 256)) &&
+            (ne00 % 256 == 0)) {
         const int M = (int) ne01, N = (int) ne11, K = (int) ne00;
         const int lds = (int) (nb11 / sizeof(float));
         const int ldc = (int) (nb1 / sizeof(float));
