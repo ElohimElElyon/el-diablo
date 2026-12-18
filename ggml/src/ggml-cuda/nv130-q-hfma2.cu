@@ -1523,8 +1523,8 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
 #endif
 }
 
-// Specialized n_sb == 1 (ne00 == 256, e.g. TP-sharded MoE down_proj): 8 lanes/row -> 8 rows/CTA, 100% active lanes, in-CTA SMEM Y-pack (zero pack launch).
-template <bool HAS_GATE>
+// Specialized n_sb in {1, 2, 4} (ne00 in {256, 512, 1024}): 8*N_SB lanes/row -> 100% active lanes, in-CTA SMEM Y-pack (zero pack launch).
+template <int N_SB, bool HAS_GATE>
 __launch_bounds__(64, 16)
 static __global__ void q6k_gemv_sb1_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -1537,9 +1537,13 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
         int64_t s1, int64_t s2, int64_t ids_s1,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    const int sub_warp = threadIdx.x >> 3; // 0..7 -> 8 rows/CTA
-    const int t8       = threadIdx.x & 7;
-    const int row      = blockIdx.x * 8 + sub_warp;
+    constexpr int LANES_PER_ROW = 8 * N_SB;
+    constexpr int ROWS_PER_CTA  = 64 / LANES_PER_ROW;
+    const int sub_warp = threadIdx.x / LANES_PER_ROW;
+    const int t_row    = threadIdx.x & (LANES_PER_ROW - 1);
+    const int sb       = t_row >> 3;
+    const int t8       = t_row & 7;
+    const int row      = blockIdx.x * ROWS_PER_CTA + sub_warp;
 
     const int slot = blockIdx.y;
     const int tok  = blockIdx.z;
@@ -1548,15 +1552,15 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
     if (ids_ptr != nullptr) {
         expert_id = ids_ptr[slot + int64_t(tok) * ids_s1];
         if (expert_id < 0 || expert_id >= n_experts) {
-            if (t8 == 0 && row < M) D_exp[row] = 0.0f;
+            if (t_row == 0 && row < M) D_exp[row] = 0.0f;
             return;
         }
     }
 
     const int y_slot = (ne11 == 1) ? 0 : (slot < ne11 ? slot : (slot % ne11));
-    __shared__ uint4  sYh[32];
-    __shared__ float2 sYds[16];
-    if (threadIdx.x < 16) {
+    __shared__ uint4  sYh[32 * N_SB];
+    __shared__ float2 sYds[16 * N_SB];
+    if (threadIdx.x < 16 * N_SB) {
         const float * yp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f + (int64_t(threadIdx.x) << 4);
         const float4 f0 = __ldg(reinterpret_cast<const float4 *>(yp +  0));
         const float4 f1 = __ldg(reinterpret_cast<const float4 *>(yp +  4));
@@ -1597,7 +1601,7 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
     const int sc_u2_off   = ip << 3;
     const int sc_byte     = (b_pair << 1) | half16;
 
-    const int b16_0 = (ip << 3) + (b_pair << 1) + half16;
+    const int b16_0 = (sb << 4) + (ip << 3) + (b_pair << 1) + half16;
     const int b16_1 = b16_0 + 4;
 
     const uint4  y0_u0 = sYh[b16_0 * 2 + 0];
@@ -1613,8 +1617,9 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
     const half2 * yh1_1 = reinterpret_cast<const half2 *>(&y1_u1);
 
     auto eval_sup = [&](const super_q6_K_x4 * base) -> float {
-        const super_q6_K_x4 * sup = base + (row >> 2);
-        const int sub = row & 3;
+        const int g_blk = row * N_SB + sb;
+        const super_q6_K_x4 * sup = base + (g_blk >> 2);
+        const int sub = g_blk & 3;
         const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
         const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
         const uint2 ql_a = __ldg(&ql2p[0]);
@@ -1660,13 +1665,13 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
     };
 
     const super_q6_K_x4 * W_exp = reinterpret_cast<const super_q6_K_x4 *>(W_ptr + int64_t(expert_id) * nb02);
-    const float v = warp_reduce_sum<8>(eval_sup(W_exp));
+    const float v = warp_reduce_sum<LANES_PER_ROW>(eval_sup(W_exp));
     float gv = 0.0f;
     if constexpr (HAS_GATE) {
         const super_q6_K_x4 * G_exp = reinterpret_cast<const super_q6_K_x4 *>(G_ptr + int64_t(expert_id) * nb02);
-        gv = warp_reduce_sum<8>(eval_sup(G_exp));
+        gv = warp_reduce_sum<LANES_PER_ROW>(eval_sup(G_exp));
     }
-    if (t8 == 0) {
+    if (t_row == 0) {
         D_exp[row] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
     }
 #else
@@ -1958,24 +1963,35 @@ static bool q6k_try_gemv_n1_sm60(
     const int64_t s2     = dst->nb[2] / sizeof(float);
     const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
 
-    if (n_sb == 1) {
-        const int64_t m_blocks_sb1 = (ne01 + 7) / 8;
-        const dim3 grid_sb1((unsigned int) m_blocks_sb1, (unsigned int) n_slots, (unsigned int) n_tok);
-        if (has_gate) {
-            q6k_gemv_sb1_hfma2_sm60<true><<<grid_sb1, 64, 0, stream>>>(
-                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
-                (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
-                (float *) dst->data,
-                (int) ne01, (int) ne02, (int) ne11,
-                (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
-        } else {
-            q6k_gemv_sb1_hfma2_sm60<false><<<grid_sb1, 64, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr,
-                (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
-                (float *) dst->data,
-                (int) ne01, (int) ne02, (int) ne11,
-                (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
-        }
+    static const bool enable_sb_small = []() {
+        const char * e = getenv("GGML_Q_HFMA2_SB_SMALL");
+        return !(e && e[0] == '0');
+    }();
+    if (n_sb == 1 || (enable_sb_small && (n_sb == 2 || n_sb == 4))) {
+        auto launch_q6_sb = [&](auto nsb_tag) {
+            constexpr int NSB = decltype(nsb_tag)::value;
+            constexpr int RPC = 8 / NSB;
+            const int64_t m_blocks_sb = (ne01 + RPC - 1) / RPC;
+            const dim3 grid_sb((unsigned int) m_blocks_sb, (unsigned int) n_slots, (unsigned int) n_tok);
+            if (has_gate) {
+                q6k_gemv_sb1_hfma2_sm60<NSB, true><<<grid_sb, 64, 0, stream>>>(
+                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                    (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+                    (float *) dst->data,
+                    (int) ne01, (int) ne02, (int) ne11,
+                    (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+            } else {
+                q6k_gemv_sb1_hfma2_sm60<NSB, false><<<grid_sb, 64, 0, stream>>>(
+                    (const uint8_t *) w_ptr, nullptr,
+                    (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+                    (float *) dst->data,
+                    (int) ne01, (int) ne02, (int) ne11,
+                    (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
+            }
+        };
+        if (n_sb == 1)      launch_q6_sb(std::integral_constant<int, 1>{});
+        else if (n_sb == 2) launch_q6_sb(std::integral_constant<int, 2>{});
+        else                launch_q6_sb(std::integral_constant<int, 4>{});
         return true;
     }
 
@@ -2057,7 +2073,7 @@ static __device__ __forceinline__ void qk_load_y_sb_sm60(
 #endif
 
 // Specialized n_sb == 1 (ne00 == 256, e.g. TP-sharded MoE down_proj): 8 lanes/row -> 8 rows/CTA, 100% active lanes, in-CTA SMEM Y-pack (zero pack launch).
-template <bool HAS_GATE, bool IS_Q4_K = false>
+template <int N_SB, bool HAS_GATE, bool IS_Q4_K = false>
 __launch_bounds__(64, 16)
 static __global__ void q5k_gemv_sb1_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -2070,9 +2086,13 @@ static __global__ void q5k_gemv_sb1_hfma2_sm60(
         int64_t s1, int64_t s2, int64_t ids_s1,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    const int sub_warp = threadIdx.x >> 3; // 0..7 -> 8 rows/CTA
-    const int t8       = threadIdx.x & 7;
-    const int row      = blockIdx.x * 8 + sub_warp;
+    constexpr int LANES_PER_ROW = 8 * N_SB;
+    constexpr int ROWS_PER_CTA  = 64 / LANES_PER_ROW;
+    const int sub_warp = threadIdx.x / LANES_PER_ROW;
+    const int t_row    = threadIdx.x & (LANES_PER_ROW - 1);
+    const int sb       = t_row >> 3;
+    const int t8       = t_row & 7;
+    const int row      = blockIdx.x * ROWS_PER_CTA + sub_warp;
 
     const int slot = blockIdx.y;
     const int tok  = blockIdx.z;
@@ -2081,15 +2101,15 @@ static __global__ void q5k_gemv_sb1_hfma2_sm60(
     if (ids_ptr != nullptr) {
         expert_id = ids_ptr[slot + int64_t(tok) * ids_s1];
         if (expert_id < 0 || expert_id >= n_experts) {
-            if (t8 == 0 && row < M) D_exp[row] = 0.0f;
+            if (t_row == 0 && row < M) D_exp[row] = 0.0f;
             return;
         }
     }
 
     const int y_slot = (ne11 == 1) ? 0 : (slot < ne11 ? slot : (slot % ne11));
-    __shared__ uint4  sYh[32];
-    __shared__ float2 sYds[16];
-    if (threadIdx.x < 16) {
+    __shared__ uint4  sYh[32 * N_SB];
+    __shared__ float2 sYds[16 * N_SB];
+    if (threadIdx.x < 16 * N_SB) {
         const float * yp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f + (int64_t(threadIdx.x) << 4);
         const float4 f0 = __ldg(reinterpret_cast<const float4 *>(yp +  0));
         const float4 f1 = __ldg(reinterpret_cast<const float4 *>(yp +  4));
@@ -2127,7 +2147,7 @@ static __global__ void q5k_gemv_sb1_hfma2_sm60(
     const int qh_byte_off = half16 << 4;
     const int h_shift     = il << 1;
 
-    const int b16_0 = (il << 2) + half16;
+    const int b16_0 = (sb << 4) + (il << 2) + half16;
     const int b16_1 = b16_0 + 2;
 
     const uint4  y0_u0 = sYh[b16_0 * 2 + 0];
@@ -2191,14 +2211,14 @@ static __global__ void q5k_gemv_sb1_hfma2_sm60(
         return d * y_scale * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
     };
 
-    const blk_t * W_blk = reinterpret_cast<const blk_t *>(W_ptr + int64_t(expert_id) * nb02) + int64_t(row) * stride_blk;
-    const float v = warp_reduce_sum<8>(eval_blk(W_blk));
+    const blk_t * W_blk = reinterpret_cast<const blk_t *>(W_ptr + int64_t(expert_id) * nb02) + int64_t(row) * stride_blk + sb;
+    const float v = warp_reduce_sum<LANES_PER_ROW>(eval_blk(W_blk));
     float gv = 0.0f;
     if constexpr (HAS_GATE) {
-        const blk_t * G_blk = reinterpret_cast<const blk_t *>(G_ptr + int64_t(expert_id) * nb02) + int64_t(row) * stride_blk;
-        gv = warp_reduce_sum<8>(eval_blk(G_blk));
+        const blk_t * G_blk = reinterpret_cast<const blk_t *>(G_ptr + int64_t(expert_id) * nb02) + int64_t(row) * stride_blk + sb;
+        gv = warp_reduce_sum<LANES_PER_ROW>(eval_blk(G_blk));
     }
-    if (t8 == 0) {
+    if (t_row == 0) {
         D_exp[row] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
     }
 #else
@@ -2630,8 +2650,13 @@ static bool qk_try_gemv_n1_sm60(
     const int n_sb         = (int) (ne00 >> 8);
     const int64_t n_slots  = ids ? ids->ne[0] : ne11;
     const int64_t n_tok    = ids ? dst->ne[2] : ne12;
+    static const bool enable_sb_small = []() {
+        const char * e = getenv("GGML_Q_HFMA2_SB_SMALL");
+        return !(e && e[0] == '0');
+    }();
+    const bool use_sb_small = (n_sb == 1) || (enable_sb_small && (n_sb == 2 || n_sb == 4));
     const int rows_per_warp = (!has_gate && ne01 >= 1024) ? 4 : 2;
-    const int rows_per_cta  = (n_sb == 1) ? 8 : (2 * rows_per_warp);
+    const int rows_per_cta  = use_sb_small ? (8 / n_sb) : (2 * rows_per_warp);
     const int64_t m_blocks = (ne01 + rows_per_cta - 1) / rows_per_cta;
     if (m_blocks <= 0 || m_blocks > 65535 || n_slots <= 0 || n_slots > 65535 || n_tok <= 0 || n_tok > 65535) {
         return false;
@@ -2648,18 +2673,19 @@ static bool qk_try_gemv_n1_sm60(
     const int64_t s2     = dst->nb[2] / sizeof(float);
     const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
 
-    if (n_sb == 1) {
-        auto launch_sb1 = [&](auto is_q4k_tag) {
+    if (use_sb_small) {
+        auto launch_sb = [&](auto nsb_tag, auto is_q4k_tag) {
+            constexpr int  NSB     = decltype(nsb_tag)::value;
             constexpr bool IS_Q4_K = decltype(is_q4k_tag)::value;
             if (has_gate) {
-                q5k_gemv_sb1_hfma2_sm60<true, IS_Q4_K><<<grid, 64, 0, stream>>>(
+                q5k_gemv_sb1_hfma2_sm60<NSB, true, IS_Q4_K><<<grid, 64, 0, stream>>>(
                     (const uint8_t *) src0->data, (const uint8_t *) gate->data,
                     (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
                     (float *) dst->data,
                     (int) ne01, stride_blk, (int) ne02, (int) ne11,
                     (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
             } else {
-                q5k_gemv_sb1_hfma2_sm60<false, IS_Q4_K><<<grid, 64, 0, stream>>>(
+                q5k_gemv_sb1_hfma2_sm60<NSB, false, IS_Q4_K><<<grid, 64, 0, stream>>>(
                     (const uint8_t *) src0->data, nullptr,
                     (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
                     (float *) dst->data,
@@ -2667,8 +2693,13 @@ static bool qk_try_gemv_n1_sm60(
                     (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1, glu_op, glu_limit);
             }
         };
-        if (is_q4k) launch_sb1(std::integral_constant<bool, true>{});
-        else        launch_sb1(std::integral_constant<bool, false>{});
+        auto dispatch_nsb = [&](auto is_q4k_tag) {
+            if (n_sb == 1)      launch_sb(std::integral_constant<int, 1>{}, is_q4k_tag);
+            else if (n_sb == 2) launch_sb(std::integral_constant<int, 2>{}, is_q4k_tag);
+            else                launch_sb(std::integral_constant<int, 4>{}, is_q4k_tag);
+        };
+        if (is_q4k) dispatch_nsb(std::integral_constant<bool, true>{});
+        else        dispatch_nsb(std::integral_constant<bool, false>{});
         return true;
     }
 
@@ -5599,46 +5630,49 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
         }
 
         // Compute HFMA2 using LDS.128 broadcast reads on sY (4 half2 per load, zero bank conflicts).
-        #pragma unroll
-        for (int kk4 = 0; kk4 < 4; ++kk4) {
-            half2 y_v[TN][4];
+        // Skip dead-column warps (tn is warp-uniform for BN=16 -> zero warp divergence!).
+        if (tn < n_cols_tile) {
             #pragma unroll
-            for (int ni = 0; ni < TN; ++ni) {
-                const uint4 y_u4 = reinterpret_cast<const uint4 *>(&sY[cur][tn + ni][0])[kk4];
-                memcpy(y_v[ni], &y_u4, sizeof(y_v[ni]));
-            }
-            #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                const int kk = kk4 * 4 + sub;
-                half2 w_reg[TM];
-                half2 g_reg[TM];
-                #pragma unroll
-                for (int mi = 0; mi < TM; ++mi) {
-                    w_reg[mi] = sW[cur][tm + mi][kk];
-                    if constexpr (HAS_GATE) g_reg[mi] = sW[cur][32 + tm + mi][kk];
-                }
+            for (int kk4 = 0; kk4 < 4; ++kk4) {
+                half2 y_v[TN][4];
                 #pragma unroll
                 for (int ni = 0; ni < TN; ++ni) {
-                    const half2 y_reg = y_v[ni][sub];
+                    const uint4 y_u4 = reinterpret_cast<const uint4 *>(&sY[cur][tn + ni][0])[kk4];
+                    memcpy(y_v[ni], &y_u4, sizeof(y_v[ni]));
+                }
+                #pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const int kk = kk4 * 4 + sub;
+                    half2 w_reg[TM];
+                    half2 g_reg[TM];
                     #pragma unroll
                     for (int mi = 0; mi < TM; ++mi) {
-                        h_acc[mi][ni] = __hfma2(w_reg[mi], y_reg, h_acc[mi][ni]);
-                        if constexpr (HAS_GATE) h_acc_g[mi][ni] = __hfma2(g_reg[mi], y_reg, h_acc_g[mi][ni]);
+                        w_reg[mi] = sW[cur][tm + mi][kk];
+                        if constexpr (HAS_GATE) g_reg[mi] = sW[cur][32 + tm + mi][kk];
+                    }
+                    #pragma unroll
+                    for (int ni = 0; ni < TN; ++ni) {
+                        const half2 y_reg = y_v[ni][sub];
+                        #pragma unroll
+                        for (int mi = 0; mi < TM; ++mi) {
+                            h_acc[mi][ni] = __hfma2(w_reg[mi], y_reg, h_acc[mi][ni]);
+                            if constexpr (HAS_GATE) h_acc_g[mi][ni] = __hfma2(g_reg[mi], y_reg, h_acc_g[mi][ni]);
+                        }
                     }
                 }
             }
-        }
 
-        if ((nb32 & (FLUSH_B32 - 1)) == 0) {
-            #pragma unroll
-            for (int mi = 0; mi < TM; ++mi) {
+            if ((nb32 & (FLUSH_B32 - 1)) == 0) {
                 #pragma unroll
-                for (int ni = 0; ni < TN; ++ni) {
-                    f_acc[mi][ni] += __low2float(h_acc[mi][ni]) + __high2float(h_acc[mi][ni]);
-                    h_acc[mi][ni] = make_half2(0.0f, 0.0f);
-                    if constexpr (HAS_GATE) {
-                        f_acc_g[mi][ni] += __low2float(h_acc_g[mi][ni]) + __high2float(h_acc_g[mi][ni]);
-                        h_acc_g[mi][ni] = make_half2(0.0f, 0.0f);
+                for (int mi = 0; mi < TM; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < TN; ++ni) {
+                        f_acc[mi][ni] += __low2float(h_acc[mi][ni]) + __high2float(h_acc[mi][ni]);
+                        h_acc[mi][ni] = make_half2(0.0f, 0.0f);
+                        if constexpr (HAS_GATE) {
+                            f_acc_g[mi][ni] += __low2float(h_acc_g[mi][ni]) + __high2float(h_acc_g[mi][ni]);
+                            h_acc_g[mi][ni] = make_half2(0.0f, 0.0f);
+                        }
                     }
                 }
             }
@@ -5846,8 +5880,10 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
 
     // Cap concurrent CTAs/SM to 4 via dynamic SMEM so active experts fit GP100 4MB L2 cache.
     // Double-buffered SMEM: sW[2][64][17] (8704B) + sY[2][BN][20] (2560B/5120B) + idx (128B/256B).
+    static const bool cap4 = (getenv("GGML_Q_HFMA2_MMID_CAP4") != nullptr);
     const size_t base_smem = (bn == 16) ? 11392u : 14080u;
-    const size_t dyn_smem  = 16384u - base_smem;
+    const size_t lut_smem  = (src0->type == GGML_TYPE_IQ3_S) ? 2048u : ((src0->type == GGML_TYPE_IQ3_XXS) ? 1152u : 0u);
+    const size_t dyn_smem  = cap4 ? (16384u - base_smem) : lut_smem;
 
     auto launch_type = [&](auto type_tag, bool can_pad) {
         constexpr ggml_type T = decltype(type_tag)::value;
