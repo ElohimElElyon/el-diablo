@@ -1089,8 +1089,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
             GGML_ASSERT(segments.size() == 1);
+            int64_t blck_size_perf = std::lcm(blck_size, 128);
+            const int64_t ne_s = segments[0].first;
+            // Avoid uneven TP splits (e.g. M=640 across 2 GPUs -> 256/384 = 1.5x skew!)
+            // when a smaller multiple of blck_size (64) divides ne_s / n_devices cleanly.
+            if (ud->n_devices > 1 && (ne_s % (blck_size_perf * (int64_t) ud->n_devices)) != 0) {
+                const int64_t g64 = std::lcm(blck_size, 64);
+                if (g64 < blck_size_perf && (ne_s % (g64 * (int64_t) ud->n_devices)) == 0) {
+                    blck_size_perf = g64;
+                }
+            }
             return {blck_size_perf};
         }
 
