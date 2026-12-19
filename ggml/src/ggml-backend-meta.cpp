@@ -15,6 +15,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -3244,12 +3245,56 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     };
 
 
+    // NV_OPT_META_PRELAUNCH (default ON; NV_OPT=0 or NV_OPT_META_PRELAUNCH=0
+    // restores sequential launches): the single-thread launch loop below starts
+    // backend 0's subgraph ~135 us before backend 1's -- the host cost of
+    // graph_compute_async separates the two launches -- so backend 0 idles at
+    // the first AllReduce waiting for backend 1 (~110-190 us x 3 subgraphs
+    // per MTP round).  For the first subgraph of each meta compute, interleave
+    // the two launches on host threads: a worker launches the last backend
+    // while the calling thread launches the first, then join before the
+    // AllReduce, so every enqueue order -- and thus stream order -- is
+    // preserved.  Later subgraphs need no interleave: each is preceded by an
+    // AllReduce barrier that re-synchronizes the two devices' start times.
+    // Restricted to the 2-CUDA-device tensor-split setup (comm pipeline
+    // present): a non-null comm_ctx means the simple backends registered the
+    // CUDA comm procs, so both launches are CUDA graph computes whose
+    // concurrent host-side enqueue is safe (per-device contexts/streams,
+    // mutex-guarded capture counter, thread-safe CUDA runtime).  Disable for
+    // other configurations via NV_OPT_META_PRELAUNCH=0.
+    static const bool meta_prelaunch = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_META_PRELAUNCH");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    const bool prelaunch_first = meta_prelaunch && n_backends == 2 && backend_ctx->comm_ctx != nullptr;
+
     for (size_t i = 0; i < backend_ctx->n_subgraphs[slot]; i++) {
-        for (size_t j = 0; j < n_backends; j++) {
-            auto & bcj = backend_ctx->backend_configs[j];
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[slot][i].cgraph_main);
-            if (status != GGML_STATUS_SUCCESS) {
-                return status;
+        if (prelaunch_first && i == 0) {
+            ggml_status status_last = GGML_STATUS_SUCCESS;
+            std::thread launcher([&]() {
+                auto & bcj_last = backend_ctx->backend_configs[n_backends - 1];
+                status_last = ggml_backend_graph_compute_async(bcj_last.backend, bcj_last.cgraphs[slot][0].cgraph_main);
+            });
+            auto & bcj_first = backend_ctx->backend_configs[0];
+            const ggml_status status_first = ggml_backend_graph_compute_async(bcj_first.backend, bcj_first.cgraphs[slot][0].cgraph_main);
+            launcher.join();
+            if (status_first != GGML_STATUS_SUCCESS) {
+                return status_first;
+            }
+            if (status_last != GGML_STATUS_SUCCESS) {
+                return status_last;
+            }
+        } else {
+            for (size_t j = 0; j < n_backends; j++) {
+                auto & bcj = backend_ctx->backend_configs[j];
+                const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[slot][i].cgraph_main);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
             }
         }
 
