@@ -1337,6 +1337,46 @@ static __global__ void q_pack_y16_sm60(
 #endif
 }
 
+// Fetch cached y16 (Yh, Yds) for src1, or allocate + launch q_pack_y16_sm60 on miss.
+static void q_get_or_pack_y16_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src1,
+        int n_y_rows, int n_b16, int ne11, int64_t nb11, int64_t nb12,
+        ggml_cuda_pool_alloc<uint4> & yh_alloc,
+        ggml_cuda_pool_alloc<float2> & yds_alloc,
+        const uint4 * & yh_out,
+        const float2 * & yds_out) {
+    const int64_t ne10   = int64_t(n_b16) << 4;
+    const size_t yh_sz   = size_t(n_y_rows) * n_b16 * 2 * sizeof(uint4);
+    const size_t yds_sz  = size_t(n_y_rows) * n_b16 * sizeof(float2);
+    const void * cached_yh = nullptr;
+    if (ctx.y_pack_cache_find(src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Y16,
+            ne10, n_y_rows, ne11, nb11, nb12, cached_yh, yds_out)) {
+        yh_out = reinterpret_cast<const uint4 *>(cached_yh);
+        return;
+    }
+
+    int slot_idx = -1;
+    void * dst_yh = nullptr;
+    float2 * dst_yds = nullptr;
+    if (ctx.y_pack_cache_reserve(src1, src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Y16,
+            ne10, n_y_rows, ne11, nb11, nb12, yh_sz, yds_sz, slot_idx, dst_yh, dst_yds)) {
+        yh_out  = reinterpret_cast<const uint4 *>(dst_yh);
+        yds_out = dst_yds;
+    } else {
+        yh_alloc.alloc(size_t(n_y_rows) * n_b16 * 2);
+        yds_alloc.alloc(size_t(n_y_rows) * n_b16);
+        dst_yh  = yh_alloc.get();
+        dst_yds = yds_alloc.get();
+        yh_out  = yh_alloc.get();
+        yds_out = yds_alloc.get();
+    }
+    const int pack_total = n_y_rows * n_b16;
+    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, ctx.stream()>>>(
+        (const float *) src1->data, reinterpret_cast<uint4 *>(dst_yh), dst_yds,
+        n_y_rows, n_b16, ne11, nb11 / sizeof(float), nb12 / sizeof(float));
+}
+
 template <int ROWS_PER_WARP, bool HAS_GATE>
 #if NV130
 __launch_bounds__(64, 12)
@@ -1873,26 +1913,24 @@ static bool q6k_try_gemm_small_n_sm60(
 
     const int n_sb       = (int) (ne00 >> 8);
     const int n_b16      = n_sb << 4;
-    const int64_t nb11_f = nb11 / sizeof(float);
     const int64_t s1     = dst->nb[1] / sizeof(float);
 
-    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(bn) * n_b16 * 2);
-    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(bn) * n_b16);
-    const int pack_total = bn * n_b16;
-    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-        bn, n_b16, bn, nb11_f, 0);
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+    const uint4  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    q_get_or_pack_y16_sm60(ctx, src1, bn, n_b16, bn, nb11, 0, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
 
     const dim3 grid((unsigned int) m_blocks, 1, 1);
     auto launch = [&](auto bn_tag) {
         constexpr int BN = decltype(bn_tag)::value;
         if (has_gate) {
             q6k_gemm_small_n_hfma2_sm60<BN, true><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr, yh_alloc.get(), yds_alloc.get(),
+                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
         } else {
             q6k_gemm_small_n_hfma2_sm60<BN, false><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr, yh_alloc.get(), yds_alloc.get(),
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
         }
     };
@@ -1996,24 +2034,23 @@ static bool q6k_try_gemv_n1_sm60(
             else                launch_q6_sb(std::integral_constant<int, 4>{});
             return true;
         }
-        ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
-        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
-        const int pack_total = n_y_rows * n_b16;
-        q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-            (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-            n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
+        ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+        const uint4  * yh_ptr  = nullptr;
+        const float2 * yds_ptr = nullptr;
+        q_get_or_pack_y16_sm60(ctx, src1, n_y_rows, n_b16, (int) ne11, nb11, nb12, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
 
         const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
         if (has_gate) {
             q6k_gemv_n1_hfma2_sm60<2, true><<<grid, 64, 0, stream>>>(
                 (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
-                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
                 out_ptr, (int) ne01, n_sb, (int) ne02, (int) ne11,
                 (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
         } else {
             q6k_gemv_n1_hfma2_sm60<2, false><<<grid, 64, 0, stream>>>(
                 (const uint8_t *) w_ptr, nullptr,
-                yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
                 out_ptr, (int) ne01, n_sb, (int) ne02, (int) ne11,
                 (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
         }
@@ -2595,15 +2632,13 @@ static bool qk_try_gemm_small_n_sm60(
     const int n_sb       = (int) (ne00 >> 8);
     const int n_b16      = n_sb << 4;
     const int stride_blk = (int) (nb01 / blk_sz);
-    const int64_t nb11_f = nb11 / sizeof(float);
     const int64_t s1     = dst->nb[1] / sizeof(float);
 
-    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(bn) * n_b16 * 2);
-    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(bn) * n_b16);
-    const int pack_total = bn * n_b16;
-    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-        bn, n_b16, bn, nb11_f, 0);
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+    const uint4  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    q_get_or_pack_y16_sm60(ctx, src1, bn, n_b16, bn, nb11, 0, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
 
     const dim3 grid((unsigned int) m_blocks, 1, 1);
     auto launch_bn = [&](auto bn_tag, auto q4k_tag) {
@@ -2611,11 +2646,11 @@ static bool qk_try_gemm_small_n_sm60(
         constexpr bool IS_Q4_K = decltype(q4k_tag)::value;
         if (has_gate) {
             q5k_gemm_small_n_hfma2_sm60<BN, true, IS_Q4_K><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) src0->data, (const uint8_t *) gate->data, yh_alloc.get(), yds_alloc.get(),
+                (const uint8_t *) src0->data, (const uint8_t *) gate->data, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
         } else {
             q5k_gemm_small_n_hfma2_sm60<BN, false, IS_Q4_K><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) src0->data, nullptr, yh_alloc.get(), yds_alloc.get(),
+                (const uint8_t *) src0->data, nullptr, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
         }
     };
@@ -2720,30 +2755,29 @@ static bool qk_try_gemv_n1_sm60(
         const int64_t m_blocks = (ne01 + 2 * rpw - 1) / (2 * rpw);
         if (m_blocks <= 0 || m_blocks > 65535) return false;
         const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
-        ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
-        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
-        const int pack_total = n_y_rows * n_b16;
-        q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-            (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-            n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
+        ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+        const uint4  * yh_ptr  = nullptr;
+        const float2 * yds_ptr = nullptr;
+        q_get_or_pack_y16_sm60(ctx, src1, n_y_rows, n_b16, (int) ne11, nb11, nb12, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
         auto launch_gemv = [&](auto is_q4k_tag) {
             constexpr bool IS_Q4_K = decltype(is_q4k_tag)::value;
             if (has_gate) {
                 q5k_gemv_n1_hfma2_sm60<2, true, IS_Q4_K><<<grid, 64, 0, stream>>>(
                     (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-                    yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                    yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
                     out_ptr, (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
                     (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
             } else if (rpw == 4) {
                 q5k_gemv_n1_hfma2_sm60<4, false, IS_Q4_K><<<grid, 64, 0, stream>>>(
                     (const uint8_t *) src0->data, nullptr,
-                    yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                    yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
                     out_ptr, (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
                     (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
             } else {
                 q5k_gemv_n1_hfma2_sm60<2, false, IS_Q4_K><<<grid, 64, 0, stream>>>(
                     (const uint8_t *) src0->data, nullptr,
-                    yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+                    yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
                     out_ptr, (int) ne01, n_sb, stride_blk, (int) ne02, (int) ne11,
                     (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
             }
@@ -2951,22 +2985,19 @@ static bool iq4_try_gemv_sm60(
     const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, (unsigned int) n_tok);
     const int n_b16      = n_b32 << 1;
     const int n_y_rows   = (int) (n_tok * ne11);
-    const int64_t nb11_f = nb11 / sizeof(float);
-    const int64_t nb12_f = nb12 / sizeof(float);
     const int64_t s1     = dst->nb[1] / sizeof(float);
     const int64_t s2     = dst->nb[2] / sizeof(float);
     const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
 
-    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), size_t(n_y_rows) * n_b16 * 2);
-    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), size_t(n_y_rows) * n_b16);
-    const int pack_total = n_y_rows * n_b16;
-    q_pack_y16_sm60<<<(pack_total + 127) / 128, 128, 0, stream>>>(
-        (const float *) src1->data, yh_alloc.get(), yds_alloc.get(),
-        n_y_rows, n_b16, (int) ne11, nb11_f, nb12_f);
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+    const uint4  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    q_get_or_pack_y16_sm60(ctx, src1, n_y_rows, n_b16, (int) ne11, nb11, nb12, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
 
     iq4_gemv_warp_hfma2_sm60<2, true, true><<<grid, 64, 0, stream>>>(
         (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-        yh_alloc.get(), yds_alloc.get(), ids ? (const int32_t *) ids->data : nullptr,
+        yh_ptr, yds_ptr, ids ? (const int32_t *) ids->data : nullptr,
         (float *) dst->data,
         (int) ne01, n_b32, (int) ne02, (int) ne11,
         (int64_t) nb01, (int64_t) nb02, s1, s2, ids_s1, glu_op, glu_limit);
@@ -4034,11 +4065,36 @@ static bool q8_0_try_gemm_small_n_sm60(
     const int nb11_f = (int) (nb11 / sizeof(float));
     const int ldc    = (int) (nb1  / sizeof(float));
 
-    ggml_cuda_pool_alloc<half2>  yh_buf(ctx.pool(),  (size_t) N * (K >> 1));
-    ggml_cuda_pool_alloc<float2> yds_buf(ctx.pool(), (size_t) N * (K >> 4));
-    const int pack_blocks = (N * n_b32 + 3) / 4;
-    q8_0_pack_y_h2_sm60<<<pack_blocks, 128, 0, stream>>>(
-        (const float *) src1->data, yh_buf.get(), yds_buf.get(), N, n_b32, nb11_f);
+    ggml_cuda_pool_alloc<half2>  yh_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_buf(ctx.pool());
+    const half2  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    const void * cached_yh = nullptr;
+    if (ctx.y_pack_cache_find(src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2,
+            K, N, N, nb11, 0, cached_yh, yds_ptr)) {
+        yh_ptr = reinterpret_cast<const half2 *>(cached_yh);
+    } else {
+        const size_t yh_sz  = (size_t) N * (K >> 1) * sizeof(half2);
+        const size_t yds_sz = (size_t) N * (K >> 4) * sizeof(float2);
+        int slot_idx = -1;
+        void * dst_yh = nullptr;
+        float2 * dst_yds = nullptr;
+        if (ctx.y_pack_cache_reserve(src1, src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2,
+                K, N, N, nb11, 0, yh_sz, yds_sz, slot_idx, dst_yh, dst_yds)) {
+            yh_ptr  = reinterpret_cast<const half2 *>(dst_yh);
+            yds_ptr = dst_yds;
+        } else {
+            yh_buf.alloc((size_t) N * (K >> 1));
+            yds_buf.alloc((size_t) N * (K >> 4));
+            dst_yh  = yh_buf.get();
+            dst_yds = yds_buf.get();
+            yh_ptr  = yh_buf.get();
+            yds_ptr = yds_buf.get();
+        }
+        const int pack_blocks = (N * n_b32 + 3) / 4;
+        q8_0_pack_y_h2_sm60<<<pack_blocks, 128, 0, stream>>>(
+            (const float *) src1->data, reinterpret_cast<half2 *>(dst_yh), dst_yds, N, n_b32, nb11_f);
+    }
 
     const int rows_per_cta = has_gate ? 4 : 8;
     const int grid_x = (M + rows_per_cta - 1) / rows_per_cta;
@@ -4049,7 +4105,7 @@ static bool q8_0_try_gemm_small_n_sm60(
         q8_0_gemm_hfma2_small_n_sm60<BN, PAD, GT><<<grid_x, 128, 0, stream>>>(
             PAD ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
             GT ? (PAD ? (const uint8_t *) g_ptr : (const uint8_t *) gate->data) : nullptr,
-            yh_buf.get(), yds_buf.get(), (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
     };
     auto dispatch_bn = [&](auto pad_tag, auto gate_tag) {
         if      (N == 1) launch(std::integral_constant<int, 1>{}, pad_tag, gate_tag);

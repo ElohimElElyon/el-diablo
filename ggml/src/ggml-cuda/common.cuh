@@ -1574,11 +1574,133 @@ struct ggml_backend_cuda_context {
     int          fp4_x_f16_k          = 0;
     int          fp4_x_f16_lds        = 0;
 
+    // 2-slot LRU cache for NV130 packed-Y activations (y16 for Q4_K/Q5_K/Q6_K/IQ4_XS, q8_0_h2 for Q8_0 small-N).
+    static constexpr int    Y_PACK_CACHE_SLOTS      = 2;
+    static constexpr size_t Y_PACK_CACHE_SLOT_BYTES = 256 * 1024;
+    enum y_pack_fmt : uint8_t {
+        Y_PACK_FMT_NONE    = 0,
+        Y_PACK_FMT_Y16     = 1,
+        Y_PACK_FMT_Q8_0_H2 = 2,
+    };
+    struct y_pack_cache_slot {
+        const void * src_data   = nullptr;
+        size_t       src_nbytes = 0;
+        y_pack_fmt   fmt        = Y_PACK_FMT_NONE;
+        int64_t      ne10       = 0;
+        int64_t      n_y_rows   = 0;
+        int64_t      ne11       = 0;
+        int64_t      nb11       = 0;
+        int64_t      nb12       = 0;
+        size_t       yh_bytes   = 0; // aligned offset of Yds inside slot buffer
+        uint64_t     tick       = 0;
+    };
+    char *            y_pack_cache_buf = nullptr;
+    y_pack_cache_slot y_pack_cache[Y_PACK_CACHE_SLOTS];
+    uint64_t          y_pack_cache_tick = 0;
+
     void q8_1_cache_clear() {
         fp4_x_f16_src_data = nullptr;
         for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
             q8_1_cache[s].src_data = nullptr;
         }
+        for (int s = 0; s < Y_PACK_CACHE_SLOTS; ++s) {
+            y_pack_cache[s].src_data = nullptr;
+        }
+    }
+
+    void y_pack_cache_invalidate_tensor(const ggml_tensor * t) {
+        if (y_pack_cache_buf == nullptr || t == nullptr || t->data == nullptr) {
+            return;
+        }
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+        const uintptr_t b1 = b0 + ggml_nbytes(base);
+        for (int s = 0; s < Y_PACK_CACHE_SLOTS; ++s) {
+            if (y_pack_cache[s].src_data != nullptr) {
+                const uintptr_t a0 = reinterpret_cast<uintptr_t>(y_pack_cache[s].src_data);
+                const uintptr_t a1 = a0 + y_pack_cache[s].src_nbytes;
+                if (a0 < b1 && b0 < a1) {
+                    y_pack_cache[s].src_data = nullptr;
+                }
+            }
+        }
+    }
+
+    // Lookup matching packed-Y slot; on miss, return false (caller may alloc).
+    bool y_pack_cache_find(
+            const void * src_data, y_pack_fmt fmt, int64_t ne10, int64_t n_y_rows,
+            int64_t ne11, int64_t nb11, int64_t nb12,
+            const void * & yh_out, const float2 * & yds_out) {
+        if (y_pack_cache_buf == nullptr || curr_stream_no != 0) {
+            return false;
+        }
+        // Normalize unused stride dimensions so producer/consumer keys match identically.
+        const int64_t key_nb11 = (ne11 > 1) ? nb11 : 0;
+        const int64_t key_nb12 = (n_y_rows > ne11) ? nb12 : 0;
+        for (int s = 0; s < Y_PACK_CACHE_SLOTS; ++s) {
+            auto & slot = y_pack_cache[s];
+            if (slot.src_data == src_data && slot.fmt == fmt &&
+                    slot.ne10 == ne10 && slot.n_y_rows == n_y_rows &&
+                    slot.ne11 == ne11 && slot.nb11 == key_nb11 && slot.nb12 == key_nb12) {
+                slot.tick = ++y_pack_cache_tick;
+                char * base = y_pack_cache_buf + (size_t) s * Y_PACK_CACHE_SLOT_BYTES;
+                yh_out  = base;
+                yds_out = reinterpret_cast<const float2 *>(base + slot.yh_bytes);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reserve LRU slot for writing packed-Y; returns false if payload exceeds slot bytes.
+    bool y_pack_cache_reserve(
+            const ggml_tensor * src_t, const void * key_data, y_pack_fmt fmt,
+            int64_t ne10, int64_t n_y_rows, int64_t ne11, int64_t nb11, int64_t nb12,
+            size_t yh_bytes, size_t yds_bytes,
+            int & slot_out, void * & yh_out, float2 * & yds_out) {
+        if (y_pack_cache_buf == nullptr || curr_stream_no != 0) {
+            return false;
+        }
+        const size_t yh_off = (yh_bytes + 15) & ~size_t(15);
+        if (yh_off + yds_bytes > Y_PACK_CACHE_SLOT_BYTES) {
+            return false;
+        }
+        const int64_t key_nb11 = (ne11 > 1) ? nb11 : 0;
+        const int64_t key_nb12 = (n_y_rows > ne11) ? nb12 : 0;
+        int lru = 0;
+        for (int s = 0; s < Y_PACK_CACHE_SLOTS; ++s) {
+            const auto & slot = y_pack_cache[s];
+            if (slot.src_data == nullptr ||
+                    (y_pack_cache[lru].src_data != nullptr && slot.tick < y_pack_cache[lru].tick)) {
+                lru = s;
+            }
+        }
+        char * base = y_pack_cache_buf + (size_t) lru * Y_PACK_CACHE_SLOT_BYTES;
+        const size_t src_span = src_t ? ggml_nbytes(src_t) : 0;
+        // Guard non-contiguous strides: cover the full accessed span from key_data.
+        size_t span = src_span;
+        if (n_y_rows > 0 && ne11 > 0) {
+            const int64_t n_tok = n_y_rows / ne11;
+            const size_t s_row = (ne11 > 1 ? (size_t) (ne11 - 1) * (size_t) key_nb11 : 0) +
+                                 (n_tok > 1 ? (size_t) (n_tok - 1) * (size_t) key_nb12 : 0) +
+                                 (size_t) ne10 * sizeof(float);
+            if (s_row > span) span = s_row;
+        }
+        auto & slot     = y_pack_cache[lru];
+        slot.src_data   = key_data;
+        slot.src_nbytes = span;
+        slot.fmt        = fmt;
+        slot.ne10       = ne10;
+        slot.n_y_rows   = n_y_rows;
+        slot.ne11       = ne11;
+        slot.nb11       = key_nb11;
+        slot.nb12       = key_nb12;
+        slot.yh_bytes   = yh_off;
+        slot.tick       = ++y_pack_cache_tick;
+        slot_out        = lru;
+        yh_out          = base;
+        yds_out         = reinterpret_cast<float2 *>(base + yh_off);
+        return true;
     }
 
     void fp4_x_f16_cache_invalidate_tensor(const ggml_tensor * t) {
@@ -1597,6 +1719,7 @@ struct ggml_backend_cuda_context {
 
     void q8_1_cache_invalidate_tensor(const ggml_tensor * t) {
         fp4_x_f16_cache_invalidate_tensor(t);
+        y_pack_cache_invalidate_tensor(t);
         if (q8_1_cache_buf == nullptr || t == nullptr || t->data == nullptr) {
             return;
         }

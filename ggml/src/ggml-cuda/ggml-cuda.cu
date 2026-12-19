@@ -905,6 +905,10 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&q8_1_cache_buf, Q8_1_CACHE_SLOTS * Q8_1_CACHE_SLOT_BYTES));
     }
+    if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_q() && nv_env_enabled("NV_OPT_YPACKC")) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&y_pack_cache_buf, Y_PACK_CACHE_SLOTS * Y_PACK_CACHE_SLOT_BYTES));
+    }
     if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_global()) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&mmvf_splitk_ws, (size_t) GGML_CUDA_MAX_STREAMS * MMVF_SPLITK_WS_FLOATS * sizeof(float)));
@@ -1039,7 +1043,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
-    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr || fp4_x_f16_buf != nullptr ||
+    if (fp4_yq_scratch != nullptr || fp4_yd_scratch != nullptr || q8_1_cache_buf != nullptr || y_pack_cache_buf != nullptr || fp4_x_f16_buf != nullptr ||
             mmvf_splitk_ws != nullptr || mmvf_splitk_retire != nullptr) {
         ggml_cuda_set_device(device);
         if (fp4_yq_scratch != nullptr) {
@@ -1050,6 +1054,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
         if (q8_1_cache_buf != nullptr) {
             CUDA_CHECK(cudaFree(q8_1_cache_buf));
+        }
+        if (y_pack_cache_buf != nullptr) {
+            CUDA_CHECK(cudaFree(y_pack_cache_buf));
         }
         if (fp4_x_f16_buf != nullptr) {
             CUDA_CHECK(cudaFree(fp4_x_f16_buf));
@@ -4035,7 +4042,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         cuda_ctx->fp4_packed_node = nullptr;
                     }
                 };
-                const uint64_t q8c_tick_before = cuda_ctx->q8_1_cache_tick;
+                const uint64_t q8c_tick_before    = cuda_ctx->q8_1_cache_tick;
+                const uint64_t ypack_tick_before  = cuda_ctx->y_pack_cache_tick;
                 const ggml_tensor * fp4_node_before = cuda_ctx->fp4_packed_node;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
@@ -4047,12 +4055,31 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             last_op == GGML_OP_MUL) ||
                          (node->op == GGML_OP_SCALE && last_op == GGML_OP_UNARY) ||
                          (node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE));
+                    const bool keep_last_ypack = (cuda_ctx->y_pack_cache_tick != ypack_tick_before) &&
+                        ((node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE) ||
+                         (node->op == GGML_OP_UNARY && last_op == GGML_OP_MUL));
                     const bool wrote_fp4_pack = (cuda_ctx->fp4_packed_node != fp4_node_before && cuda_ctx->fp4_packed_node != nullptr);
                     for (int k = i; k <= i + nodes_to_skip; ++k) {
                         if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
                             cuda_ctx->fp4_x_f16_cache_invalidate_tensor(cgraph->nodes[k]);
-                            if (!keep_last_q8c) {
+                            if (!keep_last_q8c && !keep_last_ypack) {
                                 cuda_ctx->q8_1_cache_invalidate_tensor(cgraph->nodes[k]);
+                            } else if (!keep_last_q8c) {
+                                // hc_up_pre wrote y_pack only; invalidate stale q8_1 slots overlapping this node.
+                                const ggml_tensor * base = cgraph->nodes[k]->view_src ? cgraph->nodes[k]->view_src : cgraph->nodes[k];
+                                const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+                                const uintptr_t b1 = b0 + ggml_nbytes(base);
+                                for (int s = 0; s < cuda_ctx->Q8_1_CACHE_SLOTS; ++s) {
+                                    if (cuda_ctx->q8_1_cache[s].src_data != nullptr) {
+                                        const uintptr_t a0 = reinterpret_cast<uintptr_t>(cuda_ctx->q8_1_cache[s].src_data);
+                                        const uintptr_t a1 = a0 + cuda_ctx->q8_1_cache[s].src_nbytes;
+                                        if (a0 < b1 && b0 < a1) {
+                                            cuda_ctx->q8_1_cache[s].src_data = nullptr;
+                                        }
+                                    }
+                                }
+                            } else if (!keep_last_ypack) {
+                                cuda_ctx->y_pack_cache_invalidate_tensor(cgraph->nodes[k]);
                             }
                             if (!keep_last_q8c && !wrote_fp4_pack) {
                                 invalidate_fp4_packed(cgraph->nodes[k]);
@@ -4085,6 +4112,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                const uint64_t act_q8c_tick_before   = cuda_ctx->q8_1_cache_tick;
+                const uint64_t act_ypack_tick_before = cuda_ctx->y_pack_cache_tick;
                 const bool fused_act_q8 =
                     ((node->op == GGML_OP_GLU || node->op == GGML_OP_UNARY) &&
                         ggml_cuda_try_act_fused_q8_1(*cuda_ctx, cgraph, i)) ||
@@ -4099,6 +4128,24 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     cuda_ctx->q8_1_cache_invalidate_tensor(node);
                 } else {
                     cuda_ctx->fp4_x_f16_cache_invalidate_tensor(node);
+                    if (cuda_ctx->y_pack_cache_tick == act_ypack_tick_before) {
+                        cuda_ctx->y_pack_cache_invalidate_tensor(node);
+                    }
+                    if (cuda_ctx->q8_1_cache_tick == act_q8c_tick_before) {
+                        // Act fusion wrote y_pack only (not q8_1); clear stale q8_1 overlapping node.
+                        const ggml_tensor * base = node->view_src ? node->view_src : node;
+                        const uintptr_t b0 = reinterpret_cast<uintptr_t>(base->data);
+                        const uintptr_t b1 = b0 + ggml_nbytes(base);
+                        for (int s = 0; s < cuda_ctx->Q8_1_CACHE_SLOTS; ++s) {
+                            if (cuda_ctx->q8_1_cache[s].src_data != nullptr) {
+                                const uintptr_t a0 = reinterpret_cast<uintptr_t>(cuda_ctx->q8_1_cache[s].src_data);
+                                const uintptr_t a1 = a0 + cuda_ctx->q8_1_cache[s].src_nbytes;
+                                if (a0 < b1 && b0 < a1) {
+                                    cuda_ctx->q8_1_cache[s].src_data = nullptr;
+                                }
+                            }
+                        }
+                    }
                 }
                 invalidate_fp4_packed(node);
 
