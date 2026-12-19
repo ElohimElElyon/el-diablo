@@ -449,3 +449,18 @@
   - `src/llama-sampler.cpp` + `ggml/src/ggml-backend-meta.cpp` + `ggml/src/ggml-backend.cpp`: added dense Meta backend paths for `logit-bias` (full-vocab add) and `penalties` (full-vocab elementwise repeat/freq/present graph) using `[1, n_vocab]` input tensors split along the vocabulary axis. A marker in `op_params` makes Meta obtain the split state from the model output-weight split callback; scheduler leaf copies now preserve `op_params` so the marker survives the CPU-to-Meta input copy. Host fills full dense vectors and Meta `set_tensor` slices them per shard.
   - Verified on `2xP100 -sm tensor`, Flash-Next Coder Q4_K_M, `nvfp4` KV, `--backend-sampling`, request with `ignore_eos: true` and `repeat_penalty`: server chain log shows `+logit-bias -> +penalties -> +top-k`, no `backend sampling not supported with SPLIT_MODE_TENSOR` warning (baseline binary prints the warning); forced-token test `logit_bias {token 100: +1000}` returns token 100 while `-1000` and plain return space; MTP n=2 server request succeeds. Single server spot check (prompt 5 tokens, `n_predict=64`, `--temp 0 --top-k 20 --ignore_eos --repeat_penalty 1.2`): `42.70 -> 44.12 t/s (+3.3%)` vs pre-change binary; outputs differ on greedy near-ties as expected for CPU vs backend sampler arithmetic (docs note).
   - `docs/speculative.md`: documented tensor-split backend sampling prefix support.
+
+- **2026-12-19 -- `NV130` Meta first-subgraph launch interleave & spec strong-match gate (`72_505f141`):**
+  - `ggml/src/ggml-backend-meta.cpp` (`NV_OPT_META_PRELAUNCH`, default ON):
+    - Concurrent host thread launches backend 1's first subgraph while calling thread launches backend 0's, eliminating the ~135 us host enqueue skew before the first AllReduce on 2-GPU tensor split.
+    - `llama-bench` on `Qwen4 UD-Q4_K_M` (2xP100 PL 250W, `-sm tensor -fa 1 -b 512 -ub 512`): `pp512` **`1337.41 -> 1571.29 t/s (+17.49%)`**, `pp2048` **`1283.19 -> 1505.41 t/s (+17.32%)`**, `tg64` **`83.98 -> 86.34 t/s (+2.81%)`**.
+    - Live MTP (`--spec-type draft-mtp --spec-draft-n-max 2`): Qwen4 code **`107.30 -> 111.25 t/s (+3.68%)`** (`mtp_ms 296.1 -> 288.1 ms`).
+  - `common/speculative.cpp` (`NV_OPT_NGRAM_MTP`, default ON):
+    - Added `strong_only` gate to `ngram-simple` when chained with `draft-mtp`: only drafts with length `>= config.size_mgram` are kept, preventing weak n-gram matches from preempting the trained MTP head.
+    - Repeated code benchmark (`ngram-simple,draft-mtp`): **`186.10 -> 196.30 t/s (+5.48%)`** (peak `199.0 t/s`, 5x 41-token drafts, `acc=1.000`).
+  - Dead-ends benchmarked and discarded:
+    - `exp/ll-01-spin-ar`: Single-kernel spin P2P AllReduce (NV130): 10,876 launches, med 9.2 us, but raw TG flat (+0.60% / -0.10%) and MTP code regressed -3.80% / -0.71%. Discarded.
+    - `exp/ll-03-mtp-meta-reuse`: Cross-scheduler MTP reuse with 2 STC slots caused context pool memory exhaustion (`GGML_ASSERT(obj_new)` failed, needed 889456, available 889088). Discarded.
+    - `exp/ll-04-target-backend-sampling`: Lifting reasoning budget constraint for budget=0 inflated draft round duration by +34..+88 ms due to host candidate merge logic. Discarded.
+    - `exp/ll-05-small-n-moe-hc`: Batched N=2..4 warp-per-row MoE GEMV `q5k_gemv_n24_hfma2_sm60`: autotuner selected existing N=1 kernel; manual force (`GGML_SM60_AUTOTUNE=0`) showed `37.5 us` vs `34.0 us` on Q4_K and `46.3 us` vs `42.9 us` on Q5_K. Discarded.
+
