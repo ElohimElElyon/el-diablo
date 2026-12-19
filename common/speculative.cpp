@@ -2471,6 +2471,14 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // shared across all sequences
     common_ngram_simple_config config;
 
+    // NV_OPT_NGRAM_MTP (default ON; =0 restores the legacy "any match
+    // preempts" chain): when ngram-simple is chained with draft-mtp
+    // (--spec-type ngram-simple,draft-mtp), keep a draft only when the prompt
+    // match is strong (full size_mgram continuation, e.g. repeated code);
+    // weak or absent matches leave the result empty so draft-mtp drafts.
+    // Single-type runs are unaffected.
+    bool strong_only = false;
+
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
             common_ngram_simple_config config)
@@ -2478,9 +2486,17 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         , params(params.ngram_simple)
         , config(config)
     {
+        static const bool enable_ngram_mtp = []() {
+            const char * e = getenv("NV_OPT_NGRAM_MTP");
+            return !(e && e[0] == '0');
+        }();
+        strong_only = enable_ngram_mtp &&
+                std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.types.end();
+
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
-        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
-                this->params.size_n, this->params.size_m, this->params.min_hits);
+        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, strong_match_gate=%s\n",
+                this->params.size_n, this->params.size_m, this->params.min_hits,
+                strong_only ? "on" : "off");
     }
 
     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
@@ -2502,6 +2518,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             }
 
             *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+
+            // strong-match gate: a weak or absent match defers to the next
+            // impl (draft-mtp); a full size_mgram continuation is kept.
+            if (strong_only && dp.result->size() < (size_t) config.size_mgram) {
+                dp.result->clear();
+            }
         }
     }
 
