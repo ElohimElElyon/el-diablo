@@ -464,3 +464,11 @@
     - `exp/ll-04-target-backend-sampling`: Lifting reasoning budget constraint for budget=0 inflated draft round duration by +34..+88 ms due to host candidate merge logic. Discarded.
     - `exp/ll-05-small-n-moe-hc`: Batched N=2..4 warp-per-row MoE GEMV `q5k_gemv_n24_hfma2_sm60`: autotuner selected existing N=1 kernel; manual force (`GGML_SM60_AUTOTUNE=0`) showed `37.5 us` vs `34.0 us` on Q4_K and `46.3 us` vs `42.9 us` on Q5_K. Discarded.
 
+- **2026-12-19 -- `NV130` Dead kernel cleanup & Qwen4 64k/prefill profiling (`c954c91`):**
+  - Cleaned dead code: removed unused `q4k_mmid_regy_sm60` (190 lines, 0 call sites) from `nv130-q-hfma2.cu`. Clean build, verified `STACK:0 LOCAL:0` across 1647 functions, `MUL_MAT_ID` passed.
+  - Prefill scaling benchmark (`Qwen4 UD-Q4_K_M`, 2xP100 PL 250W, `-sm tensor -fa 1`):
+    - `-ub 2048` vs `-ub 512`: `pp512` **`1306.5 -> 1433.98 t/s`**, `pp2048` **`1247.3 -> 1771.02 t/s (+42.0%)`** at `d=0`. Prefill throughput matches Scream-P100 (1674–1801 t/s) via full batching without draft vocab trimming.
+  - Context depth TG breakdown (`d=0` to `65536`):
+    - `d=0`: 80.60 t/s -> `d=16k`: 71.09 t/s -> `d=32k`: 66.16 t/s -> `d=48k`: 61.45 t/s -> `d=64k`: 59.28 t/s.
+    - `nsys` profile during 64k decode isolated top GPU kernel time: MoE `q_hfma2_tiled_mmid_sm60` (**20.5%**), cuBLAS dense `maxwell_hgemm` (**23.2%**), `lightning_indexer_kernel_tile` (**9.36%**, 3.35 ms/call), while `flash_attn_tile_hfma2` accounts for only **6.16%** (2.2 ms/call).
+
