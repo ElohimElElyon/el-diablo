@@ -2695,7 +2695,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return false;
         }
     }
-    if (nv_opt_q() && nv_is_130(cc) && src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32) {
+    if (nv_opt_q() && nv_is_130(cc) && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) && src1->type == GGML_TYPE_F32) {
         if (ggml_cuda_mul_mat_f16_regy_sm60(ctx, src0, src1, dst)) {
             return false;
         }

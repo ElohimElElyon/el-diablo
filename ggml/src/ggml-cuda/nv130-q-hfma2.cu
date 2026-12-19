@@ -5449,17 +5449,231 @@ static __global__ void f16_gemm_regy_fine_sk_sm60(
 #endif
 }
 
+template <bool IS_BF16>
+static __device__ __forceinline__ void wh_sm_load_w4(
+        const uint16_t * __restrict__ W, int m, int k, int stride_w, float2 & f0, float2 & f1) {
+#if NV130
+    const uint2 w2 = __ldg(reinterpret_cast<const uint2 *>(W + int64_t(m) * stride_w + k));
+    if constexpr (IS_BF16) {
+        f0.x = __uint_as_float(w2.x << 16);
+        f0.y = __uint_as_float(w2.x & 0xFFFF0000u);
+        f1.x = __uint_as_float(w2.y << 16);
+        f1.y = __uint_as_float(w2.y & 0xFFFF0000u);
+    } else {
+        const half2 * h2 = reinterpret_cast<const half2 *>(&w2);
+        f0 = __half22float2(h2[0]);
+        f1 = __half22float2(h2[1]);
+    }
+#else
+    GGML_UNUSED_VARS(W, m, k, stride_w, f0, f1);
+#endif
+}
+
+// Thin-M F16/BF16 x F32 -> F32 GEMM for NV130 (e.g. hc_inject M=4, ssm_alpha/beta M=24,
+// ffn_gate_inp_shexp M=1). Reads F32 src1 directly (bypasses cuBLAS F32->F16/BF16->F16
+// converts and split-K atomics), reuses L2-resident weights across TN cols, FP32 acc.
+template <bool IS_BF16, int MAX_M, int TN, int K_TILE>
+__launch_bounds__(256, 4)
+static __global__ void small_m_gemm_wh_sm60(
+        const uint16_t * __restrict__ W,
+        const float    * __restrict__ X,
+        float          * __restrict__ D,
+        int M, int N, int K, int stride_w, int ldx, int ldc) {
+#if NV130
+    static_assert(MAX_M <= 4 || (K_TILE == 512 && TN == 4), "unsupported tiling");
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int col0 = blockIdx.x * TN;
+
+    if constexpr (MAX_M <= 4) {
+        // 0-SMEM K-loop: each thread streams float4 from TN columns and reuses W[0..M-1].
+        __shared__ float s_red[8][MAX_M][TN];
+        float acc[MAX_M][TN];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) acc[m][j] = 0.0f;
+        }
+
+        const int k_vec = K >> 2;
+        for (int kv = tid; kv < k_vec; kv += 256) {
+            const int k = kv << 2;
+            float4 xv[TN];
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                xv[j] = (col0 + j < N)
+                    ? __ldg(reinterpret_cast<const float4 *>(X + int64_t(col0 + j) * ldx + k))
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    float2 f0, f1;
+                    wh_sm_load_w4<IS_BF16>(W, m, k, stride_w, f0, f1);
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        acc[m][j] = fmaf(f0.x, xv[j].x, acc[m][j]);
+                        acc[m][j] = fmaf(f0.y, xv[j].y, acc[m][j]);
+                        acc[m][j] = fmaf(f1.x, xv[j].z, acc[m][j]);
+                        acc[m][j] = fmaf(f1.y, xv[j].w, acc[m][j]);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const float v = warp_reduce_sum<32>(acc[m][j]);
+                    if (lane == 0) s_red[wid][m][j] = v;
+                }
+            }
+        }
+        __syncthreads();
+        if (wid == 0) {
+            const int idx = lane;
+            const int m = idx / TN;
+            const int j = idx - m * TN;
+            if (m < M && col0 + j < N) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) sum += s_red[w][m][j];
+                D[int64_t(col0 + j) * ldc + m] = sum;
+            }
+        }
+    } else {
+        // 5 <= M <= 64: stage K_TILE=512 floats x TN=4 cols into SMEM (8 KB),
+        // warp wid computes rows m = wid, wid+8, ... reusing s_x via LDS.128.
+        __shared__ alignas(16) float s_x[TN][K_TILE];
+        const int col_ld = tid >> 6;         // 0..3
+        const int kv_ld  = (tid & 63) << 2;  // 0..252 (float4)
+        const bool ld_ok = (col0 + col_ld < N);
+        const int rows_per_warp = MAX_M / 8;
+
+        for (int m_base = 0; m_base < M; m_base += MAX_M) {
+            float acc[rows_per_warp][TN];
+            #pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) acc[r][j] = 0.0f;
+            }
+
+            for (int k0 = 0; k0 < K; k0 += K_TILE) {
+                #pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int kl = s * 256 + kv_ld;
+                    const int k_ld = k0 + kl;
+                    const float4 xv = (ld_ok && k_ld < K)
+                        ? __ldg(reinterpret_cast<const float4 *>(X + int64_t(col0 + col_ld) * ldx + k_ld))
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    *reinterpret_cast<float4 *>(&s_x[col_ld][kl]) = xv;
+                }
+                __syncthreads();
+
+                const int k_end = min(K_TILE, K - k0);
+                // 32 lanes * 4 floats = 128 floats -> 4 unrolled steps per K_TILE=512.
+                #pragma unroll
+                for (int kk = 0; kk < K_TILE; kk += 128) {
+                    const int kl = kk + (lane << 2);
+                    if (kl < k_end) {
+                        const int k = k0 + kl;
+                        float4 sx[TN];
+                        #pragma unroll
+                        for (int j = 0; j < TN; ++j) {
+                            sx[j] = *reinterpret_cast<const float4 *>(&s_x[j][kl]);
+                        }
+                        #pragma unroll
+                        for (int r = 0; r < rows_per_warp; ++r) {
+                            const int m = m_base + wid + r * 8;
+                            if (m < M) {
+                                float2 f0, f1;
+                                wh_sm_load_w4<IS_BF16>(W, m, k, stride_w, f0, f1);
+                                #pragma unroll
+                                for (int j = 0; j < TN; ++j) {
+                                    acc[r][j] = fmaf(f0.x, sx[j].x, acc[r][j]);
+                                    acc[r][j] = fmaf(f0.y, sx[j].y, acc[r][j]);
+                                    acc[r][j] = fmaf(f1.x, sx[j].z, acc[r][j]);
+                                    acc[r][j] = fmaf(f1.y, sx[j].w, acc[r][j]);
+                                }
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            #pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                const int m = m_base + wid + r * 8;
+                if (m < M) {
+                    #pragma unroll
+                    for (int j = 0; j < TN; ++j) {
+                        const float v = warp_reduce_sum<32>(acc[r][j]);
+                        if (lane == 0 && col0 + j < N) {
+                            D[int64_t(col0 + j) * ldc + m] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W, X, D, M, N, K, stride_w, ldx, ldc);
+#endif
+}
+
 bool ggml_cuda_mul_mat_f16_regy_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (!nv_opt_q() || !nv_is_130(ggml_cuda_info().devices[ctx.device].cc)) return false;
-    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+    const bool is_bf16 = (src0->type == GGML_TYPE_BF16);
+    if ((src0->type != GGML_TYPE_F16 && !is_bf16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
-    if (ggml_prec_get_acc(dst) == GGML_PREC_F32) return false;
     const int K = (int) src0->ne[0], M = (int) src0->ne[1], N = (int) src1->ne[1];
-    if (M < 128 || M > 384 || N < 256 || N > 512 || K < 4096 || (K % 512) != 0) return false;
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     if (!ggml_cuda_is_aligned(src0, 16) || (src0->nb[1] % 16) != 0) return false;
+
+    static const bool opt_small_m = nv_env_enabled("NV_OPT_SMALL_M");
+    if (opt_small_m && M >= 1 && M <= 64 && N >= 32 && K >= 256 && (K % 4) == 0 &&
+            ggml_cuda_is_aligned(src1, 16) && (src1->nb[1] % 16) == 0) {
+        cudaStream_t stream = ctx.stream();
+        const int stride_w = (int) (src0->nb[1] / sizeof(uint16_t));
+        const int ldx = (int) (src1->nb[1] / sizeof(float));
+        const int ldc = (int) (dst->nb[1] / sizeof(float));
+        constexpr int TN = 4;
+        const int n_cta = (N + TN - 1) / TN;
+        if (M <= 4) {
+            if (is_bf16) {
+                small_m_gemm_wh_sm60<true, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    M, N, K, stride_w, ldx, ldc);
+            } else {
+                small_m_gemm_wh_sm60<false, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    M, N, K, stride_w, ldx, ldc);
+            }
+        } else {
+            if (is_bf16) {
+                small_m_gemm_wh_sm60<true, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
+                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    M, N, K, stride_w, ldx, ldc);
+            } else {
+                small_m_gemm_wh_sm60<false, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
+                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                    M, N, K, stride_w, ldx, ldc);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+
+    if (is_bf16) return false;
+    if (ggml_prec_get_acc(dst) == GGML_PREC_F32) return false;
+    if (M < 128 || M > 384 || N < 256 || N > 512 || K < 4096 || (K % 512) != 0) return false;
 
     cudaStream_t stream = ctx.stream();
     const int stride_w_h = (int) (src0->nb[1] / sizeof(half));
