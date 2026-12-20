@@ -419,8 +419,13 @@ bool ggml_cuda_mul_mat_fp8_nv(
                         stride_w, stride_y, stride_d, 1);
                 }
             };
+            static const bool opt_fp8_b56 = nv_env_enabled("NV_OPT_FP8_B56");
             if (ne11 <= 4) {
                 launch_shfl(std::integral_constant<int, 4>{});
+            } else if (opt_fp8_b56 && ne11 == 5) {
+                launch_shfl(std::integral_constant<int, 5>{});
+            } else if (opt_fp8_b56 && ne11 == 6) {
+                launch_shfl(std::integral_constant<int, 6>{});
             } else {
                 launch_shfl(std::integral_constant<int, 8>{});
             }

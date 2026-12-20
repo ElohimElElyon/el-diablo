@@ -850,7 +850,7 @@ static __global__ void fp4_gemm_smem_y_sm60(
 // and optional fire-and-forget RED.E.ADD.F32 Split-K.
 // ---------------------------------------------------------------------------
 template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false>
-__launch_bounds__(256, (BN <= 4) ? 4 : 2)
+__launch_bounds__(256, (BN <= 4 || (!HAS_GATE && BN <= 5)) ? 4 : 2)
 static __global__ void fp4_gemm_pair_h2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -864,7 +864,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         int M, int N, int K, int nb01, int ldc,
         ggml_glu_op glu_op, float glu_limit, int split_k = 1) {
 #if NV130
-    static_assert(!PACK_GLU || (8 * RPW == 16 && BN <= 4 && !SPLIT_K), "PACK_GLU requires 16 rows/CTA, BN <= 4, !SPLIT_K");
+    static_assert(!PACK_GLU || (8 * RPW == 16 && BN <= 8 && !SPLIT_K), "PACK_GLU requires 16 rows/CTA, BN <= 8, !SPLIT_K");
     constexpr bool SINGLE_SB    = (BN > 8);
     constexpr int BLOCK_THREADS = 256;
     constexpr int Y_ITERS       = SINGLE_SB
@@ -2679,7 +2679,8 @@ bool ggml_cuda_mul_mat_fp4(
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
     auto & glu_cache = s_fp4_glu_cache[ctx.device];
-    const bool use_glu_cache = !is_mxfp4 && ne11 <= 4 && ctx.curr_stream_no == 0 &&
+    static const bool opt_b58 = nv_env_enabled("NV_OPT_FP4_B58");
+    const bool use_glu_cache = !is_mxfp4 && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 &&
                                glu_cache.yq != nullptr &&
                                glu_cache.node == src1 && glu_cache.data == src1->data &&
                                (size_t) total_sub <= glu_cache.max_sub;
@@ -2839,7 +2840,7 @@ bool ggml_cuda_mul_mat_fp4(
                 CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
             }
             const dim3 grid_h2((unsigned int) h2_m_tiles, 1, (unsigned int) h2_split_k);
-            const bool pack_glu = has_gate && (h2_split_k == 1) && ne11 <= 4 && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
+            const bool pack_glu = has_gate && (h2_split_k == 1) && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
             uint4 * out_yq = nullptr;
             float * out_yd = nullptr;
             if (pack_glu) {
@@ -2867,7 +2868,10 @@ bool ggml_cuda_mul_mat_fp4(
                 if (pack_glu) {
                     if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
                     else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
-                    else                launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 5) launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 0>{}, std::true_type{}, std::false_type{});
+                    else if (ne11 == 6) launch_h2(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 0>{}, std::true_type{}, std::false_type{});
+                    else                launch_h2(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 0>{}, std::true_type{}, std::false_type{});
                 } else {
                     if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
                     else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
