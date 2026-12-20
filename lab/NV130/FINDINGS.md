@@ -536,6 +536,15 @@
       - `Muse-Glimmer NVFP4` (dense) `pp2048` `d=0`: **`483.48 t/s`** (`+2.04%` vs `473.81`); `d=32768`: **`360.89 t/s`** (keeps dense `+1.4%` win vs `FA_GEMM=0` `355.88`).
       - Greedy `--temp 0` (`76 ub=512` vs `77 ub=2048`): **767/767 char-exact match**.
 
+- **2026-12-20 -- `NV130` Final live `llama-server` verification (`bins/72_505f141` vs `bins/77_0ac02fb`) + Phase 4A/4B measurements:**
+  - Live `llama-server` (`Qwen4 UD-Q4_K_M`, 2xP100 PL 250W, `-sm tensor -fa 1 -ctk nvfp4 -ctv nvfp4 -c 98304 -np 1 --spec-type ngram-simple,draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0.2`, `temperature=0`, `n_predict=256`):
+    - **`~24k` (`26,317` tok)**: `72` (`ub=512`) `PP 1311.71 / TG 89.04` (`draft 157/235`, `29.0 ms/rnd`) -> **`77` (`ub=2048`) `PP 1518.53 (+15.77%) / TG 87.01`** (`draft 143/267`, **`26.0 ms/rnd`, `-10.3%`**).
+    - **`~70k` (`76,917` tok)**: `72` (`ub=512`) `PP 1211.25 / TG 90.62` (`draft 169/171`, `0.99`) -> **`77` (`ub=2048`) `PP 1465.17 (+20.96%) / TG 117.56 (+29.73%)`** (identical `169/171` draft acceptance!).
+  - Deferred / measured items:
+    - Phase 4A (`grammar + backend sampling`): `json-gbnf` disables `backend_sampling` (`common/sampling.cpp:430`), costing `54.99 ms / 128 tok` (`0.43 ms/tok`) vs `0.34 ms` without grammar. Left for dedicated follow-up to avoid `exp/ll-04` host-merge overhead.
+    - Phase 4B (`ctx_dft` graph reuse): `ctx_tgt` already reuses `61/63` graphs (97%). `ctx_dft` `pos 0` takes `1.41-1.42 ms` vs `pos 1` `1.16-1.28 ms` (constant `~0.25 ms` gap regardless of acceptance, `~1.1%` ceiling of `21.2 ms` round). Deferred.
+
+
 
 
 
