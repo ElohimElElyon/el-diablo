@@ -544,6 +544,18 @@
     - Phase 4A (`grammar + backend sampling`): `json-gbnf` disables `backend_sampling` (`common/sampling.cpp:430`), costing `54.99 ms / 128 tok` (`0.43 ms/tok`) vs `0.34 ms` without grammar. Left for dedicated follow-up to avoid `exp/ll-04` host-merge overhead.
     - Phase 4B (`ctx_dft` graph reuse): `ctx_tgt` already reuses `61/63` graphs (97%). `ctx_dft` `pos 0` takes `1.41-1.42 ms` vs `pos 1` `1.16-1.28 ms` (constant `~0.25 ms` gap regardless of acceptance, `~1.1%` ceiling of `21.2 ms` round). Deferred.
 
+- **2026-12-20 -- `NV130` Safe MTP cross-scheduler graph reuse (`78_df55362`):**
+  - `src/llama-context.cpp` + `ggml/src/ggml-backend-meta.cpp` (`NV_OPT_MTP_XREUSE`, default ON):
+    - Root cause (`prof_77_mtp2.sqlite` + `MTP` trace): on `2xP100`, `ctx_dft` has `nsplits=2`, so `can_cross_reuse` (`147e05a`) was `false` on both `catch-up` (`sched=0, nt=3, nout=0`) and `pos 0` (`sched=1, nt=1, nout=1`), forcing full rebuild + realloc every round (`~700-970 us` pure CPU gap vs `48-53 us` on reused `pos 1`). Earlier `exp/ll-03` crashed by 368 bytes due to `compute_headroom=16` in `ggml_backend_meta_buffer_type_alloc_buffer_n`.
+    - Fix: raise `compute_headroom` `16 -> 32` (host metadata only, 0 VRAM), allow `can_cross_reuse` when `sched_no_out != nullptr && NV_OPT_MTP_XREUSE`, and when rebuilding a scheduler while both slots are live, clear `gf_res_prev_active[sched_idx ^ 1]` so the 2-slot meta `stc_compute` ring never leaves a dangling slot.
+    - Stability (512 tok each, 0 crashes/asserts): `qwen4` backend-smpl (`111.50 t/s`, `20.99 ms/rnd`) + cpu-smpl (`108.10 t/s`, `21.00 ms/rnd`); `3.8-FN` backend-smpl (`74.90 t/s`) + cpu-smpl (`74.70 t/s`).
+    - Paired ABBAAB (`bins/77_0ac02fb` vs `bins/78_df55362`, 2xP100 PL 250W, **12/12 ON beats 12/12 OFF** on `ms/rnd`):
+      - `Qwen4` MTP2 `code` (`--backend-sampling`): `ms/rnd` **`21.64 -> 21.19 ms (-2.04%)`**, TG `104.30 -> 115.60 (+10.83%)`.
+      - `Qwen4` MTP2 `prose` (`--backend-sampling`): `ms/rnd` **`21.63 -> 21.16 ms (-2.17%)`**.
+      - `Qwen4` MTP2 `code` (CPU sampling): `ms/rnd` **`21.46 -> 21.09 ms (-1.71%)`**.
+      - `3.8-FN` MTP2 `code` (`--backend-sampling`): `ms/rnd` **`32.39 -> 32.08 ms (-0.96%)`**, TG **`70.90 -> 71.90 (+1.41%)`**.
+
+
 
 
 
