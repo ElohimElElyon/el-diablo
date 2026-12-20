@@ -1579,9 +1579,13 @@ struct ggml_backend_cuda_context {
     static constexpr int    Y_PACK_CACHE_SLOTS      = 2;
     static constexpr size_t Y_PACK_CACHE_SLOT_BYTES = 256 * 1024;
     enum y_pack_fmt : uint8_t {
-        Y_PACK_FMT_NONE    = 0,
-        Y_PACK_FMT_Y16     = 1,
-        Y_PACK_FMT_Q8_0_H2 = 2,
+        Y_PACK_FMT_NONE         = 0,
+        Y_PACK_FMT_Y16          = 1,
+        Y_PACK_FMT_Q8_0_H2      = 2,
+        Y_PACK_FMT_REGY_KC256   = 3,
+        Y_PACK_FMT_REGY_KC512   = 4,
+        Y_PACK_FMT_FP4_REGY_256 = 5,
+        Y_PACK_FMT_FP4_REGY_512 = 6,
     };
     struct y_pack_cache_slot {
         const void * src_data   = nullptr;

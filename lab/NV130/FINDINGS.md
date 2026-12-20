@@ -581,6 +581,24 @@
     - `DF2-NVFP4 n=6,7` (plateau/drop in `ml`, `n=3` wins end-to-end).
     - `DFlash2` tensor-split (skipped, low ROI): `common/speculative.cpp:3246` resets `-sm tensor` to `NONE` unless `-devd` overrides; only `899.5 MB` FFN+attn match `llama-model.cpp` split rules (`204.8 MB` `attn_conv_proj`+`ffn_conv_proj`+`fc` unsplit), and `src/models/dflash2.cpp:178` disables `NV_OPT_DF2_SHARD_TOPK` when `model.dev_output_is_meta()`. Ideal ceiling `~0.8-1.0 ms/rnd` minus 10 P2P ARs.
 
+- **Reg-Y N-gates, 2D non-SK grid & `y_pack_cache` (Task 01, 2026-12-20)**:
+  - Changes (`sm_60` isolated, `STACK:0 LOCAL:0` across 660 `nv130-fp4` + 1818 `nv130-q-hfma2` functions, `2883/2883` `MUL_MAT` PASS, `qwen4_q4km` greedy `OFF1-vs-OFF2 = 813/813`, `OFF1-vs-ON = 813/813`):
+    - `common.cuh`: added `Y_PACK_FMT_REGY_KC256/512` and `Y_PACK_FMT_FP4_REGY_256/512` tags.
+    - `nv130-fp4.cu` & `nv130-q-hfma2.cu`: wired `2 x 256 KiB` `y_pack_cache` (`NV_OPT_REGY_YPACKC`) for `Reg-Y` `(Yh, Yd)` via `q_regy_get_or_pack_y` (bit-exact `0.000` on `Q4_K`; `~1e-7` `atomicAdd` order noise on `NVFP4`/`Q8_0`, matching off-vs-off).
+    - Added `<bool STREAM_K, bool FUSE_GATE>` 2D `GROUP_M=8` grid + direct GLU fusion (zero `cudaMemsetAsync`, zero `atomicAdd`) to `q_dense_regy_all_sm60` and wired `use_sk_128 = (N <= 256) || (tiles_64x128 < 224)` across `q4k`, `q8_0`, `fp4`, and unified 9-quant dispatch behind `NV_OPT_REGY_MAX_N` (default `256`), plus `NV_OPT_REGY_MIN_N` / `NV_OPT_REGY_FORCE_CH` / `NV_OPT_REGY_SK_MIN_TILES`.
+    - Enabled `Reg-Y` by default for `Q8_0` gated (`M <= 6144, N = 16..64`) and `NVFP4` gated (`M <= 4096, N = 16..17`).
+  - Microbench (`M=4096, K=4096`, `CUDA0`, 250W):
+    - `N >= 512` (`512/1024/2048`, `mm` & `glu`): chunked cuBLAS FP16 beats `Reg-Y 2D` by `+9..+35%` across all 12 tested quant types (`NVFP4 13.08/14.18/15.06 TF` vs `10.15/11.05/12.02 TF`, `Q4_K 11.56/13.23/14.51` vs `10.56/10.40/11.37`). Default `NV_OPT_REGY_MAX_N` kept at `256`.
+    - `Q8_0` `glu` `N=16/32/64`: `Reg-Y` beats `SMEM-Y` by `+45.7% / +48.8% / +64.8%` at `M=4096` and `+3..+20%` at `M=6144` (`SMEM-Y` wins at `M=12288`).
+    - `NVFP4` `glu` `N=16`: `Reg-Y` beats `SMEM-Y` by `+35.8%` (`M=4096, K=4096`) and `+39.0%` (`M=4096, K=3584`).
+    - `y_pack_cache` `qkv` (`M=4096`, `ch=0`): `NVFP4 N=16 K=4096 +2.75%`, `N=32 K=3584 +3.21%`; `Q4_K +0.83..+1.00%`; `Q8_0 +1.51..+2.44%`. (`N=32, K=4096` is `263,168 B > 256 KiB` and cleanly falls back.)
+  - Paired ABBA `llama-bench` (`79_fd404ee` vs new, 2x P100 `-sm tensor -fa 1 -b 2048 -ub 2048 -r 3`):
+    - `Qwen4-35B-A3B UD-Q4_K_M`: **`pp16 320.12 -> 351.42 (+9.78%)`**, **`pp32 471.36 -> 501.25 (+6.34%)`**, **`pp64 653.14 -> 688.43 (+5.40%)`**, `pp128 929.05 -> 926.42 (-0.28%)`, `pp256 1235.34 -> 1234.38 (-0.08%)`, `pp512 1559.05 -> 1558.70 (-0.02%)`.
+    - `Muse-Glimmer-1.5-30B-NVFP4`: `pp16..512` all neutral (`-0.01..-0.19%`).
+  - Reverted/discarded after live ABBA:
+    - Lowering `NVFP4` `regy_max_n` to `128` regressed `Muse-Glimmer NVFP4 pp256` by `-2.02%` (`407.62 -> 399.38 t/s`, sharded `M` on `-sm tensor`). Restored to `256`.
+    - `NV_OPT_REGY_BAND` (routing `Q5_K/Q6_K/Q8_0/IQ4_XS` `N > 128` to cuBLAS) regressed `Qwen4 pp256` by `-35.56%` (`1234.82 -> 795.67 t/s`). Removed.
+
 
 
 

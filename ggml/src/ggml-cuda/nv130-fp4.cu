@@ -2447,9 +2447,33 @@ bool ggml_cuda_mul_mat_fp4(
     const float * w_scale_ptr = weight_scale ? (const float *) weight_scale->data : nullptr;
     const float * g_scale_ptr = (has_gate && gate_scale) ? (const float *) gate_scale->data : nullptr;
 
+    static const int64_t regy_max_n = []() {
+        const char * e = getenv("NV_OPT_REGY_MAX_N");
+        return (e && e[0]) ? std::max<int64_t>(0, atol(e)) : 256;
+    }();
+    static const int64_t regy_min_n = []() {
+        const char * e = getenv("NV_OPT_REGY_MIN_N");
+        return (e && e[0]) ? std::max<int64_t>(1, atol(e)) : 16;
+    }();
+    static const int regy_force_ch = []() {
+        const char * e = getenv("NV_OPT_REGY_FORCE_CH");
+        return (e && e[0]) ? atoi(e) : -1;
+    }();
+    static const int regy_sk_min_tiles = []() {
+        const char * e = getenv("NV_OPT_REGY_SK_MIN_TILES");
+        return (e && e[0]) ? std::max<int>(0, atoi(e)) : 224;
+    }();
+    static const bool regy_ypackc = nv_env_enabled("NV_OPT_YPACKC") && nv_env_enabled("NV_OPT_REGY_YPACKC");
+
     static thread_local int tl_force_fp4_path = -1;
+    if (tl_force_fp4_path == -1 && regy_force_ch >= 0 && allow_fp16_acc && !is_mxfp4 && (ne00 % 256 == 0)) {
+        tl_force_fp4_path = (regy_force_ch == 0) ? 0 : ((regy_force_ch == 1) ? 2 : 1);
+        const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
+        tl_force_fp4_path = -1;
+        return ok;
+    }
     if (tl_force_fp4_path == -1 && nv130_autotune::enabled() && allow_fp16_acc && !is_mxfp4 &&
-            ne11 >= 64 && ne11 <= 512 && (ne00 % 256 == 0) && ctx.cublas_handle() != nullptr) {
+            ne11 >= regy_min_n && ne11 <= std::max<int64_t>(512, regy_max_n) && (ne00 % 256 == 0) && ctx.cublas_handle() != nullptr) {
         const nv130_autotune::Key key{4, (int) src0->type, (int) ne01, (int) ne11, (int) ne00,
                                       (has_gate ? 1 : 0) | (x_padded ? 2 : 0)};
         const int def_ch = (ne11 > 256) ? 1 : ((ne11 >= 65) ? 0 : 2);
@@ -2459,6 +2483,7 @@ bool ggml_cuda_mul_mat_fp4(
             ggml_tensor dst_tmp = *dst;
             dst_tmp.data = scratch.get();
             best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
+                if (c == 0 && ne11 > regy_max_n) return false;
                 if (c == 2 && ne11 > 256) return false;
                 tl_force_fp4_path = c;
                 const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, &dst_tmp, weight_scale, gate, gate_scale, glu_op, glu_limit);
@@ -2472,8 +2497,8 @@ bool ggml_cuda_mul_mat_fp4(
         return ok;
     }
 
-    // Path 4 (N > 256, NVFP4): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
-    if (allow_fp16_acc && ((tl_force_fp4_path == 1) || (tl_force_fp4_path == -1 && ne11 > 256)) &&
+    // Path 4 (N > regy_max_n, NVFP4): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
+    if (allow_fp16_acc && ((tl_force_fp4_path == 1) || (tl_force_fp4_path == -1 && ne11 > regy_max_n)) &&
             ctx.cublas_handle() != nullptr && (ne00 % 2 == 0)) {
         const int M = (int) ne01;
         const int N = (int) ne11;
@@ -2604,9 +2629,11 @@ bool ggml_cuda_mul_mat_fp4(
         return true;
     }
 
-    // Path 3-NEW (N = 65..256, NVFP4): Exp/16-17 Reg-Y + .H0_H0/.H1_H1 + Stream-K 168
+    // Path 3-NEW (NVFP4): Exp/16-17 Reg-Y + .H0_H0/.H1_H1 + Stream-K / 2D data-parallel
+    const bool fp4_regy_glu_small = has_gate && ne01 <= 4096 && ne11 >= std::max<int64_t>(16, regy_min_n) && ne11 <= 17;
     if (allow_fp16_acc && !is_mxfp4 &&
-            ((tl_force_fp4_path == 0) || (tl_force_fp4_path == -1 && ne11 >= 65 && ne11 <= 256)) &&
+            ((tl_force_fp4_path == 0 && ne11 >= 16 && ne11 <= std::max<int64_t>(2048, regy_max_n)) ||
+             (tl_force_fp4_path == -1 && (fp4_regy_glu_small || (ne11 >= std::max<int64_t>(65, regy_min_n) && ne11 <= regy_max_n)))) &&
             (ne00 % 256 == 0)) {
         const int M = (int) ne01, N = (int) ne11, K = (int) ne00;
         const int lds = (int) (nb11 / sizeof(float));
@@ -2614,15 +2641,57 @@ bool ggml_cuda_mul_mat_fp4(
         const bool kc512 = (K % 512 == 0);
         const int n_chunks = kc512 ? (K / 512) : (K / 256);
         const bool use_sk_small = (N <= 64) && (((M + 63) / 64) < 168);
+        const int tiles_64x128 = ((M + 63) / 64) * ((N + 127) / 128);
+        const bool use_sk_128  = (N <= 256) || (tiles_64x128 < regy_sk_min_tiles);
 
-        ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool(), (size_t) N * K);
-        ggml_cuda_pool_alloc<float> yd_buf(ctx.pool(), (size_t) N * n_chunks);
-        if (kc512) {
-            fp4_pack_y_regy_sm60<512><<<(unsigned int) (N * n_chunks), 128, 0, stream>>>(
-                (const float *) src1->data, yh_buf.ptr, yd_buf.ptr, N, K, lds);
-        } else {
-            fp4_pack_y_regy_sm60<256><<<(unsigned int) (N * n_chunks), 128, 0, stream>>>(
-                (const float *) src1->data, yh_buf.ptr, yd_buf.ptr, N, K, lds);
+        const ggml_backend_cuda_context::y_pack_fmt yp_fmt = kc512
+            ? ggml_backend_cuda_context::Y_PACK_FMT_FP4_REGY_512
+            : ggml_backend_cuda_context::Y_PACK_FMT_FP4_REGY_256;
+        const size_t yh_bytes = (size_t) N * K * sizeof(half);
+        const size_t yd_bytes = (size_t) N * n_chunks * sizeof(float);
+        ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool());
+        ggml_cuda_pool_alloc<float> yd_buf(ctx.pool());
+        const half  * yh_ptr = nullptr;
+        const float * yd_ptr = nullptr;
+        bool need_pack = true;
+        if (regy_ypackc) {
+            const void   * c_yh  = nullptr;
+            const float2 * c_yds = nullptr;
+            if (ctx.y_pack_cache_find(src1->data, yp_fmt, K, N, N, nb11, 0, c_yh, c_yds)) {
+                yh_ptr    = reinterpret_cast<const half *>(c_yh);
+                yd_ptr    = reinterpret_cast<const float *>(c_yds);
+                need_pack = false;
+            } else {
+                int slot = -1;
+                void   * r_yh  = nullptr;
+                float2 * r_yds = nullptr;
+                if (ctx.y_pack_cache_reserve(src1, src1->data, yp_fmt, K, N, N, nb11, 0, yh_bytes, yd_bytes, slot, r_yh, r_yds)) {
+                    yh_ptr = reinterpret_cast<const half *>(r_yh);
+                    yd_ptr = reinterpret_cast<const float *>(r_yds);
+                }
+            }
+        }
+        if (need_pack) {
+            half  * p_yh = nullptr;
+            float * p_yd = nullptr;
+            if (yh_ptr != nullptr) {
+                p_yh = const_cast<half *>(yh_ptr);
+                p_yd = const_cast<float *>(yd_ptr);
+            } else {
+                yh_buf.alloc((size_t) N * K);
+                yd_buf.alloc((size_t) N * n_chunks);
+                p_yh   = yh_buf.ptr;
+                p_yd   = yd_buf.ptr;
+                yh_ptr = p_yh;
+                yd_ptr = p_yd;
+            }
+            if (kc512) {
+                fp4_pack_y_regy_sm60<512><<<(unsigned int) (N * n_chunks), 128, 0, stream>>>(
+                    (const float *) src1->data, p_yh, p_yd, N, K, lds);
+            } else {
+                fp4_pack_y_regy_sm60<256><<<(unsigned int) (N * n_chunks), 128, 0, stream>>>(
+                    (const float *) src1->data, p_yh, p_yd, N, K, lds);
+            }
         }
 
         auto launch_one = [&](const void * wp, const float * sp, float * dp, int out_ldc, const float * gtmp, bool fuse_g) {
@@ -2632,33 +2701,37 @@ bool ggml_cuda_mul_mat_fp4(
                 if (N <= 16) {
                     if (use_sk_small) {
                         CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t) N * out_ldc * sizeof(float), stream));
-                        fp4_gemm_regy_sm60<PAD, false, 64, 16, 64, 32, 0, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        fp4_gemm_regy_sm60<PAD, false, 64, 16, 64, 32, 0, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     } else {
                         dim3 g((unsigned int) ((M + 63) / 64), 1);
-                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 16, 64, 32, 0, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
-                        else        fp4_gemm_regy_sm60<PAD, false, 64, 16, 64, 32, 0, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 16, 64, 32, 0, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        else        fp4_gemm_regy_sm60<PAD, false, 64, 16, 64, 32, 0, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     }
                 } else if (N <= 32) {
                     if (use_sk_small) {
                         CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t) N * out_ldc * sizeof(float), stream));
-                        fp4_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        fp4_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     } else {
                         dim3 g((unsigned int) ((M + 63) / 64), 1);
-                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
-                        else        fp4_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        else        fp4_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     }
                 } else if (N <= 64) {
                     if (use_sk_small) {
                         CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t) N * out_ldc * sizeof(float), stream));
-                        fp4_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        fp4_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     } else {
                         dim3 g((unsigned int) ((M + 63) / 64), 1);
-                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
-                        else        fp4_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
+                        else        fp4_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 336, glu_op, glu_limit);
                     }
-                } else {
+                } else if (use_sk_128) {
                     CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t) N * out_ldc * sizeof(float), stream));
-                    fp4_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 168, glu_op, glu_limit);
+                    fp4_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 168, glu_op, glu_limit);
+                } else {
+                    dim3 g((unsigned int) ((M + 63) / 64), (unsigned int) ((N + 127) / 128));
+                    if (fuse_g) fp4_gemm_regy_sm60<PAD, true,  64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, gtmp, M, N, K, (int)nb01, out_ldc, 168, glu_op, glu_limit);
+                    else        fp4_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, sp, nullptr, M, N, K, (int)nb01, out_ldc, 168, glu_op, glu_limit);
                 }
             };
             if (x_padded) {
@@ -2673,7 +2746,7 @@ bool ggml_cuda_mul_mat_fp4(
         if (has_gate) {
             ggml_cuda_pool_alloc<float> gate_tmp(ctx.pool(), (size_t) M * N);
             launch_one(g_ptr, g_scale_ptr, gate_tmp.ptr, M, nullptr, false);
-            if (N <= 64 && !use_sk_small) {
+            if ((N <= 64 && !use_sk_small) || (N > 64 && !use_sk_128)) {
                 launch_one(w_ptr, w_scale_ptr, (float *) dst->data, ldc, gate_tmp.ptr, true);
             } else {
                 launch_one(w_ptr, w_scale_ptr, (float *) dst->data, ldc, nullptr, false);

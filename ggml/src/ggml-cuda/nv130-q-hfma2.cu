@@ -4737,43 +4737,134 @@ static __global__ void q4k_gemm_regy_sm60(
 #endif
 }
 
+static inline int nv_opt_regy_max_n() {
+    static const int v = []() {
+        const char * e = getenv("NV_OPT_REGY_MAX_N");
+        return (e && e[0]) ? std::max<int>(0, atoi(e)) : 256;
+    }();
+    return v;
+}
+static inline int nv_opt_regy_min_n() {
+    static const int v = []() {
+        const char * e = getenv("NV_OPT_REGY_MIN_N");
+        return (e && e[0]) ? std::max<int>(1, atoi(e)) : 16;
+    }();
+    return v;
+}
+static inline int nv_opt_regy_force_ch() {
+    static const int v = []() {
+        const char * e = getenv("NV_OPT_REGY_FORCE_CH");
+        return (e && e[0]) ? atoi(e) : -1;
+    }();
+    return v;
+}
+static inline int nv_opt_regy_sk_min_tiles() {
+    static const int v = []() {
+        const char * e = getenv("NV_OPT_REGY_SK_MIN_TILES");
+        return (e && e[0]) ? std::max<int>(0, atoi(e)) : 224;
+    }();
+    return v;
+}
+static inline bool nv_opt_regy_ypackc() {
+    static const bool v = nv_env_enabled("NV_OPT_YPACKC") && nv_env_enabled("NV_OPT_REGY_YPACKC");
+    return v;
+}
+
+static inline void q_regy_get_or_pack_y(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src1, int N, int K, int lds, bool kc512,
+        cudaStream_t stream,
+        ggml_cuda_pool_alloc<half>  & yh_buf,
+        ggml_cuda_pool_alloc<float> & yd_buf,
+        const half  * & yh_ptr,
+        const float * & yd_ptr) {
+    const int n_chunks = kc512 ? (K / 512) : (K / 256);
+    const ggml_backend_cuda_context::y_pack_fmt yp_fmt = kc512
+        ? ggml_backend_cuda_context::Y_PACK_FMT_REGY_KC512
+        : ggml_backend_cuda_context::Y_PACK_FMT_REGY_KC256;
+    const size_t yh_bytes = (size_t) N * K * sizeof(half);
+    const size_t yd_bytes = (size_t) N * n_chunks * sizeof(float);
+    yh_ptr = nullptr;
+    yd_ptr = nullptr;
+    bool need_pack = true;
+    if (nv_opt_regy_ypackc()) {
+        const void   * c_yh  = nullptr;
+        const float2 * c_yds = nullptr;
+        if (ctx.y_pack_cache_find(src1->data, yp_fmt, K, N, N, src1->nb[1], 0, c_yh, c_yds)) {
+            yh_ptr    = reinterpret_cast<const half *>(c_yh);
+            yd_ptr    = reinterpret_cast<const float *>(c_yds);
+            need_pack = false;
+        } else {
+            int slot = -1;
+            void   * r_yh  = nullptr;
+            float2 * r_yds = nullptr;
+            if (ctx.y_pack_cache_reserve(src1, src1->data, yp_fmt, K, N, N, src1->nb[1], 0, yh_bytes, yd_bytes, slot, r_yh, r_yds)) {
+                yh_ptr = reinterpret_cast<const half *>(r_yh);
+                yd_ptr = reinterpret_cast<const float *>(r_yds);
+            }
+        }
+    }
+    if (!need_pack) return;
+    half  * p_yh = nullptr;
+    float * p_yd = nullptr;
+    if (yh_ptr != nullptr) {
+        p_yh = const_cast<half *>(yh_ptr);
+        p_yd = const_cast<float *>(yd_ptr);
+    } else {
+        yh_buf.alloc((size_t) N * K);
+        yd_buf.alloc((size_t) N * n_chunks);
+        p_yh   = yh_buf.ptr;
+        p_yd   = yd_buf.ptr;
+        yh_ptr = p_yh;
+        yd_ptr = p_yd;
+    }
+    if (kc512) q4k_pack_y_regy_sm60<512><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, p_yh, p_yd, N, 1, K, lds, 0);
+    else       q4k_pack_y_regy_sm60<256><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, p_yh, p_yd, N, 1, K, lds, 0);
+}
+
 static bool q4k_try_dense_regy_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit,
         const void * w_ptr, const void * g_ptr) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
-    const int min_regy_n = nv130_autotune::enabled() ? 16 : 65;
-    if (N < min_regy_n || N > 256 || (K % 256) != 0) return false;
+    const int min_regy_n = (nv_opt_regy_force_ch() == 0) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    if (N < min_regy_n || N > nv_opt_regy_max_n() || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
     const int lds = (int) (src1->nb[1] / sizeof(float));
     const int ldc = (int) (dst->nb[1] / sizeof(float));
     const bool kc512 = (K % 512 == 0);
-    const int n_chunks = kc512 ? (K / 512) : (K / 256);
+    const int tiles_64x128 = ((M + 63) / 64) * ((N + 127) / 128);
+    const bool use_sk_128  = (N <= 256) || (tiles_64x128 < nv_opt_regy_sk_min_tiles());
 
-    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool(), (size_t) N * K);
-    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool(), (size_t) N * n_chunks);
-    if (kc512) q4k_pack_y_regy_sm60<512><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
-    else       q4k_pack_y_regy_sm60<256><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
+    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool());
+    const half  * yh_ptr = nullptr;
+    const float * yd_ptr = nullptr;
+    q_regy_get_or_pack_y(ctx, src1, N, K, lds, kc512, stream, yh_buf, yd_buf, yh_ptr, yd_ptr);
 
     auto launch_one = [&](const void * wp, float * dp, int out_ldc, const float * gtmp, bool fuse_g) {
         auto run_k = [&](auto kc_tag) {
             constexpr int KC = decltype(kc_tag)::value;
             if (N <= 16) {
                 dim3 g((unsigned int)((M + 63) / 64), 1);
-                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                else        q4k_gemm_regy_sm60<false, 64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                else        q4k_gemm_regy_sm60<false, 64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
             } else if (N <= 32) {
                 dim3 g((unsigned int)((M + 63) / 64), 1);
-                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                else        q4k_gemm_regy_sm60<false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                else        q4k_gemm_regy_sm60<false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
             } else if (N <= 64) {
                 dim3 g((unsigned int)((M + 63) / 64), 1);
-                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                else        q4k_gemm_regy_sm60<false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-            } else {
+                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                else        q4k_gemm_regy_sm60<false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+            } else if (use_sk_128) {
                 CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
-                q4k_gemm_regy_sm60<false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                q4k_gemm_regy_sm60<false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+            } else {
+                dim3 g((unsigned int)((M + 63) / 64), (unsigned int)((N + 127) / 128));
+                if (fuse_g) q4k_gemm_regy_sm60<true,  64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                else        q4k_gemm_regy_sm60<false, 64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
             }
         };
         if (kc512) run_k(std::integral_constant<int, 512>{});
@@ -4783,7 +4874,7 @@ static bool q4k_try_dense_regy_sm60(
     if (gate != nullptr) {
         ggml_cuda_pool_alloc<float> gate_tmp(ctx.pool(), (size_t) M * N);
         launch_one(g_ptr, gate_tmp.ptr, M, nullptr, false);
-        if (N <= 64) {
+        if (N <= 64 || !use_sk_128) {
             launch_one(w_ptr, (float *) dst->data, ldc, gate_tmp.ptr, true);
         } else {
             launch_one(w_ptr, (float *) dst->data, ldc, nullptr, false);
@@ -5028,20 +5119,23 @@ static bool q8_0_try_dense_regy_sm60(
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit,
         const void * w_ptr, const void * g_ptr, bool x_padded) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
-    const int min_regy_n = nv130_autotune::enabled() ? 16 : 65;
-    const int max_regy_n = (gate == nullptr && M <= 320 && K >= 2048) ? 512 : 256;
+    const bool q8_glu_small = (gate != nullptr && M <= 6144 && N >= nv_opt_regy_min_n() && N <= 64);
+    const int min_regy_n = (nv_opt_regy_force_ch() == 0 || q8_glu_small) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    const int max_regy_n = (gate == nullptr && M <= 320 && K >= 2048) ? std::max<int>(512, nv_opt_regy_max_n()) : nv_opt_regy_max_n();
     if (N < min_regy_n || N > max_regy_n || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
     const int lds = (int) (src1->nb[1] / sizeof(float));
     const int ldc = (int) (dst->nb[1] / sizeof(float));
     const bool kc512 = (K % 512 == 0);
-    const int n_chunks = kc512 ? (K / 512) : (K / 256);
     const bool use_sk_small = (N <= 64) && (((M + 63) / 64) < 168);
+    const int tiles_64x128 = ((M + 63) / 64) * ((N + 127) / 128);
+    const bool use_sk_128  = (N <= 256) || (tiles_64x128 < nv_opt_regy_sk_min_tiles());
 
-    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool(), (size_t) N * K);
-    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool(), (size_t) N * n_chunks);
-    if (kc512) q4k_pack_y_regy_sm60<512><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
-    else       q4k_pack_y_regy_sm60<256><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
+    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool());
+    const half  * yh_ptr = nullptr;
+    const float * yd_ptr = nullptr;
+    q_regy_get_or_pack_y(ctx, src1, N, K, lds, kc512, stream, yh_buf, yd_buf, yh_ptr, yd_ptr);
 
     auto launch_one = [&](const void * wp, float * dp, int out_ldc, const float * gtmp, bool fuse_g) {
         auto run_k = [&](auto pad_tag, auto kc_tag) {
@@ -5050,33 +5144,37 @@ static bool q8_0_try_dense_regy_sm60(
             if (N <= 16) {
                 if (use_sk_small) {
                     CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
-                    q8_0_gemm_regy_sm60<PAD, false, 64, 16, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    q8_0_gemm_regy_sm60<PAD, false, 64, 16, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 } else {
                     dim3 g((unsigned int)((M + 63) / 64), 1);
-                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 16, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 }
             } else if (N <= 32) {
                 if (use_sk_small) {
                     CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
-                    q8_0_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    q8_0_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 } else {
                     dim3 g((unsigned int)((M + 63) / 64), 1);
-                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 32, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 }
             } else if (N <= 64) {
                 if (use_sk_small) {
                     CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
-                    q8_0_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    q8_0_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, true, 6><<<336, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 } else {
                     dim3 g((unsigned int)((M + 63) / 64), 1);
-                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
-                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
+                    else        q8_0_gemm_regy_sm60<PAD, false, 64, 64, 64, 16, 1, KC, false, 6><<<g, 64, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 336, glu_op, glu_limit);
                 }
-            } else {
+            } else if (use_sk_128) {
                 CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
-                q8_0_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                q8_0_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, true, 3><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+            } else {
+                dim3 g((unsigned int)((M + 63) / 64), (unsigned int)((N + 127) / 128));
+                if (fuse_g) q8_0_gemm_regy_sm60<PAD, true,  64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                else        q8_0_gemm_regy_sm60<PAD, false, 64, 128, 128, 16, 1, KC, false, 3><<<g, 128, 0, stream>>>((const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
             }
         };
         if (x_padded) {
@@ -5091,7 +5189,7 @@ static bool q8_0_try_dense_regy_sm60(
     if (gate != nullptr) {
         ggml_cuda_pool_alloc<float> gate_tmp(ctx.pool(), (size_t) M * N);
         launch_one(g_ptr, gate_tmp.ptr, M, nullptr, false);
-        if (N <= 64 && !use_sk_small) {
+        if ((N <= 64 && !use_sk_small) || (N > 64 && !use_sk_128)) {
             launch_one(w_ptr, (float *) dst->data, ldc, gate_tmp.ptr, true);
         } else {
             launch_one(w_ptr, (float *) dst->data, ldc, nullptr, false);
@@ -5185,9 +5283,9 @@ bool ggml_cuda_mul_mat_q_hfma2(
     const int64_t default_min_n = q4_small_n ? 1 : nv_thresh::q_hfma2_min_batch;
     const bool q8_thin_m = (src0->type == GGML_TYPE_Q8_0 && gate == nullptr && ne01 <= 320 && ne00 >= 2048 && (ne00 % 256) == 0);
     const int64_t default_max_n = q8_thin_m
-        ? 512
+        ? std::max<int64_t>(512, nv_opt_regy_max_n())
         : (((ne00 % 256) == 0)
-            ? 256
+            ? nv_opt_regy_max_n()
             : ((src0->type == GGML_TYPE_Q6_K) ? nv_thresh::q_hfma2_q6k_max : nv_thresh::q_hfma2_max_batch));
     const bool tiled_only = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL ||
                              src0->type == GGML_TYPE_IQ2_S  || src0->type == GGML_TYPE_IQ3_XXS ||
@@ -5266,10 +5364,19 @@ bool ggml_cuda_mul_mat_q_hfma2(
         }
     };
 
-    if (nv130_autotune::enabled() && ne11 >= 16 && ne11 <= 256 && (ne00 % 256) == 0) {
+    const int force_ch = nv_opt_regy_force_ch();
+    if (force_ch == 2) {
+        return false;
+    }
+    if (force_ch == 0 || force_ch == 1) {
+        return run_dense_choice(force_ch, dst);
+    }
+
+    if (nv130_autotune::enabled() && ne11 >= 16 && ne11 <= nv_opt_regy_max_n() && (ne00 % 256) == 0) {
         const nv130_autotune::Key key{1, (int) src0->type, (int) ne01, (int) ne11, (int) ne00,
                                       (has_gate ? 1 : 0) | (x_padded ? 2 : 0)};
-        const int def_ch = (ne11 >= 65) ? 0 : 1;
+        const bool q8_glu_win = (src0->type == GGML_TYPE_Q8_0 && has_gate && ne01 <= 6144 && ne11 >= nv_opt_regy_min_n() && ne11 <= 64);
+        const int def_ch = (ne11 >= 65 || q8_glu_win) ? 0 : 1;
         int best_ch = def_ch;
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
             ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
@@ -6010,14 +6117,16 @@ struct q_regy_sw_row_sm60 {
 // Exp/17 sm_60 Unified Dense Reg-Y + .H0_H0/.H1_H1 (0 PRMT) + Stream-K (N=65..256)
 // Covers all remaining 9 quant formats: Q4_0, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_S, Q2_0
 // ---------------------------------------------------------------------------
-template <ggml_type TYPE, bool X_PADDED, int K_CHUNK>
+template <ggml_type TYPE, bool X_PADDED, int K_CHUNK, bool STREAM_K, bool FUSE_GATE>
 __launch_bounds__(128, (TYPE == GGML_TYPE_Q5_K) ? 2 : 3)
 static __global__ void q_dense_regy_all_sm60(
         const uint8_t * __restrict__ W,
         const half    * __restrict__ Yh,
         const float   * __restrict__ Yd,
         float         * __restrict__ D,
-        int M, int N, int K, int nb01, int ldc, int n_ctas) {
+        const float   * __restrict__ gate_tmp,
+        int M, int N, int K, int nb01, int ldc, int n_ctas,
+        ggml_glu_op glu_op, float glu_limit) {
 #if NV130
     constexpr int BM = 64, BN = 128, THR = 128, BK = 32;
     constexpr int TPC = K_CHUNK / BK;
@@ -6054,15 +6163,27 @@ static __global__ void q_dense_regy_all_sm60(
     const int tiles_m = (M + BM - 1) / BM, tiles_n = (N + BN - 1) / BN;
     const int n_chunks = K / K_CHUNK, n_sb = K >> 8;
     const int total_work = tiles_m * tiles_n * n_chunks;
-    const int w_start = (total_work * (int)blockIdx.x) / n_ctas;
-    const int w_end   = (total_work * ((int)blockIdx.x + 1)) / n_ctas;
+    int w_start, w_end;
+    if constexpr (STREAM_K) {
+        w_start = (int)(((int64_t)total_work * (int)blockIdx.x) / n_ctas);
+        w_end   = (int)(((int64_t)total_work * ((int)blockIdx.x + 1)) / n_ctas);
+    } else {
+        constexpr int GROUP_M = 8;
+        const int linear = blockIdx.y * gridDim.x + blockIdx.x;
+        const int num_in_grp = GROUP_M * gridDim.y;
+        const int grp_id = linear / num_in_grp, first_m = grp_id * GROUP_M;
+        const int grp_sz = min((int)gridDim.x - first_m, GROUP_M), rem = linear % num_in_grp;
+        const int tile_id = (rem / grp_sz) * tiles_m + (first_m + (rem % grp_sz));
+        w_start = tile_id * n_chunks;
+        w_end   = w_start + n_chunks;
+    }
 
     int cur_w = w_start;
     while (cur_w < w_end) {
         const int tile_id  = cur_w / n_chunks;
         const int kc_start = cur_w - tile_id * n_chunks;
         const int kc_end   = min(w_end, (tile_id + 1) * n_chunks) - tile_id * n_chunks;
-        const bool is_full = (kc_start == 0 && kc_end == n_chunks);
+        const bool is_full = (!STREAM_K) || (kc_start == 0 && kc_end == n_chunks);
         const int blk_m = (tile_id % tiles_m) * BM, blk_n = (tile_id / tiles_m) * BN;
 
         const bool w_valid = (blk_m + w_r < M);
@@ -6155,7 +6276,10 @@ static __global__ void q_dense_regy_all_sm60(
                 for (int i = 0; i < 8; ++i) {
                     const int row = blk_m + tm_base + i;
                     if (row < M) {
-                        const float val = f_acc[i][j];
+                        float val = f_acc[i][j];
+                        if constexpr (FUSE_GATE) {
+                            val = q_hfma2_apply_glu(val, gate_tmp[int64_t(col) * M + row], glu_op, glu_limit);
+                        }
                         if (is_full) D[int64_t(col) * ldc + row] = val;
                         else atomicAdd(&D[int64_t(col) * ldc + row], val);
                     }
@@ -6163,9 +6287,12 @@ static __global__ void q_dense_regy_all_sm60(
             }
         }
         cur_w = (tile_id + 1) * n_chunks;
+        if constexpr (STREAM_K) {
+            if (cur_w < w_end) __syncthreads();
+        }
     }
 #else
-    GGML_UNUSED_VARS(W, Yh, Yd, D, M, N, K, nb01, ldc, n_ctas);
+    GGML_UNUSED_VARS(W, Yh, Yd, D, gate_tmp, M, N, K, nb01, ldc, n_ctas, glu_op, glu_limit);
 #endif
 }
 
@@ -6176,40 +6303,63 @@ static bool q_try_dense_regy_all_sm60(
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit,
         const void * w_ptr, const void * g_ptr, bool x_padded) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
-    const int min_regy_n = nv130_autotune::enabled() ? 16 : 65;
-    if (N < min_regy_n || N > 256 || (K % 256) != 0) return false;
+    const int min_regy_n = (nv_opt_regy_force_ch() == 0) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    if (N < min_regy_n || N > nv_opt_regy_max_n() || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
     const int lds = (int) (src1->nb[1] / sizeof(float));
     const int ldc = (int) (dst->nb[1] / sizeof(float));
     const bool kc512 = (K % 512 == 0);
-    const int n_chunks = kc512 ? (K / 512) : (K / 256);
+    const int tiles_64x128 = ((M + 63) / 64) * ((N + 127) / 128);
+    const bool use_sk_128  = (N <= 256) || (tiles_64x128 < nv_opt_regy_sk_min_tiles());
 
-    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool(), (size_t) N * K);
-    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool(), (size_t) N * n_chunks);
-    if (kc512) q4k_pack_y_regy_sm60<512><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
-    else       q4k_pack_y_regy_sm60<256><<<(unsigned int)(N * n_chunks), 128, 0, stream>>>((const float *)src1->data, yh_buf.ptr, yd_buf.ptr, N, 1, K, lds, 0);
+    ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float> yd_buf(ctx.pool());
+    const half  * yh_ptr = nullptr;
+    const float * yd_ptr = nullptr;
+    q_regy_get_or_pack_y(ctx, src1, N, K, lds, kc512, stream, yh_buf, yd_buf, yh_ptr, yd_ptr);
 
-    auto launch_one = [&](const void * wp, float * dp, int out_ldc) {
-        CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
+    auto launch_one = [&](const void * wp, float * dp, int out_ldc, const float * gtmp, bool fuse_g) {
+        auto run_k = [&](auto pad_tag, auto kc_tag) {
+            constexpr bool PAD = CAN_PAD && decltype(pad_tag)::value;
+            constexpr int  KC  = decltype(kc_tag)::value;
+            if (use_sk_128) {
+                CUDA_CHECK(cudaMemsetAsync(dp, 0, (size_t)N * out_ldc * sizeof(float), stream));
+                q_dense_regy_all_sm60<TYPE, PAD, KC, true, false><<<168, 128, 0, stream>>>(
+                    (const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+            } else {
+                dim3 g((unsigned int)((M + 63) / 64), (unsigned int)((N + 127) / 128));
+                if (fuse_g) {
+                    q_dense_regy_all_sm60<TYPE, PAD, KC, false, true><<<g, 128, 0, stream>>>(
+                        (const uint8_t *)wp, yh_ptr, yd_ptr, dp, gtmp, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                } else {
+                    q_dense_regy_all_sm60<TYPE, PAD, KC, false, false><<<g, 128, 0, stream>>>(
+                        (const uint8_t *)wp, yh_ptr, yd_ptr, dp, nullptr, M, N, K, (int)src0->nb[1], out_ldc, 168, glu_op, glu_limit);
+                }
+            }
+        };
         if constexpr (CAN_PAD) {
             if (x_padded) {
-                if (kc512) q_dense_regy_all_sm60<TYPE, true,  512><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, M, N, K, (int)src0->nb[1], out_ldc, 168);
-                else       q_dense_regy_all_sm60<TYPE, true,  256><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, M, N, K, (int)src0->nb[1], out_ldc, 168);
+                if (kc512) run_k(std::true_type{},  std::integral_constant<int, 512>{});
+                else       run_k(std::true_type{},  std::integral_constant<int, 256>{});
                 return;
             }
         }
-        if (kc512) q_dense_regy_all_sm60<TYPE, false, 512><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, M, N, K, (int)src0->nb[1], out_ldc, 168);
-        else       q_dense_regy_all_sm60<TYPE, false, 256><<<168, 128, 0, stream>>>((const uint8_t *)wp, yh_buf.ptr, yd_buf.ptr, dp, M, N, K, (int)src0->nb[1], out_ldc, 168);
+        if (kc512) run_k(std::false_type{}, std::integral_constant<int, 512>{});
+        else       run_k(std::false_type{}, std::integral_constant<int, 256>{});
     };
 
     if (gate != nullptr) {
         ggml_cuda_pool_alloc<float> gate_tmp(ctx.pool(), (size_t) M * N);
-        launch_one(g_ptr, gate_tmp.ptr, M);
-        launch_one(w_ptr, (float *) dst->data, ldc);
-        q4k_f32_glu_inplace_sm60<<<(unsigned int)((M * N + 255) / 256), 256, 0, stream>>>(
-            gate_tmp.ptr, (float *) dst->data, M, N, ldc, glu_op, glu_limit);
+        launch_one(g_ptr, gate_tmp.ptr, M, nullptr, false);
+        if (!use_sk_128) {
+            launch_one(w_ptr, (float *) dst->data, ldc, gate_tmp.ptr, true);
+        } else {
+            launch_one(w_ptr, (float *) dst->data, ldc, nullptr, false);
+            q4k_f32_glu_inplace_sm60<<<(unsigned int)((M * N + 255) / 256), 256, 0, stream>>>(
+                gate_tmp.ptr, (float *) dst->data, M, N, ldc, glu_op, glu_limit);
+        }
     } else {
-        launch_one(w_ptr, (float *) dst->data, ldc);
+        launch_one(w_ptr, (float *) dst->data, ldc, nullptr, false);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
