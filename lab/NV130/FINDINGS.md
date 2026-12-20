@@ -853,6 +853,15 @@
     - **`Qwen4 UD-Q4_K_XL` (`mtp_n2`)**: `ms/rnd` improved (`code 21.65->20.19 ms`, `prose 21.29->20.38 ms`), **but** `tg` regressed at `n=384` (`code 117.8->108.1` at `ps=0.55`, `prose 99.1->90.5`) because `N=2->N=3` is too cheap on `Qwen4` to offset dropped draft length (single `n=128` run hit `113.0->114.8, acc 0.760->0.865`). Hence default `0.0`.
     - **`Qwen3.8-27B NVFP4-QAD` (`mtp_n3`)**: code `89.6 -> 90.6 (+1.1% at ps=0.45)`, prose `69.2 -> 70.9 (+2.5% at ps=0.65, ms/rnd 38.01->35.97)`.
 
+- **Lossless `backend_sampling` with `--reasoning-budget` (`bins/99_2446f5e`, 2026-12-20, KEPT)**:
+  - Root cause: `common/sampling.cpp:436` forced `params.backend_sampling = false` whenever `rbudget != nullptr` (even for `--reasoning-budget 0` passthrough), causing `ctx_tgt` to copy full sharded vocab logits D2H (`1.49 MB` x `36` + `993 KB` x `20` = `11.14 ms / 28 rnd` on `Flash-Next mtp_n2`).
+  - Fix (`common/reasoning-budget.{h,cpp}`, `common/sampling.cpp`, `NV_OPT_RBUDGET_BACKEND` default ON): added `common_reasoning_budget_get_forced_token`; when `rbudget` is in `REASONING_BUDGET_FORCING`, `common_sampler_sample` returns the forced token directly before backend/CPU `top_k` sampling (fixes `</think>` falling outside GPU `top_k(40)` and leaking `[Start thinking]`).
+  - Verification: `test-reasoning-budget` **`12/12 OK`**, `test-sampling` **`OK`**, **`think=(0,0)` on 36/36 runs**; `nsys` (`scratch/nsys_fn_rbudget_on.sqlite`) confirmed **`1.49 MB` and `993 KB` D2H copies dropped to `0`**, replaced by `80 B` (`0.43 ms`) — **`18,624x` less D2H per verify round**.
+  - Paired ABBA (`coding -n 384`, `2xP100 250W -sm tensor`, `--reasoning-budget 0 --backend-sampling`, `NV_OPT_RBUDGET_BACKEND=0` vs `1`):
+    - **`Qwen4 UD-Q4_K_XL`**: `none` **`80.1 -> 82.1 t/s (+2.50%, 12.48 -> 12.18 ms/r, -0.30 ms/r)`** (`pp 234.3->245.2 +4.65%`), `mtp_n2` `110.5 -> 113.8 t/s (+2.99%, 21.00->21.18 ms/r)`, `dflash2_n3` **`25.24 -> 24.62 ms/r (-0.62 ms/r, -2.45%)`**.
+    - **`Flash-Next Q4_K_M`**: `none` `48.2 -> 48.1 (+0.04 ms/r)`, `mtp_n2` **`74.0 -> 75.0 t/s (+1.35%, 32.57 -> 32.40 ms/r, -0.17 ms/r)`**, `dflash2_n3` **`37.72 -> 37.16 ms/r (-0.57 ms/r, -1.50%)`**.
+    - **`Qwen3.8-27B NVFP4-QAD`**: `none` **`43.0 -> 43.5 t/s (+1.16%, 23.26 -> 22.99 ms/r, -0.27 ms/r)`**, `mtp_n3` **`87.8 -> 90.8 t/s (+3.42%, 38.15 -> 37.78 ms/r, -0.38 ms/r)`**, `dflash2_n3` **`38.32 -> 37.89 ms/r (-0.43 ms/r, -1.12%)`**.
+
 
 
 
