@@ -844,6 +844,15 @@
   - `nsys` `Flash-Next pp4` (`282` calls across 6 passes): `IQ2_S` **`149.2 -> 114.0 us (+30.9%, 17.90 -> 13.68 ms)`**, `IQ3_XXS` **`138.6 -> 115.4 us (+20.1%, 14.14 -> 11.77 ms)`**, `IQ3_S` **`149.4 -> 123.2 us (+21.3%, 8.96 -> 7.39 ms)`**; total IQ MoE **`41.00 -> 32.84 ms (-8.16 ms, +24.8%)`**.
   - Paired ABBA `Flash-Next` (`llama-bench`, 250W, `NV_OPT_IQ_GLU_SP2=0` vs `1`): **`pp1 46.78->48.02 (+2.64%)`**, **`pp2 81.84->84.43 (+3.16%)`**, **`pp3 112.57->113.46 (+0.79%)`**, **`pp4 131.24->131.96 (+0.55%)`**, **`pp5 128.95->130.83 (+1.46%)`**, **`pp6 137.56->138.43 (+0.63%)`**, **`pp8 138.12->139.66 (+1.12%)`**, `tg64 50.62->50.55 (-0.13%)`. Coding (`-n 384`): `mtp_n2` `73.4->74.0 (+0.82%)`, `dflash2_n3` `77.0->77.9 (+1.17%)`.
 
+- **`MTP` Fast Argmax Audit + Opt-in Step-0 Logit-Margin Early-Stop (`bins/98_35188f0`, 2026-12-20)**:
+  - Audited `ctx_dft` D2H in `nsys` (`scratch/nsys_fn_mtp_d2h.sqlite`, `Flash-Next mtp_n2`): `backend_sampling=1` is already default ON (`llama_sampler_init_top_k(10)` -> **`40 B` D2H**, `188` transfers = `0.27 ms` total during decode; zero full-vocab D2H on `ctx_dft`).
+  - **New finding on `ctx_tgt`**: `--reasoning-budget 0` disables `backend_sampling` at `common/sampling.cpp:436`, causing `ctx_tgt` to copy full sharded logits D2H on every verify round (**`1.49 MB` x `36` = `8.12 ms` + `993 KB` x `20` = `3.02 ms` = `11.14 ms / 28 rnd = 0.40 ms/rnd`**). Also `llama_sampler_meta_supported` (`src/llama-sampler.cpp:783`) only accepts `top-k` prefix (not standalone `greedy`).
+  - Implemented opt-in `NV_OPT_MTP_ADAPT=<0..1>` (default **`0.0`**, `common/speculative.cpp`): stops greedy `draft-mtp` after step 0 (`result.size()==1`, verify batch `N=2`) when top-1 softmax over top-10 logits `< p_stop`. Confirmed `NV_OPT_VERIFY_2BUCKET` stays active (`ctx_tgt` is `LLAMA_CONTEXT_TYPE_DEFAULT`, `graphs reused = 46/49 = 94%` on `Qwen4 ps=0.55`).
+  - Sweep (`-n 384`, 250W `-sm tensor`):
+    - **`Flash-Next Q4_K_M` (`mtp_n2`)**: prose **`56.9 -> 60.8 t/s (+6.9% at ps=0.55, acc 0.412->0.556, ms/rnd 31.99->31.09; ps=0.45: 60.7 +6.7%)`**; coding `72.7 -> 72.9` (`ms/rnd 32.60 -> 30.86 -5.3%` at `ps=0.75`).
+    - **`Qwen4 UD-Q4_K_XL` (`mtp_n2`)**: `ms/rnd` improved (`code 21.65->20.19 ms`, `prose 21.29->20.38 ms`), **but** `tg` regressed at `n=384` (`code 117.8->108.1` at `ps=0.55`, `prose 99.1->90.5`) because `N=2->N=3` is too cheap on `Qwen4` to offset dropped draft length (single `n=128` run hit `113.0->114.8, acc 0.760->0.865`). Hence default `0.0`.
+    - **`Qwen3.8-27B NVFP4-QAD` (`mtp_n3`)**: code `89.6 -> 90.6 (+1.1% at ps=0.45)`, prose `69.2 -> 70.9 (+2.5% at ps=0.65, ms/rnd 38.01->35.97)`.
+
 
 
 
