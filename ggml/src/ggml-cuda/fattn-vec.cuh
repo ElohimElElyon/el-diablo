@@ -621,7 +621,7 @@ static __device__ __forceinline__ void vec_dot_fattn_vec_KQ_q8_0_multi(
 }
 
 // Fast FP16 HFMA2 vector FA kernel for non-TC fast-FP16 GPUs (NV130 sm_60, NV168 sm_75).
-template<int D, int ncols1, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1>
+template<int D, int ncols1, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, int ncols2 = 1, bool use_regkq = false>
 __launch_bounds__(
     ggml_cuda_fattn_vec_get_nthreads_device(),
     ((type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3) || type_V == GGML_TYPE_NVFP4) ? 2 : 1)
@@ -1081,6 +1081,18 @@ static __global__ void flash_attn_ext_vec_hfma2(
             }
         }
 
+#if NV130
+        constexpr bool active_regkq     = use_regkq;
+        constexpr bool active_regkq_h2  = active_regkq && fp16_vec_acc;
+        constexpr bool active_regkq_f32 = active_regkq && !fp16_vec_acc;
+#else
+        constexpr bool active_regkq     = false;
+        constexpr bool active_regkq_h2  = false;
+        constexpr bool active_regkq_f32 = false;
+#endif
+        half2 KQ_p_h2[active_regkq_h2 ? ((ncols + 1) / 2) : 1];
+        float KQ_p_f32[active_regkq_f32 ? ncols : 1];
+
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
 #pragma unroll
@@ -1096,7 +1108,17 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 KQ_reg[j] = expf(KQ_reg[j] - KQ_max[j]);
             }
             KQ_sum[j] = KQ_sum[j]*KQ_max_scale + KQ_reg[j];
-            KQ[j*nthreads + tid] = KQ_reg[j];
+            if constexpr (active_regkq_h2) {
+                if ((j & 1) == 0) {
+                    KQ_p_h2[j / 2] = __halves2half2(__float2half(KQ_reg[j]), __float2half(0.0f));
+                } else {
+                    KQ_p_h2[j / 2] = __halves2half2(__low2half(KQ_p_h2[j / 2]), __float2half(KQ_reg[j]));
+                }
+            } else if constexpr (active_regkq_f32) {
+                KQ_p_f32[j] = KQ_reg[j];
+            } else {
+                KQ[j*nthreads + tid] = KQ_reg[j];
+            }
 
             if constexpr (fp16_vec_acc) {
                 const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
@@ -1113,12 +1135,42 @@ static __global__ void flash_attn_ext_vec_hfma2(
             }
         }
 
-        ggml_cuda_syncwarp();
+        if constexpr (!active_regkq) {
+            ggml_cuda_syncwarp();
+        }
 
         const char * V_cur = V_thr;
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter, V_cur += V_cols_per_iter*nb21_u32) {
             const int k_in_warp = k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+            half2 KQ_k_reg_h2[active_regkq_h2 ? ncols : 1];
+            float KQ_k_reg_f32[active_regkq_f32 ? ncols : 1];
+            // Perform warp-wide SHFL unconditionally before masked continue so all 32 lanes stay convergent.
+            if constexpr (active_regkq_h2) {
+#pragma unroll
+                for (int jp = 0; jp < ncols / 2; ++jp) {
+                    uint32_t bits;
+                    memcpy(&bits, &KQ_p_h2[jp], sizeof(bits));
+                    bits = ggml_cuda_shfl(bits, k_in_warp, WARP_SIZE);
+                    half2 pp;
+                    memcpy(&pp, &bits, sizeof(pp));
+                    KQ_k_reg_h2[2*jp + 0] = __low2half2(pp);
+                    KQ_k_reg_h2[2*jp + 1] = __high2half2(pp);
+                }
+                if constexpr ((ncols & 1) != 0) {
+                    uint32_t bits;
+                    memcpy(&bits, &KQ_p_h2[ncols / 2], sizeof(bits));
+                    bits = ggml_cuda_shfl(bits, k_in_warp, WARP_SIZE);
+                    half2 pp;
+                    memcpy(&pp, &bits, sizeof(pp));
+                    KQ_k_reg_h2[ncols - 1] = __low2half2(pp);
+                }
+            } else if constexpr (active_regkq_f32) {
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    KQ_k_reg_f32[j] = ggml_cuda_shfl(KQ_p_f32[j], k_in_warp, WARP_SIZE);
+                }
+            }
             if (mask && ((warp_active >> k_in_warp) & 1u) == 0u) {
                 continue;
             }
@@ -1128,7 +1180,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 half2 KQ_k[ncols];
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
-                    KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
+                    if constexpr (active_regkq_h2) {
+                        KQ_k[j] = KQ_k_reg_h2[j];
+                    } else {
+                        KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
+                    }
                 }
                 if constexpr (fast_f8_kv) {
 #pragma unroll
@@ -1199,7 +1255,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 float KQ_k[ncols];
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
-                    KQ_k[j] = KQ[j*nthreads + k];
+                    if constexpr (active_regkq_f32) {
+                        KQ_k[j] = KQ_k_reg_f32[j];
+                    } else {
+                        KQ_k[j] = KQ[j*nthreads + k];
+                    }
                 }
                 if constexpr (fast_fp4_v) {
 #pragma unroll
@@ -1447,7 +1507,9 @@ void ggml_cuda_flash_attn_ext_vec_case_impl_hfma2(ggml_backend_cuda_context & ct
 
     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
     const int nwarps   = nthreads / WARP_SIZE;
-    fattn_kernel_t fattn_kernel = flash_attn_ext_vec_hfma2<D, cols_per_block, type_K, type_V, use_logit_softcap, ncols2>;
+    fattn_kernel_t fattn_kernel = (nv_is_130(cc) && nv_opt_fa_regkq())
+        ? flash_attn_ext_vec_hfma2<D, cols_per_block, type_K, type_V, use_logit_softcap, ncols2, true>
+        : flash_attn_ext_vec_hfma2<D, cols_per_block, type_K, type_V, use_logit_softcap, ncols2, false>;
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;

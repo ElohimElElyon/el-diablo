@@ -667,6 +667,26 @@
     - `UD-IQ1_S` (`48 IQ2_XXS + 8 IQ2_XS`; vs clean `A2` as `A1` ran cold on `pp128..512`): `pp16` `275.1->291.9 (+6.1%)`, `pp64` `572.4->595.3 (+4.0%)`, `pp128` `826.7->870.4 (+5.3%)`, `pp256` `1088.0->1158.0 (+6.4%)`, `pp512` `1365.4->1468.3 (+7.5%)`, `pp1024` `1544.3->1642.1 (+6.3%)`, `pp2048` `1702.2->1817.9 (+6.8%)` (`+43.6%` cumulative vs `82_574804d` `1266.3 t/s`); standalone `tg128` ABBA (`-r 7`): `72.43->72.47 (+0.06%)`.
     - `UD-IQ1_M` (`72 IQ2_XXS + 24 IQ2_XS`; `A1==A2` within `0.1%`): `pp16` `260.5->285.6 (+9.6%)`, `pp64` `545.4->588.9 (+8.0%)`, `pp128` `784.4->857.8 (+9.4%)`, `pp256` `1027.9->1141.3 (+11.0%)`, `pp512` `1288.9->1464.2 (+13.6%)`, `pp1024` `1447.8->1632.4 (+12.8%)`, `pp2048` `1584.9->1810.1 (+14.2%)` (`+56.7%` cumulative vs `82_574804d` `1155.1 t/s`), `tg64` `69.03->68.82 (-0.30%)`.
 
+- **Task 05: `Reg-KQ` Warp-SHFL in `flash_attn_ext_vec_hfma2` (2026-12-20, KEPT; Tile FA & Indexer KILLED at microbench gate)**:
+  - Standalone 250W microbench (`scratch/mb_sreg_fattn.cu`, `scratch/mb_sreg_fattn_v2.cu`, cold-L2, `0` spills):
+    - `fattn-vec` `Reg-KQ SHFL` (`half2`-packed warp `__shfl_sync` replacing `KQ` SMEM `STS.U16`/`LDS.U.U16` + `__syncwarp()`): **1.30x-1.77x** (`F16 D=128 RQ4`: `1.30-1.45x`, `F8 D=128 RQ8`: `1.61-1.77x`, `NVFP4 D=256 RQ8`: `1.34-1.57x`). Matches measured `sm_60` pipe physics (`HFMA2 + SHFL` `+63.6%` overlap vs `HFMA2 + LDS` `-93%` contention).
+    - `fattn-tile` (Prefill, `N_q=512x8h, ncols=32, KV=8192`): **DEAD-END** (`Reg-KQ` `0.974x` at `D=128` / `0.927x` at `D=256`, `Reg-Q+Reg-KQ` `0.838x` with `127R+32B` stack; `LDS.128` 16:1 broadcast already saturates ~93.7% peak). Untouched.
+    - `lightning_indexer` (`vec_f16_indexed`, `D=128, H=4, KV=32768`): **DEAD-END** (`B=1` `1.008x`, `B=4` `1.062x`, below `+10%` gate). Untouched.
+  - Changes (`ggml/src/ggml-cuda/nv-chip.cuh`, `ggml/src/ggml-cuda/fattn-vec.cuh`, `#if NV130` + `nv_is_130(cc)` isolated, default-ON `NV_OPT_FA_REGKQ`):
+    - Eliminates inner-loop `KQ[j*nthreads + tid]` `STS`/`LDS` and `ggml_cuda_syncwarp()` in `flash_attn_ext_vec_hfma2`, packing pairs of `fp16_vec_acc` probabilities into `half2` registers (`__low2half2`/`__high2half2` -> `.H0_H0`/`.H1_H1`) and using scalar `float` `__shfl_sync` for `fp16_vec_acc=false` (`Q8_0` KV). Unconditional warp-wide `shfl` before masked `continue` keeps all 32 lanes convergent.
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: **0 real spills (`REG>32`)** across `sm_60/61/75` on `nvfp4-nvfp4`, `f8_e4m3-nvfp4`, `f8_e4m3-f8_e4m3`, `f16-f16`, `bf16-bf16`, `q4_0-q4_0`; registers dropped **-20 to -96** on `sm_60` (`f16 D=256 n1=1 n2=1: 161->95`, `q8_0 D=256 n1=1 n2=1: 222->126`, `q4_0 D=256 n1=1 n2=1: 218->128`). Note pre-existing `q8_0 n2=6/8` spills (`48B`) bumped slightly (`56B`/`72B`); `Q_ds` `.y` dead-field + 32-iter `#pragma unroll` noted for follow-up.
+    - `test-backend-ops test -o FLASH_ATTN_EXT`: **4496/4496 PASS** (`CUDA0`, `NV_OPT_FA_REGKQ=1`).
+    - Greedy `--temp 0` (`Qwen4-35B-A3B UD-IQ1_S`, `2xP100 -sm tensor -fa 1 -c 2048 -n 160 --single-turn`): `q8_0` `OFF1-vs-OFF2=268/679, OFF1-vs-ON=377/679`; `nvfp4` `OFF1-vs-OFF2=170/730, OFF1-vs-ON=145/730` (both coherent).
+    - Warmed paired ABBA `llama-bench` (`NV_OPT_FA_REGKQ=0` vs `1`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 3`):
+      - `q8_0 d=32768 tg64`: **`56.13->58.08 t/s (+3.47%)`** (`A1=56.08, B1=58.10, B2=58.05, A2=56.18`)
+      - `q8_0 d=65536 tg64`: `52.67->52.47 t/s (-0.37%)`
+      - `nvfp4 d=32768 tg64`: `64.50->64.86 t/s (+0.54%, +0.14% vs warm A2)`
+      - `nvfp4 d=65536 tg64`: `63.01->63.11 t/s (+0.15%)`
+      - `f8_e4m3 d=32768 tg64`: `67.31->67.37 t/s (+0.09%)` (`f8_e4m3`/`f16` GQA already route to `flash_attn_tile_hfma2`)
+      - `f16 d=32768 tg64`: `67.53->67.47 t/s (-0.08%)`
+    - Unrelated note spotted during `test-backend-ops perf`: pre-existing `nv130-fattn-gemm.cu:488` `invalid configuration argument` crash with `NV_OPT_FA_REGKQ=0`.
+
 
 
 
