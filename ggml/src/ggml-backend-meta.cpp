@@ -672,6 +672,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_impl(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+    if (tensor != nullptr && tensor->buffer != nullptr && !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        if (ggml_backend_buffer_is_host(tensor->buffer) &&
+                ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+        }
+        return { GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1 };
+    }
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
     // However, in a broader ggml context with arbitrary ggml graphs this can lead to unexpected results.
@@ -1519,6 +1526,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
+    if (tensor != nullptr && tensor->buffer != nullptr && !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        if (ggml_backend_buffer_is_host(tensor->buffer) &&
+                ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+        }
+        return { GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1 };
+    }
     // Fast path: already cached and fresh.
     if (tensor != nullptr && tensor->buffer != nullptr && ggml_backend_buffer_is_meta(tensor->buffer)) {
         ggml_backend_meta_buffer_context * root_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
@@ -1587,6 +1601,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
     //       such host-buffer views to the meta backend. figure out how to update the scheduler logic to achieve that
     //       ref: https://github.com/ggml-org/llama.cpp/pull/30217
     if (!ggml_backend_buffer_is_meta(tensor->buffer)) {
+        if (!ggml_backend_meta_is_host_view(tensor) && tensor->buffer != nullptr &&
+                ggml_backend_buffer_is_host(tensor->buffer) &&
+                ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1 };
+        }
         GGML_ASSERT(ggml_backend_meta_is_host_view(tensor));
 
         // the view is not allocated in the meta buffer, it is not split across the sub-devices

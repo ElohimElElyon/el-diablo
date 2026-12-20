@@ -2041,13 +2041,19 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
+static inline bool nv_opt_uva_get_rows() {
+    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_UVA_GET_ROWS");
+    return v;
+}
+
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
     }
 
     void * ptr = nullptr;
-    cudaError_t err = cudaMallocHost((void **) &ptr, size);
+    const unsigned int flags = nv_opt_uva_get_rows() ? (cudaHostAllocPortable | cudaHostAllocMapped) : cudaHostAllocDefault;
+    cudaError_t err = cudaHostAlloc((void **) &ptr, size, flags);
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -4109,7 +4115,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
+                               (nv_opt_uva_get_rows() && node->op == GGML_OP_GET_ROWS && j == 0 &&
+                                ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
 #else
@@ -4851,6 +4859,35 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    // On discrete GPUs, allow CUDA_Host strictly for GGML_OP_GET_ROWS src[0] weight buffers (zero-copy UVA).
+    // Keep GGML_OP_NONE leaves assignable and reject all other ops/operands so -ncmoe and compute buffers stay intact.
+    if (!ggml_cuda_info().devices[dev_ctx->device].integrated && op->op != GGML_OP_NONE) {
+        const auto get_buf = [](const ggml_tensor * t) -> ggml_backend_buffer_t {
+            if (!t) {
+                return nullptr;
+            }
+            if (t->buffer) {
+                return t->buffer;
+            }
+            if (t->view_src) {
+                return t->view_src->buffer;
+            }
+            return nullptr;
+        };
+        const ggml_backend_buffer_t op_buf = get_buf(op);
+        if (op_buf && ggml_backend_buft_is_cuda_host(op_buf->buft)) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_backend_buffer_t src_buf = get_buf(op->src[i]);
+            if (src_buf && ggml_backend_buft_is_cuda_host(src_buf->buft) &&
+                    !(nv_opt_uva_get_rows() && op->op == GGML_OP_GET_ROWS && i == 0 &&
+                      ggml_backend_buffer_get_usage(src_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                return false;
+            }
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -5011,6 +5048,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ4_XS:
                         return true;
                     case GGML_TYPE_IQ4_NL:
+                        return op->src[0]->ne[0] % QK4_NL == 0;
                     case GGML_TYPE_MXFP4:
                         // 32-value sub-blocks, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on

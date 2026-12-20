@@ -794,6 +794,18 @@
   - `ctx_dft` `ll-03`: already fixed in `df5536252` (`bins/78_df55362`, `NV_OPT_MTP_XREUSE`); stale queue line removed from `lab/ROADMAP.md`.
   - `common/sampling.cpp` grammar + backend sampling: `src/llama-context.cpp:2696-2703` copies only top-k `t_sampled_logits` when `has_samplers` is active; enabling rejection-sampled grammar with backend sampling requires retaining full `t_logits` on GPU + lazy D2H fallback in `llama-graph.cpp`/`llama-context.cpp`. Deferred.
 
+- **Zero-Copy UVA `CUDA_Host` `GGML_OP_GET_ROWS` + `IQ4_NL` sub-`QK_K` fix (2026-12-20, KEPT)**:
+  - Root causes:
+    1. On discrete GPUs (`!integrated`), `ggml-cuda.cu` rejected `CUDA_Host` in `supports_op` / debug asserts, and `common/arg.cpp` / `tools/llama-bench/llama-bench.cpp` did not expose host buffer types in `-ot`.
+    2. Returning `true` from `supports_buft(Meta, CUDA_Host)` broke H2D DMA copies for `CPU`'s `CUDA_Host` compute buffer (`inp_pos`, `attn_inp_kq_mask`, `model.input_embed`), causing `27B pp4 -13.8%` and `ggml-backend-meta.cpp:2820` assert. Fixed by keeping `supports_buft` unchanged and gating UVA strictly to `GGML_OP_GET_ROWS src[0]` with `GGML_BACKEND_BUFFER_USAGE_WEIGHTS` in `ggml-cuda.cu`, `ggml-backend.cpp`, and `ggml-backend-meta.cpp`.
+    3. `per_layer_token_embd.weight` (`IQ4_NL`, `ple_head_dim=128`) was rejected by `ne[0] % QK_K == 0` in `ggml-cuda.cu` even when addressable via UVA; added `dequantize_iq4_nl_pair` using `k_get_rows<QK4_NL, 2, ...>` in `getrows.cu` and relaxed `GGML_TYPE_IQ4_NL` to `ne[0] % QK4_NL == 0`.
+  - Verification (`build-exp`, `2x P100 250W -sm tensor -fa 1 -ctk nvfp4 -ctv nvfp4`):
+    - `cuobjdump` (`getrows.cu.o`): `STACK:0 LOCAL:0`; `test-backend-ops test -o GET_ROWS`: **`242/242 PASS`** (both GPUs); standalone `IQ4_NL n=128` GPU vs CPU test: **`max_diff=0 bad=0/896`**.
+    - `NV_OPT_UVA_GET_ROWS` default ON (note: requires `-lm none -lzm off -ot per_layer_token_embd=CUDA_Host,token_embd\.weight=CUDA_Host` to avoid lazy-read mmap and eliminate both CPU splits).
+    - `Qwen4-35B-A3B UD-Q4_K_XL` (`BASE_CPU` vs `UVA_ALL`): `pp4` `222.59->224.55 (+0.88%)`, `pp512` **`1568.06->1600.79 (+2.09%)`**, `pp2048` **`1866.36->1894.29 (+1.50%)`**, `tg128` `85.55->85.50 (-0.06%)`; coding `none` `82.9->82.7` (`12.03->12.06 ms`), `mtp_n2` `ver 18.33->18.08`, `ms/rnd` **`20.72->20.50 (-1.06%)`** (`ml 2.61->2.31` from `-sm tensor` greedy divergence), `dflash2_n3` `ver 20.47->20.32`, `ms/rnd` **`24.67->24.50 (-0.69%)`** (`ml 2.20->2.10`).
+    - `Qwen3.8-27B NVFP4-QAD` (`BASE_CPU` vs `UVA_EMB`): `pp4` `133.41->133.65 (+0.18%)`, `pp512` `453.00->453.43 (+0.09%)`, `pp2048` `478.63->478.81 (+0.04%)`, `tg128` `44.23->44.23 (0.00%)`; coding `none` `43.4->43.5` (`22.90->22.85 ms`), `mtp_n3` `91.1->91.0` (`38.42->38.44 ms`, `ml 3.50`), `dflash2_n3` `ver 32.61->32.61`, `ms/rnd` `38.33->38.16 (-0.44%)` (`82.5->91.3 t/s`, `ml 3.19->3.48`).
+    - `Qwen3.8-Flash-Next Coder Q4_K_M` (`BASE_CPU` vs `UVA_ALL`): `pp4` `126.39->125.99 (-0.32%)`, `pp512` **`799.40->892.71 (+11.67%)`**, `pp2048` **`774.40->862.27 (+11.35%)`**, `tg128` **`50.34->51.14 (+1.59%)`**; coding `none` `49.2->49.7` (`20.26->20.06 ms`), `mtp_n2` `ver 29.93->29.27`, `ms/rnd` **`33.12->32.38 (-2.23%)`** (`73.7->74.4 t/s`), `dflash2_n3` `ver 33.99->33.48`, `ms/rnd` **`38.02->37.54 (-1.26%)`** (`70.0->81.6 t/s`, `ml 2.66->3.06`).
+
 
 
 
