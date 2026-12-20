@@ -1925,13 +1925,27 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    const bool can_cross_reuse = (last_gf_sched_idx == sched_idx) || (ggml_backend_sched_get_n_splits(active_sched) == 1);
+    static const bool mtp_xreuse = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_MTP_XREUSE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    const bool allow_xreuse = mtp_xreuse && sched_no_out != nullptr;
+    const bool can_cross_reuse = (last_gf_sched_idx == sched_idx) || allow_xreuse || (ggml_backend_sched_get_n_splits(active_sched) == 1);
     if (!graph_reuse_disable && gf_res_prev_active[sched_idx] == res && can_cross_reuse && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
+        const bool both_live = allow_xreuse && gf_res_prev_active[0] != nullptr && gf_res_prev_active[1] != nullptr;
         gf_res_prev_active[sched_idx] = nullptr;
+        if (both_live) {
+            // Rebuilding one scheduler flips the 2-slot meta stc_compute ring; drop the peer slot so it safely rebuilds next.
+            gf_res_prev_active[sched_idx ^ 1] = nullptr;
+        }
         res->reset();
 
         ggml_backend_sched_reset(active_sched);
