@@ -100,6 +100,131 @@ static __global__ void fp8_epilogue_f16_to_f32_scaled(
 // Uses zero-PRMT even/odd unpack (eo_raw_finite) paired with even/odd Y loads.
 // ============================================================================
 
+// Pre-pack F32 Y [K, N, n_batch] -> even/odd half2 Yh [K/2, N, n_batch] for fp8_gemm_r1k8_sm60.
+static __global__ void fp8_pack_y_eo_sm60(
+        const float * __restrict__ Y,
+        half2       * __restrict__ Yh,
+        int K, int N, int n_batch, int nb11_f, int64_t stride_y) {
+#if NV130
+    const int64_t n16   = K >> 4;
+    const int64_t total = (int64_t) n_batch * N * n16;
+    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t b  = idx / ((int64_t) N * n16);
+    const int64_t r  = idx - b * ((int64_t) N * n16);
+    const int     j  = (int) (r / n16);
+    const int     s  = (int) (r - (int64_t) j * n16);
+    const float4 * yp = reinterpret_cast<const float4 *>(Y + b * stride_y + (int64_t) j * nb11_f + (s << 4));
+    const float4 f0 = yp[0];
+    const float4 f1 = yp[1];
+    const float4 f2 = yp[2];
+    const float4 f3 = yp[3];
+    half2 * out = Yh + (b * N + j) * (K >> 1) + (s << 3);
+    out[0] = __float22half2_rn(make_float2(f0.x, f0.z));
+    out[1] = __float22half2_rn(make_float2(f0.y, f0.w));
+    out[2] = __float22half2_rn(make_float2(f1.x, f1.z));
+    out[3] = __float22half2_rn(make_float2(f1.y, f1.w));
+    out[4] = __float22half2_rn(make_float2(f2.x, f2.z));
+    out[5] = __float22half2_rn(make_float2(f2.y, f2.w));
+    out[6] = __float22half2_rn(make_float2(f3.x, f3.z));
+    out[7] = __float22half2_rn(make_float2(f3.y, f3.w));
+#else
+    GGML_UNUSED_VARS(Y, Yh, K, N, n_batch, nb11_f, stride_y);
+#endif
+}
+
+// High-BW NV130 FP8 GEMM for 2 <= N <= 6: R1 x K8 coalesced 256B row loads, pre-packed half2 Y,
+// per-superblock FP32 flush (overflow-safe), zero SMEM, zero barriers.
+template <int BN, bool SPLIT_K = false>
+__launch_bounds__(128, (BN <= 4) ? 8 : 4)
+static __global__ void fp8_gemm_r1k8_sm60(
+        const uint8_t * __restrict__ W_ptr, const half2 * __restrict__ Yh_ptr, float * __restrict__ D_ptr,
+        const float * __restrict__ d_scale,
+        int M, int N, int K, int nb01, int ldc,
+        int64_t stride_w, int64_t stride_d,
+        int split_k) {
+#if NV130
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int lm   = lane >> 3;
+    const int lk   = lane & 7;
+    const int row  = (blockIdx.x * 4 + wid) * 4 + lm;
+    const int sk    = SPLIT_K ? (blockIdx.z % split_k) : 0;
+    const int batch = SPLIT_K ? (blockIdx.z / split_k) : blockIdx.z;
+
+    if (row >= M) {
+        return;
+    }
+
+    const uint8_t * W  = W_ptr + batch * stride_w + (int64_t) row * nb01;
+    const half2   * Yh = Yh_ptr + (int64_t) batch * N * (K >> 1);
+    float         * D  = D_ptr + batch * stride_d;
+
+    const int K2   = K >> 1;
+    const int n_sb = K >> 8;
+    const int s0   = SPLIT_K ? ((n_sb * sk) / split_k) : 0;
+    const int s1   = SPLIT_K ? ((n_sb * (sk + 1)) / split_k) : n_sb;
+
+    float facc[BN] = {0.0f};
+    for (int sb = s0; sb < s1; ++sb) {
+        const int k2_sb = sb << 7;
+        const uint4 * qp = reinterpret_cast<const uint4 *>(W + (sb << 8)) + (lk << 1);
+        const uint4 q0 = __ldcs(qp + 0);
+        const uint4 q1 = __ldcs(qp + 1);
+        half2 w[16];
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.x, w[0],  w[1]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.y, w[2],  w[3]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.z, w[4],  w[5]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.w, w[6],  w[7]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.x, w[8],  w[9]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.y, w[10], w[11]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.z, w[12], w[13]);
+        no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.w, w[14], w[15]);
+
+        #pragma unroll
+        for (int j = 0; j < BN; ++j) {
+            const uint4 x_sh = (j < N)
+                ? __ldg(reinterpret_cast<const uint4 *>(Yh + (int64_t) j * K2 + k2_sb) + lane)
+                : make_uint4(0u, 0u, 0u, 0u);
+            half2 ha = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const int gk  = (lk << 4) + k;
+                const int sl  = gk >> 2;
+                const int cmp = gk & 3;
+                const uint32_t xr = (cmp == 0) ? x_sh.x : ((cmp == 1) ? x_sh.y : ((cmp == 2) ? x_sh.z : x_sh.w));
+                const uint32_t sh = __shfl_sync(0xffffffffu, xr, sl);
+                ha = __hfma2(w[k], *reinterpret_cast<const half2 *>(&sh), ha);
+            }
+            facc[j] += __low2float(ha) + __high2float(ha);
+        }
+    }
+
+    const float scale_full = (d_scale ? __ldg(d_scale) : 1.0f) * 256.0f;
+    #pragma unroll
+    for (int j = 0; j < BN; ++j) {
+        float v = facc[j];
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (lk == 0 && j < N) {
+            const float val = v * scale_full;
+            if constexpr (SPLIT_K) {
+                if (s0 < s1) {
+                    atomicAdd(&D[(int64_t) j * ldc + row], val);
+                }
+            } else {
+                D[(int64_t) j * ldc + row] = val;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, Yh_ptr, D_ptr, d_scale, M, N, K, nb01, ldc, stride_w, stride_d, split_k);
+#endif
+}
+
 template <int BN, bool SPLIT_K = false>
 __launch_bounds__(128, 4)
 static __global__ void fp8_gemm_shfl_sm60(
@@ -388,6 +513,50 @@ bool ggml_cuda_mul_mat_fp8_nv(
         const int64_t stride_y = (ne12 == 1) ? (nb13 / sizeof(float)) : (nb12 / sizeof(float));
         const int64_t stride_d = (ne12 == 1) ? (nb3  / sizeof(float)) : (nb2  / sizeof(float));
         const int64_t n_batch  = ne12 * ne13;
+
+        static const bool opt_fp8_r1k8 = nv_env_enabled("NV_OPT_FP8_R1K8");
+        if (opt_fp8_r1k8 && ne11 >= 2 && ne11 <= 5 && (ne00 % 256 == 0)) {
+            const int64_t total_y16 = n_batch * ne11 * (ne00 >> 4);
+            ggml_cuda_pool_alloc<half2> yh_buf(ctx.pool(), (size_t) total_y16 * 8);
+            fp8_pack_y_eo_sm60<<<(unsigned int) ((total_y16 + 127) / 128), 128, 0, stream>>>(
+                (const float *) src1->data, yh_buf.ptr, (int) ne00, (int) ne11, (int) n_batch,
+                (int) (nb11 / sizeof(float)), stride_y);
+
+            const int64_t m_tiles_r  = (ne01 + 15) / 16;
+            const int64_t xy_tiles_r = m_tiles_r * n_batch;
+            const int n_sb_r         = (int) (ne00 >> 8);
+            const int splitk_target_r = 168;
+            int split_k_r = 1;
+            if (xy_tiles_r < splitk_target_r && n_sb_r >= 4 && n_batch * splitk_target_r <= 65535) {
+                const int max_sk  = std::max(1, n_sb_r / 2);
+                const int want_sk = (int) ((splitk_target_r + xy_tiles_r - 1) / xy_tiles_r);
+                split_k_r = std::min(max_sk, want_sk);
+                if (split_k_r < 2) split_k_r = 1;
+            }
+            const dim3 grid_r((unsigned int) m_tiles_r, 1, (unsigned int) (n_batch * split_k_r));
+            if (split_k_r > 1) {
+                CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+            }
+            auto launch_r1k8 = [&](auto bn_tag) {
+                constexpr int BN_R = decltype(bn_tag)::value;
+                if (split_k_r > 1) {
+                    fp8_gemm_r1k8_sm60<BN_R, true><<<grid_r, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
+                        d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
+                        stride_w, stride_d, split_k_r);
+                } else {
+                    fp8_gemm_r1k8_sm60<BN_R, false><<<grid_r, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
+                        d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
+                        stride_w, stride_d, 1);
+                }
+            };
+            if (ne11 == 2)      launch_r1k8(std::integral_constant<int, 2>{});
+            else if (ne11 == 3) launch_r1k8(std::integral_constant<int, 3>{});
+            else if (ne11 == 4) launch_r1k8(std::integral_constant<int, 4>{});
+            else                launch_r1k8(std::integral_constant<int, 5>{});
+            return true;
+        }
 
         if (ne11 <= 8 && (ne00 % 64 == 0)) {
             const int64_t m_tiles_s  = (ne01 + 31) / 32;

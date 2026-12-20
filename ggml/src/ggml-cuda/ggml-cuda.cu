@@ -3859,6 +3859,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     static const bool opt_q8_cache_keep = nv_opt_global() && nv_env_enabled("NV_OPT_Q8_CACHE_KEEP");
     cuda_ctx->fp4_packed_node = nullptr;
+    cuda_ctx->fp4_packed_col_scaled = false;
     cuda_ctx->fp4_packed_data = nullptr;
     if (!opt_q8_cache_keep || use_cuda_graph) {
         cuda_ctx->q8_1_cache_clear();
@@ -4040,6 +4041,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     const uintptr_t a1 = a0 + ggml_nbytes(cuda_ctx->fp4_packed_node);
                     if (a0 < b1 && b0 < a1) {
                         cuda_ctx->fp4_packed_node = nullptr;
+    cuda_ctx->fp4_packed_col_scaled = false;
                     }
                 };
                 const uint64_t q8c_tick_before    = cuda_ctx->q8_1_cache_tick;

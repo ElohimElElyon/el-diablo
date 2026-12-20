@@ -849,7 +849,7 @@ static __global__ void fp4_gemm_smem_y_sm60(
 // conflict-free SMEM Y store, aliased s_glu_out, 8-lane warp-shuffle PACK_GLU,
 // and optional fire-and-forget RED.E.ADD.F32 Split-K.
 // ---------------------------------------------------------------------------
-template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false>
+template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false, bool NO_YD = false>
 __launch_bounds__(256, (BN <= 4 || (!HAS_GATE && BN <= 5)) ? 4 : 2)
 static __global__ void fp4_gemm_pair_h2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -884,7 +884,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
 
     __shared__ uint4 sYa[SINGLE_SB ? 1 : 2][BN][32];
     __shared__ uint4 sYb[SINGLE_SB ? 1 : 2][BN][32];
-    __shared__ half2 sYd[SINGLE_SB ? 1 : 2][BN][32];
+    __shared__ half2 sYd[NO_YD ? 1 : (SINGLE_SB ? 1 : 2)][NO_YD ? 1 : BN][NO_YD ? 1 : 32];
 
     half2 acc[RPW][BN];
     half2 acc_g[RPW][BN];
@@ -946,12 +946,16 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     if (j < N && (step_sub0 + s64) < n_sub) {
                         sYa[0][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
                         sYb[0][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
-                        sYd[0][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                        if constexpr (!NO_YD) {
+                            sYd[0][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                        }
                     } else {
                         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
                         sYa[0][j][p] = z4;
                         sYb[0][j][p] = z4;
-                        sYd[0][j][p] = make_half2(0.0f, 0.0f);
+                        if constexpr (!NO_YD) {
+                            sYd[0][j][p] = make_half2(0.0f, 0.0f);
+                        }
                     }
                     if (sb_off == 1) {
                         y_idx_it[it] += 64;
@@ -974,12 +978,16 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     if (j < N && (step_sub0 + s64) < n_sub) {
                         sYa[sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
                         sYb[sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
-                        sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                        if constexpr (!NO_YD) {
+                            sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                        }
                     } else {
                         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
                         sYa[sb][j][p] = z4;
                         sYb[sb][j][p] = z4;
-                        sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+                        if constexpr (!NO_YD) {
+                            sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+                        }
                     }
                     y_idx_it[it] = y_idx + 64;
                 }
@@ -1043,15 +1051,20 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 #pragma unroll
                 for (int j = 0; j < BN; ++j) {
                     const uint4 yv = sYb[sb][j][lane_id];
-                    const half2 dy = sYd[sb][j][lane_id];
                     const half2 * yh = reinterpret_cast<const half2 *>(&yv);
                     half2 tA = haA[j], tB = haB[j];
                     tA = __hfma2(wA[0], yh[0], tA); tB = __hfma2(wB[0], yh[0], tB);
                     tA = __hfma2(wA[1], yh[1], tA); tB = __hfma2(wB[1], yh[1], tB);
                     tA = __hfma2(wA[2], yh[2], tA); tB = __hfma2(wB[2], yh[2], tB);
                     tA = __hfma2(wA[3], yh[3], tA); tB = __hfma2(wB[3], yh[3], tB);
-                    aA[j] = __hfma2(__hmul2(tA, dwA), dy, aA[j]);
-                    aB[j] = __hfma2(__hmul2(tB, dwB), dy, aB[j]);
+                    if constexpr (NO_YD) {
+                        aA[j] = __hfma2(tA, dwA, aA[j]);
+                        aB[j] = __hfma2(tB, dwB, aB[j]);
+                    } else {
+                        const half2 dy = sYd[sb][j][lane_id];
+                        aA[j] = __hfma2(__hmul2(tA, dwA), dy, aA[j]);
+                        aB[j] = __hfma2(__hmul2(tB, dwB), dy, aB[j]);
+                    }
                 }
             }
         };
@@ -1134,8 +1147,9 @@ static __global__ void fp4_gemm_pair_h2_sm60(
             const float v  = warp_reduce_sum2(hsum(acc[r][0]), hsum(acc[r][1]), lane_id);
             const float gv = HAS_GATE ? warp_reduce_sum2(hsum(acc_g[r][0]), hsum(acc_g[r][1]), lane_id) : 0.0f;
             if (lane_id < 2 && row0 + r < M && lane_id < N) {
-                float val = v * ws_rem;
-                if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+                const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(lane_id) * n_sub]) * 0.25f) : 1.0f;
+                float val = v * ws_rem * yd_j;
+                if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem * yd_j, glu_op, glu_limit);
                 if constexpr (SPLIT_K) {
                     if (s0 < s1) atomicAdd(&D_ptr[int64_t(lane_id) * ldc + row0 + r], val);
                 } else {
@@ -1160,8 +1174,9 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     (jb + 3 < BN) ? hsum(acc_g[r][jb + 3]) : 0.0f, lane_id) : 0.0f;
                 const int j = jb + lane_id;
                 if (lane_id < 4 && row0 + r < M && j < N) {
-                    float val = v * ws_rem;
-                    if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+                    const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(j) * n_sub]) * 0.25f) : 1.0f;
+                    float val = v * ws_rem * yd_j;
+                    if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem * yd_j, glu_op, glu_limit);
                     if constexpr (SPLIT_K) {
                         if (s0 < s1) atomicAdd(&D_ptr[int64_t(j) * ldc + row0 + r], val);
                     } else {
@@ -2691,7 +2706,9 @@ bool ggml_cuda_mul_mat_fp4(
                                 ctx.fp4_packed_data == src1->data &&
                                 ctx.fp4_packed_node->ne[0] == src1->ne[0] &&
                                 ggml_nelements(ctx.fp4_packed_node) == ggml_nelements(src1) &&
+                                (!ctx.fp4_packed_col_scaled || (allow_fp16_acc && x_padded && ne11 >= 2 && ne11 <= 8)) &&
                                 (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    const bool use_no_yd = use_fused_pack && ctx.fp4_packed_col_scaled;
     if (use_glu_cache) {
         y_q_ptr = glu_cache.yq;
         y_d_ptr = glu_cache.yd;
@@ -2833,7 +2850,7 @@ bool ggml_cuda_mul_mat_fp4(
             const int h2_rows_per_cta = 8 * h2_rpw;
             const int64_t h2_m_tiles = (ne01 + h2_rows_per_cta - 1) / h2_rows_per_cta;
             int h2_split_k = 1;
-            if (!has_gate && ne11 <= 4 && h2_rpw == 2 && h2_m_tiles < 56 && k_steps >= 4) {
+            if (!use_no_yd && !has_gate && ne11 <= 4 && h2_rpw == 2 && h2_m_tiles < 56 && k_steps >= 4) {
                 h2_split_k = std::min(std::max(1, k_steps / 2), (int) ((224 + h2_m_tiles - 1) / h2_m_tiles));
                 if (h2_split_k < 2) h2_split_k = 1;
             }
@@ -2859,7 +2876,17 @@ bool ggml_cuda_mul_mat_fp4(
                 constexpr int  PF   = decltype(pf_tag)::value;
                 constexpr bool PG   = decltype(pack_tag)::value;
                 constexpr bool SK   = decltype(sk_tag)::value;
-                fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, SK><<<grid_h2, 256, 0, stream>>>(
+                if constexpr (!SK) {
+                    if (use_no_yd) {
+                        fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, false, true><<<grid_h2, 256, 0, stream>>>(
+                            (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
+                            y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                            w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
+                        return;
+                    }
+                }
+                fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, SK, false><<<grid_h2, 256, 0, stream>>>(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                     y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                     w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
@@ -3609,6 +3636,7 @@ bool ggml_cuda_mul_mat_id_fp4(
     const bool use_fused_pack = !is_mxfp4 && ctx.curr_stream_no == 0 &&
                                 ctx.fp4_yq_scratch != nullptr &&
                                 ctx.fp4_packed_node != nullptr &&
+                                !ctx.fp4_packed_col_scaled &&
                                 (ctx.fp4_packed_node == src1 || src1->view_src == ctx.fp4_packed_node) &&
                                 ctx.fp4_packed_data == src1->data &&
                                 ggml_is_contiguous(src1) &&
@@ -3955,6 +3983,7 @@ bool ggml_cuda_mul_mat_fp4_pair(
     const float * y_d_ptr = nullptr;
     const bool use_fused_pack = ctx.curr_stream_no == 0 &&
                                 ctx.fp4_yq_scratch != nullptr &&
+                                !ctx.fp4_packed_col_scaled &&
                                 ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
                                 (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
     if (use_fused_pack) {

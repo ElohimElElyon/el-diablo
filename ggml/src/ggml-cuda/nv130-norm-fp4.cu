@@ -8,7 +8,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-template <int block_size>
+template <int block_size, bool COL_SCALE = false>
 static __global__ void rms_norm_mul_fp4_pack_f32(
         const float * __restrict__ x,
         const float * __restrict__ mul,
@@ -29,12 +29,27 @@ static __global__ void rms_norm_mul_fp4_pack_f32(
 
     extern __shared__ float s_sum[];
     float tmp = 0.0f;
+    float col_amax = 0.0f;
     for (int i = tid; i < ncols4; i += block_size) {
         const float4 v = x4[i];
         tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        if constexpr (COL_SCALE) {
+            const float4 m = m4[i];
+            col_amax = fmaxf(col_amax, fmaxf(fmaxf(fabsf(v.x * m.x), fabsf(v.y * m.y)),
+                                             fmaxf(fabsf(v.z * m.z), fabsf(v.w * m.w))));
+        }
     }
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     const float scale = rsqrtf(tmp / ncols + eps);
+    float inv_col = 0.0f;
+    if constexpr (COL_SCALE) {
+        col_amax = block_reduce<block_reduce_method::MAX, block_size>(col_amax, s_sum);
+        const float final_amax = scale * col_amax;
+        inv_col = (final_amax > 0.0f) ? (8192.0f / final_amax) : 0.0f;
+        if (tid == 0) {
+            yd_out[int64_t(row) * n_sub] = final_amax * 2.0f;
+        }
+    }
 
     uint2 * yq_u2 = reinterpret_cast<uint2 *>(yq_out) + int64_t(row) * n_sub * 4;
     float * yd_r  = yd_out + int64_t(row) * n_sub;
@@ -48,27 +63,31 @@ static __global__ void rms_norm_mul_fp4_pack_f32(
         const float4 r = make_float4(scale * v.x * m.x, scale * v.y * m.y, scale * v.z * m.z, scale * v.w * m.w);
         d4[i] = r;
 
-        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-
-        const float inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+        float inv_y;
+        if constexpr (COL_SCALE) {
+            inv_y = inv_col;
+        } else {
+            float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+            if (g == 0) {
+                yd_r[i >> 2] = amax * 2.0f;
+            }
+        }
         half2 h[2];
         h[0] = __float22half2_rn(make_float2(r.x * inv_y, r.z * inv_y));
         h[1] = __float22half2_rn(make_float2(r.y * inv_y, r.w * inv_y));
 
         const int sub = i >> 2;
         yq_u2[sub * 4 + slot] = *reinterpret_cast<const uint2 *>(h);
-        if (g == 0) {
-            yd_r[sub] = amax * 2.0f;
-        }
     }
 #else
     GGML_UNUSED_VARS(x, mul, dst, yq_out, yd_out, ncols, eps);
 #endif
 }
 
-static void ggml_cuda_op_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
+static bool ggml_cuda_op_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
                                                  const ggml_tensor *         dst,
                                                  const ggml_tensor *         mul_tensor,
                                                  uint4 *                     yq_out,
@@ -80,18 +99,33 @@ static void ggml_cuda_op_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx
 
     const int ncols = (int) rms_norm_src->ne[0];
     const int nrows = (int) rms_norm_src->ne[1];
+    static const bool opt_no_yd = nv_env_enabled("NV_OPT_FP4_NO_YD");
+    const bool col_scale = opt_no_yd && nrows >= 2 && nrows <= 8;
     const dim3 grid(nrows, 1, 1);
     const int block_size = (ncols >= 2048) ? 1024 : 256;
     const size_t shmem = (block_size / WARP_SIZE) * sizeof(float);
     if (block_size == 1024) {
-        rms_norm_mul_fp4_pack_f32<1024><<<grid, 1024, shmem, ctx.stream()>>>(
-            (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
-            yq_out, yd_out, ncols, eps);
+        if (col_scale) {
+            rms_norm_mul_fp4_pack_f32<1024, true><<<grid, 1024, shmem, ctx.stream()>>>(
+                (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
+                yq_out, yd_out, ncols, eps);
+        } else {
+            rms_norm_mul_fp4_pack_f32<1024, false><<<grid, 1024, shmem, ctx.stream()>>>(
+                (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
+                yq_out, yd_out, ncols, eps);
+        }
     } else {
-        rms_norm_mul_fp4_pack_f32<256><<<grid, 256, shmem, ctx.stream()>>>(
-            (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
-            yq_out, yd_out, ncols, eps);
+        if (col_scale) {
+            rms_norm_mul_fp4_pack_f32<256, true><<<grid, 256, shmem, ctx.stream()>>>(
+                (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
+                yq_out, yd_out, ncols, eps);
+        } else {
+            rms_norm_mul_fp4_pack_f32<256, false><<<grid, 256, shmem, ctx.stream()>>>(
+                (const float *) rms_norm_src->data, (const float *) mul_src->data, (float *) mul_tensor->data,
+                yq_out, yd_out, ncols, eps);
+        }
     }
+    return col_scale;
 }
 
 bool ggml_cuda_try_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
@@ -163,7 +197,7 @@ bool ggml_cuda_try_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
     if (total_sub > ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB) {
         return false;
     }
-    ggml_cuda_op_rms_norm_fused_fp4_pack(ctx, node, mul_node, ctx.fp4_yq_scratch, ctx.fp4_yd_scratch);
+    ctx.fp4_packed_col_scaled = ggml_cuda_op_rms_norm_fused_fp4_pack(ctx, node, mul_node, ctx.fp4_yq_scratch, ctx.fp4_yd_scratch);
     ctx.fp4_packed_node = consumer_src1;
     ctx.fp4_packed_data = consumer_src1->data;
     return true;
@@ -334,6 +368,7 @@ bool ggml_cuda_try_unary_mul_fused_fp4_pack(ggml_backend_cuda_context & ctx,
     }
     ctx.fp4_packed_node = consumer_src1;
     ctx.fp4_packed_data = consumer_src1->data;
+    ctx.fp4_packed_col_scaled = false;
     return true;
 }
 
@@ -1392,7 +1427,7 @@ int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
     return silu_idx - i;
 }
 
-template <int block_size, bool PACK_FP4>
+template <int block_size, bool PACK_FP4, bool COL_SCALE = false>
 static __global__ void add_rms_norm_mul_pack_f32(
         const float * a,
         const float * b,
@@ -1415,12 +1450,18 @@ static __global__ void add_rms_norm_mul_pack_f32(
 
     extern __shared__ float s_sum[];
     float tmp = 0.0f;
+    float col_amax = 0.0f;
     for (int i = tid; i < ncols4; i += block_size) {
         const float4 va = a4[i];
         const float4 vb = b4[i];
         const float4 s  = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
         add4[i] = s;
         tmp += s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+        if constexpr (PACK_FP4 && COL_SCALE) {
+            const float4 m = m4[i];
+            col_amax = fmaxf(col_amax, fmaxf(fmaxf(fabsf(s.x * m.x), fabsf(s.y * m.y)),
+                                             fmaxf(fabsf(s.z * m.z), fabsf(s.w * m.w))));
+        }
     }
     tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
     const float scale = rsqrtf(tmp / ncols + eps);
@@ -1433,26 +1474,40 @@ static __global__ void add_rms_norm_mul_pack_f32(
         const int g    = tid & 3;
         const int slot = (g == 1) ? 2 : ((g == 2) ? 1 : g);
 
+        float inv_col = 0.0f;
+        if constexpr (COL_SCALE) {
+            col_amax = block_reduce<block_reduce_method::MAX, block_size>(col_amax, s_sum);
+            const float final_amax = scale * col_amax;
+            inv_col = (final_amax > 0.0f) ? (8192.0f / final_amax) : 0.0f;
+            if (tid == 0) {
+                yd_r[0] = final_amax * 2.0f;
+            }
+        }
+
         for (int i = tid; i < ncols4; i += block_size) {
             const float4 v = add4[i];
             const float4 m = m4[i];
             const float4 r = make_float4(scale * v.x * m.x, scale * v.y * m.y, scale * v.z * m.z, scale * v.w * m.w);
             dst4[i] = r;
 
-            float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-
-            const float inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+            float inv_y;
+            if constexpr (COL_SCALE) {
+                inv_y = inv_col;
+            } else {
+                float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                inv_y = (amax > 0.0f) ? (8192.0f / amax) : 0.0f;
+                if (g == 0) {
+                    yd_r[i >> 2] = amax * 2.0f;
+                }
+            }
             half2 h[2];
             h[0] = __float22half2_rn(make_float2(r.x * inv_y, r.z * inv_y));
             h[1] = __float22half2_rn(make_float2(r.y * inv_y, r.w * inv_y));
 
             const int sub = i >> 2;
             yq_u2[sub * 4 + slot] = *reinterpret_cast<const uint2 *>(h);
-            if (g == 0) {
-                yd_r[sub] = amax * 2.0f;
-            }
         }
 #else
         GGML_UNUSED_VARS(pack_q, pack_d);
@@ -1600,19 +1655,36 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
         ctx.q8_1_cache_invalidate_tensor(add_node);
         ctx.q8_1_cache_invalidate_tensor(rms_node);
         ctx.q8_1_cache_invalidate_tensor(mul_node);
+        static const bool opt_no_yd = nv_env_enabled("NV_OPT_FP4_NO_YD");
+        const bool col_scale = opt_no_yd && nrows >= 2 && nrows <= 8;
         if (block_size == 1024) {
-            add_rms_norm_mul_pack_f32<1024, true><<<grid, 1024, shmem, ctx.stream()>>>(
-                (const float *) a->data, (const float *) b->data, (const float *) w->data,
-                (float *) add_node->data, (float *) mul_node->data,
-                ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            if (col_scale) {
+                add_rms_norm_mul_pack_f32<1024, true, true><<<grid, 1024, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            } else {
+                add_rms_norm_mul_pack_f32<1024, true, false><<<grid, 1024, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            }
         } else {
-            add_rms_norm_mul_pack_f32<256, true><<<grid, 256, shmem, ctx.stream()>>>(
-                (const float *) a->data, (const float *) b->data, (const float *) w->data,
-                (float *) add_node->data, (float *) mul_node->data,
-                ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            if (col_scale) {
+                add_rms_norm_mul_pack_f32<256, true, true><<<grid, 256, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            } else {
+                add_rms_norm_mul_pack_f32<256, true, false><<<grid, 256, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps);
+            }
         }
         ctx.fp4_packed_node = fp4_consumer;
         ctx.fp4_packed_data = fp4_consumer->data;
+        ctx.fp4_packed_col_scaled = col_scale;
         return true;
     }
 
@@ -3885,6 +3957,7 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
     if (pack_mode == 1) {
         ctx.fp4_packed_node = consumer_src1;
         ctx.fp4_packed_data = consumer_src1->data;
+        ctx.fp4_packed_col_scaled = false;
     } else if (pack_mode == 2) {
         auto & slot     = ctx.q8_1_cache[lru];
         slot.src_data   = consumer_src1->data;
@@ -4289,6 +4362,7 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
     if (write_fp4) {
         ctx.fp4_packed_node = pre;
         ctx.fp4_packed_data = pre->data;
+        ctx.fp4_packed_col_scaled = false;
     }
 
     return pre_idx - i;

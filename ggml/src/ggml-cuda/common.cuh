@@ -1534,6 +1534,7 @@ struct ggml_backend_cuda_context {
     float * fp4_yd_scratch = nullptr;
     const ggml_tensor * fp4_packed_node = nullptr;
     const void        * fp4_packed_data = nullptr;
+    bool                fp4_packed_col_scaled = false;
 
     // 2-slot LRU cache for MMVQ quantized src1 (Q8_1) across shared-input projections.
     static constexpr int    Q8_1_CACHE_SLOTS      = 2;
