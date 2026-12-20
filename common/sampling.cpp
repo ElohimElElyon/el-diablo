@@ -433,7 +433,15 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
-    if (rbudget && params.backend_sampling) {
+    static const bool opt_rbudget_backend = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * v = std::getenv("NV_OPT_RBUDGET_BACKEND");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (rbudget && params.backend_sampling && !opt_rbudget_backend) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -626,6 +634,35 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     gsmpl->set_logits(ctx, idx);
 
+    // Lossless reasoning-budget forcing: works for both backend top-k and full-vocab sampling,
+    // including when the forced token (e.g. </think>) fell outside the GPU top-k candidates.
+    if (rbudget) {
+        const llama_token forced = common_reasoning_budget_get_forced_token(rbudget);
+        if (forced != LLAMA_TOKEN_NULL) {
+            bool found = false;
+            for (size_t i = 0; i < cur_p.size; ++i) {
+                if (cur_p.data[i].id == forced) {
+                    cur_p.selected = i;
+                    cur_p.data[i].p = 1.0f;
+                    found = true;
+                } else {
+                    cur_p.data[i].logit = -INFINITY;
+                    cur_p.data[i].p = 0.0f;
+                }
+            }
+            if (!found) {
+                if (cur_p.size == 0) {
+                    gsmpl->cur.resize(1);
+                    cur_p.data = gsmpl->cur.data();
+                }
+                cur_p.data[0] = { forced, 0.0f, 1.0f };
+                cur_p.size = 1;
+                cur_p.selected = 0;
+            }
+            return forced;
+        }
+    }
+
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
@@ -634,8 +671,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+            GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
 
             for (size_t i = 0; i < cur_p.size; ++i) {
                 if (cur_p.data[i].id == id) {
