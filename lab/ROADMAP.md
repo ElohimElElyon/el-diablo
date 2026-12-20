@@ -68,6 +68,7 @@
 - `[Done]` `74_d240f92` `NV130` fused `GET_ROWS(F16) + RESHAPE + FILL + LIGHTNING_INDEXER` (`NV_OPT_LI_FUSED_POOL`, `REG:48 STACK:0`): eliminates `151.9 us/layer` `k_get_rows_float<half,float>` F16->F32 dump + 2-barrier shared-K verify; `Qwen4` `nvfp4` KV `tg64` **`d=0 +4.60%`**, **`d=32k +7.78%`**, **`d=64k 60.78 -> 68.22 t/s (+12.22%)`**; MTP `n=2` `ms/rnd -1.42..-1.52%`
 - `[Done]` `75_69dbdfa` `NV130` sparse FP16 `-inf` mask skip in `flash_attn_ext_vec_hfma2` (`NV_OPT_FA`, `REG:179 STACK:0`, down from `REG:213`, `4496/4496` `FLASH_ATTN_EXT` PASS): `Qwen4` `nvfp4` KV `tg64` **`d=32k +4.16%`**, **`d=64k 67.62 -> 73.45 t/s (+8.63%)`** (`+20.8..+23.9%` vs `72_505f141`); `3.8-FN` MTP2 `ms/rnd -0.54%`
 - `[Done]` `76_3297373` `NV130` single-CTA register-cached `12/10/10` radix `top_k` (`NV_OPT_TOPK_1CTA`, `REG:64 STACK:0`, `534/534` `TOP_K` PASS, `ne=16384` `54.32 -> 20.89 us -61.5%`): `Qwen4` `nvfp4` KV `tg64` **`d=32k 73.87 -> 76.44 (+3.49%)`**, **`d=64k 71.69 -> 73.84 (+2.99%)`**; MTP2 code `ms/rnd 21.80 -> 21.55 (-1.13%)`
+- `[Done]` `77_0ac02fb` `NV130` bypass dense `cuBLAS` `NV_OPT_FA_GEMM` for sparse `TOP_K_MASK` and `K < 4096` (767/767 char-exact): `Qwen4` `-ub 2048` `pp2048` **`d=24k 1171.36 -> 1449.61 (+23.75%)`**, **`d=64k 818.62 -> 1340.87 (+63.80%)`** (`+23.3%` vs `ub=512`); dense `Muse-Glimmer` `d=0` `473.81 -> 483.48 (+2.04%)`, keeps `d=32k` `360.89`
 
 ## Queue
 - `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` (`BN=3` lacks prefetch `DO_PF=false`, 64 CTAs) & `hc_down_scale_silu_packed` (Phase 2C)

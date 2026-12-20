@@ -525,6 +525,18 @@
     - Real kernel hit `STACK:192..200` on `BN=3` with `#pragma unroll 4` (`cuobjdump`). Reverting to `#pragma unroll (BN == 1 ? 4 : 1)` gave `0` spills across all `sm_60/61/75` functions.
     - Paired ABBAAB (`bins/76_3297373` vs `build-exp`, 2xP100 PL 250W): `qwen4 tg128` flat (`OFF2 85.02` vs `ON 84.98/85.12`); **`qwen4 mtp2 code` `ms/rnd` `21.33 -> 21.72 (+1.84%)`**, **`prose` `21.52 -> 21.78 (+1.22%)`**, `3.8-FN` flat (`32.46 -> 32.50`, `+0.11%`). Discarded.
 
+- **2026-12-20 -- `NV130` Bypass dense `cuBLAS` `NV_OPT_FA_GEMM` on sparse `TOP_K_MASK` and `K < 4096` (`77_0ac02fb`):**
+  - `ggml/src/ggml-cuda/nv130-fattn-gemm.cu` (gated by existing `NV_OPT_FA_GEMM`, default ON):
+    - Root cause (`nsys` `prof_pp64k_ub512.sqlite` vs `prof_pp64k_ub2048.sqlite`): at `ub=2048 d=65536`, `Qwen4` (`Q->ne[1] >= 640 && K->ne[1] >= 2048`) routed into `nv130-fattn-gemm.cu`, a dense chunked cuBLAS HGEMM FlashAttention with no `-inf` sparse skip. It spent **`~15.9 s`** (`maxwell_hgemm_256x128_tn` +5.3s, `128x64_nn` 7.0s, `online_softmax` 3.2s, `accum_o` 0.4s) vs **`2.84 s`** on `flash_attn_tile_hfma2` (**5.6x slower**), tanking `pp2048 @ d=65536` from `1087.5 -> 818.6 t/s (-24.7%)`.
+    - Fix: raise `K->ne[1]` floor `2048 -> 4096` and walk `mask->view_src` rejecting `GGML_OP_TOP_K_MASK`.
+    - Verification (2xP100 PL 250W, default `NV_OPT_FA_GEMM=1`, `nvfp4` KV, `-b 2048 -ub 2048`):
+      - `Qwen4 UD-Q4_K_M` `pp2048` **`d=0`**: **`1567.18 t/s`** (`+21.1%` vs `ub=512` `1293.99`).
+      - `Qwen4 UD-Q4_K_M` `pp2048` **`d=24576`**: **`1449.61 t/s`** (**`+23.75%`** vs old `ub=2048` `1171.36`, `+22.1%` vs `ub=512` `1187.38`).
+      - `Qwen4 UD-Q4_K_M` `pp2048` **`d=65536`**: **`1340.87 t/s`** (**`+63.80%`** vs old `ub=2048` `818.62`, `+23.3%` vs `ub=512` `1087.51`).
+      - `Muse-Glimmer NVFP4` (dense) `pp2048` `d=0`: **`483.48 t/s`** (`+2.04%` vs `473.81`); `d=32768`: **`360.89 t/s`** (keeps dense `+1.4%` win vs `FA_GEMM=0` `355.88`).
+      - Greedy `--temp 0` (`76 ub=512` vs `77 ub=2048`): **767/767 char-exact match**.
+
+
 
 
 
