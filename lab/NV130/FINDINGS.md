@@ -760,6 +760,14 @@
     - Greedy `--temp 0` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/88_772e719` vs `build-exp/bin`): `LCP A1-vs-A2=530/530`, **`LCP A1-vs-B1=530/530`**.
     - Warmed paired ABBA `llama-bench` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/88_772e719` vs `build-exp/bin`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`): `pp4` `132.53->132.36` (`-0.13%`), **`pp5` `137.93->138.51 (+0.42%)`**, **`pp6` `136.93->145.20 (+6.04%)`**, **`pp7` `147.31->154.04 (+4.57%)`**, **`pp8` `162.90->169.54 (+4.08%)`**.
 
+- **`Qwen4` HC `hc_sigmoid_ftz_sm60` + `RPC=16` (`nv130-norm-fp4.cu`, 2026-12-20, KEPT)**:
+  - Dead-ends rejected via `nsys` on `Qwen4 UD-Q4_K_M pp4`:
+    - `fp4_gemm_pair_h2_sm60` `__launch_bounds__(256, 3)` (reverted): `pp5` regressed `-2.16%` (`138.22->135.24`), `pp2/3` `-0.55%` (only `pp4 +0.42%`).
+    - `q8_0_hc_up_pre_hfma2_sm60` `DO_PF=(BN<=4)` (reverted): regressed `+2.2..+6.3%` (`18.75->19.52 us`, `19.81->21.05 us`).
+    - `q8_0_hc_down_scale_silu_packed_sm60` `(128,4)` (`REG:62->80`) and `256` thr (reverted): regressed `+2.1%` (`16.78->17.14 us`) and `+22.2%` (`16.78->20.50 us`).
+  - Kept (`ggml/src/ggml-cuda/nv130-norm-fp4.cu`): `hc_sigmoid_ftz_sm60` (`ex2/rcp.approx.ftz`, `#if NV130`) in HC `up_pre`/`down_scale_silu_packed` + `ROWS_PER_CTA=16` (`g=128, b=128`) on `q8_0_hc_up_pre_hfma2_sm60<BN> (!WQ8 && !WH2 && BN>1)` to eliminate `64`-CTA wave tail on 56 SMs.
+  - Verification: `cuobjdump` `STACK:0`; `nsys` `Qwen4 UD-Q4_K_M pp4` **`hc_up_pre<4,0,0,0> 18.75->18.27 us (-2.56%, 4.39->4.28 ms)`**, `hc_up_pre<4,0,0,1> 20.75->20.47 us (-1.35%)`, `hc_down_scale_silu_packed<4> 16.78->16.75 us (-0.18%)`; greedy `--temp 0` `LCP A1-vs-A2=528/528`, **`A1-vs-B1=528/528`**.
+
 
 
 

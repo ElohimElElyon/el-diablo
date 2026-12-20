@@ -2459,6 +2459,18 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
 // 64 CTAs (32 contiguous i0 per CTA = 1 exact block_q8_1), 512 threads/CTA
 // (16 warps, 2 rows/warp, 16 lanes/row -> exact 128B coalesced LDG.64 per super4).
 // ---------------------------------------------------------------------------
+static __device__ __forceinline__ float hc_sigmoid_ftz_sm60(float x) {
+#if NV130
+    float e, r;
+    const float k = -x * 1.4426950408889634f;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(k));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+    return r;
+#else
+    return 1.0f / (1.0f + expf(-x));
+#endif
+}
+
 template <int BN>
 __launch_bounds__(128, 8)
 static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
@@ -2538,7 +2550,7 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
         const float sv  = sum * scale + bias;
         scale_dst[int64_t(t) * M + row] = sv;
         if (row < n_lo) {
-            silu_dst[int64_t(t) * n_lo + row] = ggml_cuda_op_silu_single(sv);
+            silu_dst[int64_t(t) * n_lo + row] = sv * hc_sigmoid_ftz_sm60(sv);
         }
     }
 #else
@@ -3085,7 +3097,7 @@ static __global__ void q8_0_hc_up_pre_hfma2_sm60(
         const int                          n_embd,
         const float                        scale) {
 #if NV130
-    constexpr int ROWS_PER_CTA = (WRITE_Q8 || WRITE_H2 || BN > 1) ? 32 : (WRITE_FP4 ? 16 : 8);
+    constexpr int ROWS_PER_CTA = (WRITE_Q8 || WRITE_H2) ? 32 : (BN > 1 ? 16 : (WRITE_FP4 ? 16 : 8));
     constexpr int NTHREADS     = ROWS_PER_CTA * 8;
     constexpr bool DO_PF       = (BN == 1);
 
@@ -3240,7 +3252,7 @@ static __global__ void q8_0_hc_up_pre_hfma2_sm60(
 
             if (tl == 0) {
                 const float xv = __ldg(&xn[int64_t(t) * (4 * n_embd) + row]);
-                const float wv = 1.0f / (1.0f + expf(-gate_v));
+                const float wv = hc_sigmoid_ftz_sm60(gate_v);
                 mixed_acc[t] += xv * wv;
             }
         }
@@ -3485,7 +3497,7 @@ static __global__ void f16_hc_up_pre_hfma2_sm60(
 
             if (tl == 0) {
                 const float xv = __ldg(&xn[int64_t(t) * (4 * n_embd) + row]);
-                const float wv = 1.0f / (1.0f + expf(-gate_v));
+                const float wv = hc_sigmoid_ftz_sm60(gate_v);
                 mixed_acc[t] += xv * wv;
             }
         }
@@ -3671,7 +3683,7 @@ static __global__ void q8_0_hc_up_pre_q8_1(
 
             if (t16 == 0) {
                 const float xv = __ldg(&xn[int64_t(t) * (4 * n_embd) + row]);
-                const float wv = 1.0f / (1.0f + expf(-gate_v));
+                const float wv = hc_sigmoid_ftz_sm60(gate_v);
                 mixed_acc[t] += xv * wv;
             }
         }
@@ -4282,7 +4294,7 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
             constexpr bool WQ8  = decltype(wq8_tag)::value;
             constexpr bool WFP4 = decltype(wfp4_tag)::value;
             constexpr bool WH2  = decltype(wh2_tag)::value;
-            constexpr int  RPC  = (WQ8 || WH2 || BN > 1) ? 32 : (WFP4 ? 16 : 8);
+            constexpr int  RPC  = (WQ8 || WH2) ? 32 : (BN > 1 ? 16 : (WFP4 ? 16 : 8));
             const dim3 grid_sm60((unsigned int) (n_embd / RPC), 1, 1);
             q8_0_hc_up_pre_hfma2_sm60<BN, WQ8, WFP4, WH2><<<grid_sm60, RPC * 8, 0, ctx.stream()>>>(
                 reinterpret_cast<const super_q8_0_x4 *>(w_ptr),
