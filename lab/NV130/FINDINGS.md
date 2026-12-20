@@ -617,6 +617,22 @@
     - ABBA avg: `pp64 +1.74%`, `pp128 +3.07%`, `pp256 +2.00%`, `pp512 +4.92%`, `pp1024 +3.75%`, `pp2048 +0.77%` (some late-run thermal throttle on `B2/A2`).
   - Note: `bins/NN_<hash>/llama-bench` embeds `RUNPATH=build-exp/bin`; always use `LD_LIBRARY_PATH=<snap>` or env kill-switch for true A/B.
 
+- **FP16 Dense `Reg-Y + .H0_H0/.H1_H1` Generalized (`M >= 1024, N = 9..64` vs cuBLAS, Task 03, 2026-12-20)**:
+  - Changes (`ggml/src/ggml-cuda/nv130-q-hfma2.cu` only, `sm_60` isolated, default-ON `NV_OPT_F16_REGY`, `STACK:0 LOCAL:0` across all 1854 functions, `SHARED:4608`, `REG:112..167`, `2883/2883` `MUL_MAT` PASS):
+    - Added `f16_gemm_regy_sm60<BM, BN, THR, BK, K_CHUNK, STREAM_K, MIN_CTAS>` (`K_CHUNK=256/512`, `GROUP_M=8` 2D grid with zero `cudaMemsetAsync`/atomics when `!STREAM_K`, `int` Stream-K loop + `load_y_direct` without `pf_y` on `BN=64, THR=64, STREAM_K=true` to eliminate an 8B register spill) reusing `q_regy_get_or_pack_y` (`y_pack_cache`).
+    - Kept thin-M `f16_gemm_regy_fine_sk_sm60` (`M in [128,384], N in [256,512], K>=4096`) intact and gated by `NV_OPT_F16_REGY`.
+    - Strictly respects `ggml_prec_get_acc(dst) != GGML_PREC_F32`, contiguous 2D non-batched (`ne02/03/12/13==1`), 16B-aligned `src0`.
+    - Env knobs: `NV_OPT_F16_REGY` (default ON), `NV_OPT_F16_REGY_MIN_M=1024`, `NV_OPT_F16_REGY_MIN_N=9`, `NV_OPT_F16_REGY_MAX_N=64`, `NV_OPT_F16_REGY_SK_MIN_TILES=224`, `NV_OPT_F16_REGY_FORCE_SK=-1`, `NV_OPT_F16_REGY_KC=0`; `use_sk = (tiles_m < 168)` for `N <= 64`.
+  - Numerical accuracy (`scratch/mb_f16_regy acc`, vs CPU, incl. `M=513/700/1025`, `N=33/129/257`, `wscale=10/100`): all finite; `Reg-Y` is 30-50% more accurate than cuBLAS FP16 on every shape (`l2_rel=1.09e-3..1.93e-3` vs cuBLAS `1.70e-3..3.08e-3`; `wscale=100` `max_abs=0.983` vs cuBLAS `2.420`).
+  - Greedy `--temp 0` coherence (`Qwen4-35B-A3B UD-Q4_K_M`, `2x P100 -sm tensor -fa 1 -c 2048 -b 512 -ub 512 -n 128 --single-turn`): coherent output; `OFF1-vs-OFF2 = 1145/1523`, `OFF1-vs-ON = 1145/1522` (diverges at the same first generated token as `OFF1-vs-OFF2`).
+  - Microbench (`CUDA0`, 250W, `scratch/mb_f16_regy`, `Reg-Y` vs `el-diablo` cuBLAS FP16):
+    - `N=9..64` wins all 40/40 cells across `M >= 1024`: `m_kv (1024x5120)` `+30.9..+91.8%`, `ple_v (2048x2048)` `+6.8..+89.8%`, `dn_qkv (5120x5120)` `+24.4..+100.3%`, `ple_k (8192x2048)` `+57.3..+127.4%`, `q38_f (17408x5120)` `+3.5..+22.7%`.
+    - `M=512, K=2048` regresses (`-18.7..-36.6%` at `N=16/64`) due to Stream-K contention -> default `MIN_M=1024`.
+    - `N=128..2048`: `el-diablo`'s tuned cuBLAS FP16 already reaches `12.0..16.2 TF` (vs naive `DFALT` `8.66..13.20 TF` in `exp18`), beating `Reg-Y 2D` (`10.3..14.4 TF`) on most shapes -> default `MAX_N=64` (opt-in up to `2048` via `NV_OPT_F16_REGY_MAX_N`).
+  - Warmed paired ABBA `llama-bench` (`NV_OPT_F16_REGY=0` vs `1`, `2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -t 8`):
+    - `Qwen4-35B-A3B UD-Q4_K_M` (`-r 5`, 2 runtime `BF16->F16` tensors `ple_key (2048,8192)` + `ple_value (2048,2048)`): **`pp16 348.64 -> 350.53 (+0.54%)`**, **`pp32 502.21 -> 505.00 (+0.56%)`**, **`pp48 588.72 -> 591.78 (+0.52%)`**, **`pp64 687.70 -> 690.16 (+0.36%)`** (`pp128/pp512` flat, `-0.09..-0.13%`).
+    - `Qwen3.8-27B-NVFP4-QAD-MTP`: flat (`-0.03..+0.05%`; its 9 big `BF16->F16` tensors are `token_embd` lookup and inactive `blk.64` MTP).
+
 
 
 
