@@ -578,7 +578,22 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
 
     // Gather SPLIT_AXIS_0 logits from target's tensor-split Meta LM head onto draft backend 0
     // before padded-vocab slicing, DFlash2 top-k selector, DSpark Markov head, or backend samplers.
-    if (model.output == nullptr && !model.dev_output_is_meta() &&
+    // DFlash2 can skip this 2.98 MB gather by running sharded top_k on Meta (NV_OPT_DF2_SHARD_TOPK).
+    static const bool opt_df2_shard_topk = []() {
+        const char * v = std::getenv("NV_OPT_DF2_SHARD_TOPK");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    const bool df2_sharded_topk =
+        opt_df2_shard_topk &&
+        model.dflash_selector_hidden != nullptr &&
+        !model.d2t &&
+        cur->ne[0] == (int64_t) model.vocab.n_tokens() &&
+        cur->ne[1] <= 16 &&
+        hparams.f_logit_scale == 0.0f &&
+        (hparams.f_final_logit_softcapping <= 0.0f || hparams.dflash_softcap_post) &&
+        samplers.empty();
+    if (!df2_sharded_topk &&
+            model.output == nullptr && !model.dev_output_is_meta() &&
             cparams.ctx_other != nullptr && llama_get_model(cparams.ctx_other)->dev_output_is_meta() &&
             sched != nullptr && ggml_backend_sched_get_n_backends(sched) > 0 &&
             (model.dflash_selector_hidden || model.dspark_markov_w1 || !samplers.empty() ||

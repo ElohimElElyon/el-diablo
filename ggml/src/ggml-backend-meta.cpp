@@ -1179,11 +1179,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
         switch (tensor->op) {
             case GGML_OP_NONE: {
                 if (tensor->view_src != nullptr) {
-                    // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state_impl(stc, tensor->view_src, assume_sync);
-                } else {
-                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                    // full-tensor view created with ggml_view_tensor, transparent for the split state;
+                    // sched dep nodes preserve the original tensor in src[0], while view_src may be root-folded
+                    const ggml_tensor * base = (tensor->src[0] != nullptr && ggml_are_same_shape(tensor, tensor->src[0])) ? tensor->src[0] : tensor->view_src;
+                    return ggml_backend_meta_get_split_state_impl(stc, base, assume_sync);
                 }
+                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
             } break;
             case GGML_OP_DUP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
@@ -1266,7 +1267,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
             } break;
             case GGML_OP_GET_ROWS: {
                 if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
-                        tensor->src[0]->ne[0] == 1 && ggml_n_dims(tensor->src[1]) == 1) {
+                        tensor->src[0]->ne[0] == 1 && ggml_n_dims(tensor->src[1]) <= 2 &&
+                        tensor->src[0]->ne[2] == tensor->src[1]->ne[1] && tensor->src[0]->ne[3] == 1) {
                     ggml_backend_meta_split_state ret = {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
                     for (size_t j = 0; j < n_bufs; j++) {
                         ret.ne[j] = src_ss[1].ne[j];
@@ -1329,7 +1331,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
                 split_state = handle_per_row(src_ss);
             } break;
             case GGML_OP_TOP_K: {
-                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && ggml_n_dims(tensor->src[0]) == 1) {
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && ggml_n_dims(tensor->src[0]) <= 2) {
                     ggml_backend_meta_split_state ret = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
                     size_t n_active = 0;
                     for (size_t j = 0; j < n_bufs; j++) {
