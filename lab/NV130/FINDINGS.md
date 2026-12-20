@@ -740,6 +740,16 @@
       - `Qwen4 UD-IQ1_S`: `pp4/5/6/8` flat (`±0.2%`, `M~288` stays on `mul_mat_vec_q`).
       - `Qwen4 UD-Q4_K_M`: `pp4` `222.88->222.22 t/s` (`-0.30%`, untouched), **`pp8` `308.71->310.70 t/s (+0.65%)`** (`A1=308.83, B1=310.48, B2=310.92, A2=308.58`).
 
+- **`FP8` `r1k8` `launch_bounds(128,4)` Fix (`fp8_gemm_r1k8_sm60`, 2026-12-20, KEPT)**:
+  - Root cause: `__launch_bounds__(128, (BN <= 4) ? 8 : 4)` in `ggml/src/ggml-cuda/nv130-fp8.cu:141` forced 8 CTAs/SM (`64`-reg cap) for `BN<=4`, throttling `w[16]` + `x_sh` ILP on `sm_60` even with `STACK:0`.
+  - Fix: changed to `__launch_bounds__(128, 4)` (1-line change, unlocks `88` regs at `BN=4`, `71` at `BN=3`, `51` at `BN=2`).
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: 8/8 `sm_60` `fp8_gemm_r1k8_sm60` instantiations `STACK:0 SHARED:0 LOCAL:0` (`BN=2: REG 47->51/56`, `BN=3: 56->71`, `BN=4: 62->88/86`, `BN=5: 88/106`).
+    - `test-backend-ops test -o MUL_MAT -p "type_a=f8_e4m3"`: **`132/132 PASS`**.
+    - `test-backend-ops perf` (`m=4096, k=14336`): `N=2` `113.60->114.02 us` (`2.06 TF`, flat), **`N=3` `168.08->117.30 us` (`2.10->3.00 TF, +43.3%`)**, **`N=4` `202.01->122.53 us` (`2.33->3.83 TF, +64.9%`)**, `N=5` `166.41->166.32 us` (flat), `N=8` `264.61->265.17 us` (flat).
+    - Greedy `--temp 0` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/87_8b50704` vs `build-exp/bin`): `LCP A1-vs-A2=530/530`, **`LCP A1-vs-B1=530/530`** (char-exact).
+    - Warmed paired ABBA `llama-bench` (`Qwen3.8-27B-NVFP4-QAD-MTP`, 94 dense `F8_E4M3` tensors, `bins/87_8b50704` vs `build-exp/bin`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`): `pp2` `82.16->82.12` (`-0.05%`), **`pp3` `105.25->110.02 t/s (+4.54%)`**, **`pp4` `125.71->132.24 t/s (+5.19%)`**, `pp5` `137.79->138.25` (`+0.33%`).
+
 
 
 

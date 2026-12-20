@@ -138,7 +138,7 @@ static __global__ void fp8_pack_y_eo_sm60(
 // High-BW NV130 FP8 GEMM for 2 <= N <= 6: R1 x K8 coalesced 256B row loads, pre-packed half2 Y,
 // per-superblock FP32 flush (overflow-safe), zero SMEM, zero barriers.
 template <int BN, bool SPLIT_K = false>
-__launch_bounds__(128, (BN <= 4) ? 8 : 4)
+__launch_bounds__(128, 4)
 static __global__ void fp8_gemm_r1k8_sm60(
         const uint8_t * __restrict__ W_ptr, const half2 * __restrict__ Yh_ptr, float * __restrict__ D_ptr,
         const float * __restrict__ d_scale,
