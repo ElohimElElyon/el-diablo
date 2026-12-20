@@ -1054,6 +1054,57 @@ static __device__ __forceinline__ void q_hfma2_load_tile_w(
             sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hfma2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1024), h_dw, h_off);
             sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hfma2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1024), h_dw, h_off);
         }
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+        const int sb = b32 >> 3;
+        const int ib = b32 & 7;
+        const block_iq2_xxs * blk = reinterpret_cast<const block_iq2_xxs *>(row_ptr) + sb;
+        const uint16_t * q2 = blk->qs + 4 * ib;
+        const uint32_t aux32 = q_hfma2_load_u32_b2(q2 + 2);
+        const uint16_t qs_w  = __ldg(&q2[w_h]);
+        const float d = __half2float(__ldg(&blk->d)) * (0.5f + (float) (aux32 >> 28)) * 0.25f;
+        const half2 h_dw    = __float2half2_rn(d);
+        const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+        const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xxs_grid;
+        const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int il = w_h * 2 + t;
+            const uint64_t g64  = lut[(qs_w >> (8 * t)) & 0xFFu];
+            const uint8_t sbyte = ks[(aux32 >> (7 * il)) & 127u];
+            const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+            const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+            const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64)) ^ signs0, signs0)) ^ 0x80808080u;
+            const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64 >> 32)) ^ signs1, signs1)) ^ 0x80808080u;
+            sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+        }
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+        const int sb = b32 >> 3;
+        const int ib = b32 & 7;
+        const block_iq2_xs * blk = reinterpret_cast<const block_iq2_xs *>(row_ptr) + sb;
+        const uint32_t q32 = q_hfma2_load_u32_b2(blk->qs + 4 * ib + w_h * 2);
+        const uint8_t  sc8 = __ldg(&blk->scales[ib]);
+        const float d = __half2float(__ldg(&blk->d)) * (0.5f + (float) ((sc8 >> (4 * w_h)) & 0xF)) * 0.25f;
+        const half2 h_dw    = __float2half2_rn(d);
+        const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+        const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xs_grid;
+        const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const uint32_t qw   = (q32 >> (16 * t)) & 0xFFFFu;
+            const uint64_t g64  = lut[qw & 511u];
+            const uint8_t sbyte = ks[qw >> 9];
+            const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+            const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+            const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64)) ^ signs0, signs0)) ^ 0x80808080u;
+            const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64 >> 32)) ^ signs1, signs1)) ^ 0x80808080u;
+            sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+            sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+        }
     }
 }
 #endif
@@ -1206,10 +1257,11 @@ static bool q_hfma2_dispatch_type(
 
     const int n_b32 = (int) (ne00 >> 5);
 
-    if constexpr (TYPE != GGML_TYPE_IQ4_XS && TYPE != GGML_TYPE_IQ4_NL &&
-                  TYPE != GGML_TYPE_IQ2_S  && TYPE != GGML_TYPE_IQ3_XXS &&
-                  TYPE != GGML_TYPE_IQ3_S  && TYPE != GGML_TYPE_IQ1_S &&
-                  TYPE != GGML_TYPE_IQ1_M  && TYPE != GGML_TYPE_Q2_0) {
+    if constexpr (TYPE != GGML_TYPE_IQ4_XS  && TYPE != GGML_TYPE_IQ4_NL &&
+                  TYPE != GGML_TYPE_IQ2_XXS && TYPE != GGML_TYPE_IQ2_XS &&
+                  TYPE != GGML_TYPE_IQ2_S   && TYPE != GGML_TYPE_IQ3_XXS &&
+                  TYPE != GGML_TYPE_IQ3_S   && TYPE != GGML_TYPE_IQ1_S &&
+                  TYPE != GGML_TYPE_IQ1_M   && TYPE != GGML_TYPE_Q2_0) {
     if (ne11 <= 8) {
         const int rows_per_cta = (has_gate && ne11 > 4) ? 4 : ((has_gate || ne11 > 4) ? 8 : 16);
         const int64_t m_tiles = (ne01 + rows_per_cta - 1) / rows_per_cta;
@@ -5276,6 +5328,9 @@ bool ggml_cuda_mul_mat_q_hfma2(
     if ((src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M) && !nv_opt_iq1_regy()) {
         return false;
     }
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS) && !nv_opt_iq2x_regy()) {
+        return false;
+    }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!nv_is_130(cc)) {
@@ -5289,6 +5344,7 @@ bool ggml_cuda_mul_mat_q_hfma2(
     GGML_TENSOR_BINARY_OP_LOCALS;
     const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
                        src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS ||
+                       src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
                        src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS ||
                        src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ1_S ||
                        src0->type == GGML_TYPE_IQ1_M);
@@ -5348,10 +5404,11 @@ bool ggml_cuda_mul_mat_q_hfma2(
         : (((ne00 % 256) == 0)
             ? nv_opt_regy_max_n()
             : ((src0->type == GGML_TYPE_Q6_K) ? nv_thresh::q_hfma2_q6k_max : nv_thresh::q_hfma2_max_batch));
-    const bool tiled_only = (src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ4_NL ||
-                             src0->type == GGML_TYPE_IQ2_S  || src0->type == GGML_TYPE_IQ3_XXS ||
-                             src0->type == GGML_TYPE_IQ3_S  || src0->type == GGML_TYPE_IQ1_S ||
-                             src0->type == GGML_TYPE_IQ1_M  || src0->type == GGML_TYPE_Q2_0);
+    const bool tiled_only = (src0->type == GGML_TYPE_IQ4_XS  || src0->type == GGML_TYPE_IQ4_NL ||
+                             src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+                             src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
+                             src0->type == GGML_TYPE_IQ3_S   || src0->type == GGML_TYPE_IQ1_S ||
+                             src0->type == GGML_TYPE_IQ1_M   || src0->type == GGML_TYPE_Q2_0);
     const int64_t min_n = tiled_only
         ? std::max<int64_t>(9, (env_min_n >= 0) ? env_min_n : default_min_n)
         : ((env_min_n >= 0) ? env_min_n : default_min_n);
@@ -5424,6 +5481,12 @@ bool ggml_cuda_mul_mat_q_hfma2(
             case GGML_TYPE_IQ1_M:
                 if (ch == 0) return q_try_dense_regy_all_sm60<GGML_TYPE_IQ1_M,   false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
                 return q_hfma2_dispatch_type<GGML_TYPE_IQ1_M,   false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+            case GGML_TYPE_IQ2_XXS:
+                if (ch == 0) return q_try_dense_regy_all_sm60<GGML_TYPE_IQ2_XXS, false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+                return q_hfma2_dispatch_type<GGML_TYPE_IQ2_XXS, false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+            case GGML_TYPE_IQ2_XS:
+                if (ch == 0) return q_try_dense_regy_all_sm60<GGML_TYPE_IQ2_XS,  false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
+                return q_hfma2_dispatch_type<GGML_TYPE_IQ2_XS,  false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
             case GGML_TYPE_Q2_0:
                 if (ch == 0) return q_try_dense_regy_all_sm60<GGML_TYPE_Q2_0,    false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
                 return q_hfma2_dispatch_type<GGML_TYPE_Q2_0,    false>(ctx, src0, src1, out_dst, gate, glu_op, glu_limit, w_ptr, g_ptr, false);
@@ -6269,6 +6332,27 @@ struct q_hfma2_sb_cache {
             iq4_sh = __ldg(&sc[ib >> 1]);
             iq_qh8 = __ldg(&blk->qh[2 * ib + w_h]);
             iq_q32 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(blk->qs + 4 * ib + w_h * 2));
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq2_xxs * blk = reinterpret_cast<const block_iq2_xxs *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw = __ldg(&blk->d);
+            }
+            const uint16_t * q2 = blk->qs + 4 * ib;
+            iq_aux = q_hfma2_load_u32_b2(q2 + 2);
+            iq_q32 = (uint32_t) __ldg(&q2[w_h]);
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq2_xs * blk = reinterpret_cast<const block_iq2_xs *>(row_ptr) + sb;
+            if (ib == 0) {
+                d_raw = __ldg(&blk->d);
+            }
+            iq_sc8 = __ldg(&blk->scales[ib]);
+            iq_q32 = q_hfma2_load_u32_b2(blk->qs + 4 * ib + w_h * 2);
         } else if constexpr (TYPE == GGML_TYPE_Q6_K && X_PADDED) {
             const int sb      = b32 >> 3;
             const int b_in_sb = b32 & 7;
@@ -6511,6 +6595,54 @@ struct q_hfma2_sb_cache {
                 sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hfma2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1024), h_dw, h_off);
                 sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hfma2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1024), h_dw, h_off);
             }
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+            const int ib = b32 & 7;
+            if (ib == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const float d = d_sb * (0.5f + (float) (iq_aux >> 28)) * 0.25f;
+            const half2 h_dw    = __float2half2_rn(d);
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xxs_grid;
+            const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const int il = w_h * 2 + t;
+                const uint64_t g64  = lut[(iq_q32 >> (8 * t)) & 0xFFu];
+                const uint8_t sbyte = ks[(iq_aux >> (7 * il)) & 127u];
+                const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+                const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+                const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64)) ^ signs0, signs0)) ^ 0x80808080u;
+                const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64 >> 32)) ^ signs1, signs1)) ^ 0x80808080u;
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            }
+        } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+            const int ib = b32 & 7;
+            if (ib == 0) {
+                d_sb = __half2float(d_raw);
+            }
+            const float d = d_sb * (0.5f + (float) ((iq_sc8 >> (4 * w_h)) & 0xF)) * 0.25f;
+            const half2 h_dw    = __float2half2_rn(d);
+            const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
+            const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xs_grid;
+            const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const uint32_t qw   = (iq_q32 >> (16 * t)) & 0xFFFFu;
+                const uint64_t g64  = lut[qw & 511u];
+                const uint8_t sbyte = ks[qw >> 9];
+                const int signs0 = __vcmpne4(((sbyte & 0x03) << 7) | ((sbyte & 0x0C) << 21), 0);
+                const int signs1 = __vcmpne4(((sbyte & 0x30) << 3) | ((sbyte & 0xC0) << 17), 0);
+                const uint32_t u0 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64)) ^ signs0, signs0)) ^ 0x80808080u;
+                const uint32_t u1 = static_cast<uint32_t>(__vsub4(static_cast<int>(static_cast<uint32_t>(g64 >> 32)) ^ signs1, signs1)) ^ 0x80808080u;
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u0       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 0) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u0 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 0] = __hmul2(q_hfma2_u16_bias1024_to_h2( u1       & 0x00FF00FFu, h_m1152), h_dw);
+                sW_row[w_h * 8 + (t * 2 + 1) * 2 + 1] = __hmul2(q_hfma2_u16_bias1024_to_h2((u1 >> 8) & 0x00FF00FFu, h_m1152), h_dw);
+            }
         } else if constexpr (TYPE == GGML_TYPE_Q6_K && X_PADDED) {
             const int b_in_sb = b32 & 7;
             const int b_pair  = b_in_sb & 1;
@@ -6581,8 +6713,8 @@ static __global__ void q_dense_regy_all_sm60(
     constexpr int SW_STRIDE = BM + 8;
 
     __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
-    __shared__ alignas(16) uint32_t s_iq_lut[(TYPE == GGML_TYPE_IQ1_S || TYPE == GGML_TYPE_IQ1_M) ? 2048 : ((TYPE == GGML_TYPE_IQ3_S) ? 512 : ((TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1))];
-    __shared__ uint8_t s_iq_ksgn[(TYPE == GGML_TYPE_IQ3_XXS) ? 128 : 1];
+    __shared__ alignas(16) uint32_t s_iq_lut[(TYPE == GGML_TYPE_IQ1_S || TYPE == GGML_TYPE_IQ1_M) ? 2048 : ((TYPE == GGML_TYPE_IQ2_XS) ? 1024 : ((TYPE == GGML_TYPE_IQ3_S || TYPE == GGML_TYPE_IQ2_XXS) ? 512 : ((TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1)))];
+    __shared__ uint8_t s_iq_ksgn[(TYPE == GGML_TYPE_IQ3_XXS || TYPE == GGML_TYPE_IQ2_XXS || TYPE == GGML_TYPE_IQ2_XS) ? 128 : 1];
 
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, lm = lane & 7, ln = lane >> 3;
     const uint32_t * s_lut  = nullptr;
@@ -6593,6 +6725,21 @@ static __global__ void q_dense_regy_all_sm60(
             reinterpret_cast<uint4 *>(s_iq_lut)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq1s_grid_gpu)[i]);
         }
         s_lut = s_iq_lut;
+        __syncthreads();
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+        #pragma unroll
+        for (int i = tid; i < 256; i += 128) {
+            reinterpret_cast<uint4 *>(s_iq_lut)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq2xs_grid)[i]);
+        }
+        s_iq_ksgn[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = s_iq_lut;
+        s_ksgn = s_iq_ksgn;
+        __syncthreads();
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+        reinterpret_cast<uint4 *>(s_iq_lut)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq2xxs_grid)[tid]);
+        s_iq_ksgn[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = s_iq_lut;
+        s_ksgn = s_iq_ksgn;
         __syncthreads();
     } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
         reinterpret_cast<uint4 *>(s_iq_lut)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3s_grid)[tid]);
@@ -6858,6 +7005,21 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
             reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq1s_grid_gpu)[i]);
         }
         s_lut = smem_dyn;
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+        #pragma unroll
+        for (int i = tid; i < 256; i += 128) {
+            reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq2xs_grid)[i]);
+        }
+        uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 1024);
+        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = smem_dyn;
+        s_ksgn = ks_dst;
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+        reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq2xxs_grid)[tid]);
+        uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 512);
+        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = smem_dyn;
+        s_ksgn = ks_dst;
     } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
         reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3s_grid)[tid]);
         s_lut = smem_dyn;
@@ -7126,6 +7288,21 @@ static __global__ void q_mmid_regy64_sm60(
             reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq1s_grid_gpu)[i]);
         }
         s_lut = smem_dyn;
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
+        #pragma unroll
+        for (int i = tid; i < 256; i += 128) {
+            reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq2xs_grid)[i]);
+        }
+        uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 1024);
+        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = smem_dyn;
+        s_ksgn = ks_dst;
+    } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
+        reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq2xxs_grid)[tid]);
+        uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 512);
+        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        s_lut  = smem_dyn;
+        s_ksgn = ks_dst;
     } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
         reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3s_grid)[tid]);
         s_lut = smem_dyn;
@@ -7310,6 +7487,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
     if (!nv_opt_q()) return false;
     if ((src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M) && !nv_opt_iq1_regy()) return false;
+    if ((src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS) && !nv_opt_iq2x_regy()) return false;
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!nv_is_130(cc)) return false;
@@ -7323,6 +7501,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     GGML_TENSOR_BINARY_OP_LOCALS;
     const bool is_k = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ||
                        src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS ||
+                       src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
                        src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ3_XXS ||
                        src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ1_S ||
                        src0->type == GGML_TYPE_IQ1_M);
@@ -7444,7 +7623,10 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     const int64_t s1 = dst->nb[1] / sizeof(float);
     const int64_t s2 = dst->nb[2] / sizeof(float);
     const size_t lut_smem = (src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M) ? 8192u
-                          : ((src0->type == GGML_TYPE_IQ3_S) ? 2048u : ((src0->type == GGML_TYPE_IQ3_XXS) ? 1152u : 0u));
+                          : ((src0->type == GGML_TYPE_IQ2_XS) ? 4224u
+                          : ((src0->type == GGML_TYPE_IQ2_XXS) ? 2176u
+                          : ((src0->type == GGML_TYPE_IQ3_S) ? 2048u
+                          : ((src0->type == GGML_TYPE_IQ3_XXS) ? 1152u : 0u))));
 
     auto run_mmid_ch = [&](int ch, float * out_ptr) -> bool {
         const int  bn_c   = (ch == 3) ? 64 : ((ch == 1) ? 32 : 16);
@@ -7506,6 +7688,8 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
             case GGML_TYPE_IQ3_S:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ3_S>{},   false); return true;
             case GGML_TYPE_IQ1_S:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{},   false); return true;
             case GGML_TYPE_IQ1_M:   launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{},   false); return true;
+            case GGML_TYPE_IQ2_XXS: launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XXS>{}, false); return true;
+            case GGML_TYPE_IQ2_XS:  launch_type(std::integral_constant<ggml_type, GGML_TYPE_IQ2_XS>{},  false); return true;
             case GGML_TYPE_Q2_0:    launch_type(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{},    false); return true;
             default:                return false;
         }

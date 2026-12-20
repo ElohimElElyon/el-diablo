@@ -654,6 +654,19 @@
     - `UD-IQ1_S` (`48 IQ1_S + 16 IQ1_M` MoE tensors; clean `bins/82_574804d` & `OFF` vs `ON`, `-r 3..5`): `pp16` `207.9->275.5 (+32.5%)`, `pp64` `386.5->569.5 (+47.4%)`, `pp128` `544.2->828.3 (+52.2%)`, `pp256` `732.8->1089.2 (+48.6%)`, `pp512` `953.5->1365.8 (+43.3%)`, `pp1024` `1118.9->1546.3 (+38.2%)`, `pp2048` `1266.3->1697.8 (+34.1%)`, `tg64` `70.1->71.6 (+2.1%)` (`A1` in `-r 5` ABBA ran cold vs `A2`/`82_574804d`; reported against clean `A2`/`82_574804d` baseline).
     - `UD-IQ1_M` (`16 IQ1_M` MoE tensors; paired ABBA `-r 5`, `A1==A2` within `0.1%`): `pp16` `204.7->260.4 (+27.2%)`, `pp64` `376.8->544.9 (+44.6%)`, `pp128` `498.0->784.9 (+57.6%)`, `pp256` `641.4->1027.4 (+60.2%)`, `pp512` `814.1->1289.4 (+58.4%)`, `pp1024` `981.5->1447.8 (+47.5%)`, `pp2048` `1166.8->1585.1 (+35.9%)`, `tg64` `69.27->68.96 (-0.45%)`.
 
+- **IQ2_XXS & IQ2_XS SMEM-LUT + `Reg-Y` + Stream-K (Dense & MoE `MUL_MAT_ID`, 2026-12-20)**:
+  - Motivation: GGUF scan of 39 local models showed `IQ2_XXS` (`48`/`72` MoE tensors) and `IQ2_XS` (`8`/`24`) were the only remaining non-`HFMA2` tensor types actively used in `Qwen4-35B-A3B` `UD-IQ1_S`/`UD-IQ1_M`.
+  - Changes (`ggml/src/ggml-cuda/nv130-q-hfma2.cuh`, `nv130-q-hfma2.cu`, `ggml-cuda.cu`, `sm_60` isolated, default-ON `NV_OPT_IQ2X_REGY`):
+    - Added `GGML_TYPE_IQ2_XXS` (`2048 B` `iq2xxs_grid` + `128 B` `ksigns_iq2xs` = `2176 B` SMEM LUT) and `GGML_TYPE_IQ2_XS` (`4096 B` `iq2xs_grid` + `128 B` `ksigns_iq2xs` = `4224 B` SMEM LUT) to `ggml_cuda_is_q_hfma2_type`, `q_hfma2_load_tile_w`, `q_hfma2_sb_cache` (0 extra fields), `q_dense_regy_all_sm60`, `q_hfma2_tiled_mmid_sm60`, and `q_mmid_regy64_sm60`.
+    - Exact 2B-aligned `__ldg` loads for `block_iq2_xxs` (66B) and `block_iq2_xs` (74B); guarded `ggml_cuda_mul_mat_id_needs_sync` with `nv_opt_iq2x_regy()`.
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: **0 spills (`STACK:0 LOCAL:0`)** across `nv130-q-hfma2.cu.o` (2142 fns; `IQ2_XS dense regy`: `REG:166..167, SHARED:13440`), `ggml-cuda.cu.o` (12 fns), `fusion.cu.o` (3 fns).
+    - `test-backend-ops`: `MUL_MAT iq2_xxs`/`iq2_xs` 100% PASS, `MUL_MAT_ID iq2_xxs` **84/84**, `MUL_MAT_ID iq2_xs` **15/15** PASS (incl. `n=129` and `n=49` `q_mmid_regy64_sm60`).
+    - Greedy `--temp 0` coherence (`2x P100 -sm tensor -fa 1 -c 2048 -b 512 -ub 512 -n 128 --single-turn`): `UD-IQ1_S` `OFF1-vs-OFF2=1214/1511`, `OFF1-vs-ON=1214/1511`; `UD-IQ1_M` `OFF1-vs-OFF2=1138/1541`, `OFF1-vs-ON=1207/1536`.
+  - Warmed paired ABBA `llama-bench` (`NV_OPT_IQ2X_REGY=0` vs `1`, `2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -t 8 -r 5`, 250W):
+    - `UD-IQ1_S` (`48 IQ2_XXS + 8 IQ2_XS`; vs clean `A2` as `A1` ran cold on `pp128..512`): `pp16` `275.1->291.9 (+6.1%)`, `pp64` `572.4->595.3 (+4.0%)`, `pp128` `826.7->870.4 (+5.3%)`, `pp256` `1088.0->1158.0 (+6.4%)`, `pp512` `1365.4->1468.3 (+7.5%)`, `pp1024` `1544.3->1642.1 (+6.3%)`, `pp2048` `1702.2->1817.9 (+6.8%)` (`+43.6%` cumulative vs `82_574804d` `1266.3 t/s`); standalone `tg128` ABBA (`-r 7`): `72.43->72.47 (+0.06%)`.
+    - `UD-IQ1_M` (`72 IQ2_XXS + 24 IQ2_XS`; `A1==A2` within `0.1%`): `pp16` `260.5->285.6 (+9.6%)`, `pp64` `545.4->588.9 (+8.0%)`, `pp128` `784.4->857.8 (+9.4%)`, `pp256` `1027.9->1141.3 (+11.0%)`, `pp512` `1288.9->1464.2 (+13.6%)`, `pp1024` `1447.8->1632.4 (+12.8%)`, `pp2048` `1584.9->1810.1 (+14.2%)` (`+56.7%` cumulative vs `82_574804d` `1155.1 t/s`), `tg64` `69.03->68.82 (-0.30%)`.
+
 
 
 
