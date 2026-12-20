@@ -67,9 +67,9 @@
 - `[Done]` `73_2015aa2` `NV130` `q5k_gemv_sb1_r4_hfma2_sm60` (`NV_OPT_Q5K_SB1_R4`, 128 thr / 64 rows per CTA / 2-row pipelined, `REG:56 STACK:0`): microbench `-23..-30%` on `Q5_K sb1`; `Qwen4` MTP `n=2` `code` `108.2 -> 109.5 t/s (+1.14%, ms/rnd -1.03%)`, `prose` `ms/rnd 21.58 -> 20.98 (-2.78%)`, `tg128 86.8 -> 87.3 (+0.54%)`; `3.8-FN` MTP `n=2` `code` `+0.52%`
 - `[Done]` `74_d240f92` `NV130` fused `GET_ROWS(F16) + RESHAPE + FILL + LIGHTNING_INDEXER` (`NV_OPT_LI_FUSED_POOL`, `REG:48 STACK:0`): eliminates `151.9 us/layer` `k_get_rows_float<half,float>` F16->F32 dump + 2-barrier shared-K verify; `Qwen4` `nvfp4` KV `tg64` **`d=0 +4.60%`**, **`d=32k +7.78%`**, **`d=64k 60.78 -> 68.22 t/s (+12.22%)`**; MTP `n=2` `ms/rnd -1.42..-1.52%`
 - `[Done]` `75_69dbdfa` `NV130` sparse FP16 `-inf` mask skip in `flash_attn_ext_vec_hfma2` (`NV_OPT_FA`, `REG:179 STACK:0`, down from `REG:213`, `4496/4496` `FLASH_ATTN_EXT` PASS): `Qwen4` `nvfp4` KV `tg64` **`d=32k +4.16%`**, **`d=64k 67.62 -> 73.45 t/s (+8.63%)`** (`+20.8..+23.9%` vs `72_505f141`); `3.8-FN` MTP2 `ms/rnd -0.54%`
+- `[Done]` `76_3297373` `NV130` single-CTA register-cached `12/10/10` radix `top_k` (`NV_OPT_TOPK_1CTA`, `REG:64 STACK:0`, `534/534` `TOP_K` PASS, `ne=16384` `54.32 -> 20.89 us -61.5%`): `Qwen4` `nvfp4` KV `tg64` **`d=32k 73.87 -> 76.44 (+3.49%)`**, **`d=64k 71.69 -> 73.84 (+2.99%)`**; MTP2 code `ms/rnd 21.80 -> 21.55 (-1.13%)`
 
 ## Queue
-- `NV130`: `Qwen4` 64k decode single-CTA `top_k_radix_1row` (8.3% dev0, 10 launches + serial tid==0 loop)
 - `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` (`BN=3` lacks prefetch `DO_PF=false`, 64 CTAs) & `hc_down_scale_silu_packed` (Phase 2C)
 - `NV130`: `common/sampling.cpp` grammar + backend sampling lossless fast path (cut CPU logits transfer)
 - `NV130`: `ctx_dft` MTP cross-scheduler graph reuse with dedicated context sizing (fixing `ll-03`)

@@ -508,6 +508,18 @@
       - `Qwen4` MTP `n=2` `code` (`nvfp4` KV, short ctx): `ms/rnd 21.35 -> 21.36 (+0.06%)` (TG variance from `ml=2.36/2.40` vs `2.26/2.43`).
       - `3.8-FN` MTP `n=2` `code`: `ms/rnd` **`32.53 -> 32.35 ms (-0.54%)`**, TG `71.80 -> 71.40 (-0.56%)`.
 
+- **2026-12-20 -- `NV130` Single-CTA register-cached `12/10/10` radix `top_k` (`76_3297373`):**
+  - `ggml/src/ggml-cuda/top-k.cu` (`NV_OPT_TOPK_1CTA`, default ON):
+    - Root cause: `top_k_radix_cuda` launched 10 kernels per call (init + 4x hist + 4x select + gather), and `top_k_radix_select` ran a serial 256-iteration `while` loop on `tid==0` (`9.78 us x 4 = 39 us` at 64k, `~90 us/layer` wall time).
+    - Fix: `top_k_radix_1row_reg12_sm60<17>` (`BS=1024`, `ncols <= 17408`, covers 64k pooled indexer): single coalesced global read into register-resident `keys[17]`, 3-pass `12/10/10` radix (`4096` bins = `16.6 KB` SMEM), exact `-inf` (`0x007FFFFFu`) count folding in pass 0, parallel warp/block descending scan, tie-free early exit, and exact ascending column-order tie fill from registers (plus `top_k_radix_1row_sm60<1024, 8>` fallback for `17408 < ncols <= 65536`).
+    - Gates: `cuobjdump` **`REG:64 STACK:0 SHARED:16660 LOCAL:0`** (`sm_60`), `REG:39 STACK:0` (`1024,8`), `0` spills across all `sm_60/61/75` functions; `test-backend-ops TOP_K` **534/534 PASS** (incl. `ties=1`); `test-backend-ops perf` `ne=[16384,1]` **`54.32 -> 20.89 us (-61.5%)`**, `ne=[16384,16]` **`67.06 -> 21.07 us (-68.6%)`**; greedy `--temp 0` `OFF1-vs-OFF2=142`, `OFF1-vs-ON1=142`.
+    - Paired ABBA (2xP100 PL 250W, `GGML_SM60_AUTOTUNE=1`, `-sm tensor -fa 1`, `nvfp4` KV):
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=0`**: `83.00 -> 83.94 t/s (+1.12%)` (OFF2 `84.29`, neutral).
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=32768`**: **`73.87 -> 76.44 t/s (+3.49%)`**.
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=65536`**: **`71.69 -> 73.84 t/s (+2.99%)`**.
+      - `Qwen4` MTP `n=2` `code` (`nvfp4` KV, short ctx): `ms/rnd` **`21.80 -> 21.55 ms (-1.13%)`** (`TG 105.50 -> 116.90`, `ml` boosted on ON1); `prose` `ms/rnd` flat (`21.57 -> 21.58`, `+0.07%`).
+
+
 
 
 
