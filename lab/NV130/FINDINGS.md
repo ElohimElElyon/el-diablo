@@ -555,6 +555,33 @@
       - `Qwen4` MTP2 `code` (CPU sampling): `ms/rnd` **`21.46 -> 21.09 ms (-1.71%)`**.
       - `3.8-FN` MTP2 `code` (`--backend-sampling`): `ms/rnd` **`32.39 -> 32.08 ms (-0.96%)`**, TG **`70.90 -> 71.90 (+1.41%)`**.
 
+- **2026-12-20 -- `NV130` `Qwen3.8-27B-NVFP4` + `DFlash2-NVFP4` / `MTP` speculative opt series (`exp/qwen27b-draft-opt`, `a2a1ac01e..fd404ee3e`, not merged into `pushin-P`):**
+  - Target/draft setup: `2xP100` (`sm_60`), `-sm tensor -fa 1 -ctk nvfp4 -ctv nvfp4 -b 2048 -ub 2048 --spec-draft-n-ubatch 64`, `Qwen3.8-27B-NVFP4-QAD-MTP.gguf` + `Qwen3.8-27B-DFlash2-NVFP4.gguf` / `draft-mtp`.
+  - Commits (all default ON with `NV_OPT_*` kill-switches, `STACK:0 LOCAL:0`):
+    - `a2a1ac01e` (`NV_OPT_DFT_SPLIT_CKPT`): avoid target RAM checkpoint/replay for recurrent drafts.
+    - `0ef5a94f7` (`NV_OPT_FP4_B58`, `NV_OPT_FP8_B56`): tighten `BN=5..8` `pair_h2`/`shfl` occupancy and enable `PACK_GLU`.
+    - `3dfb03dd2` (`NV_OPT_DF2_SHARD_TOPK`): shard DFlash2 selector `top_k` + `get_rows` on Meta (batched 2D/3D ops; fixed `GGML_OP_NONE` split-state lookup following `tensor->src[0]`). Eliminated `1.49 MB x 2` DtoH + `2.98 MB` HtoD PCIe bounce.
+    - `39c2610dc` (`NV_OPT_META_MIRROR_D2D`): added `backend_src->iface.cpy_tensor_async` fallback in `ggml-backend.cpp` + `Meta MIRRORED -> CUDA` D2D path (`409600 B` `layer_inp_dev` `2.50 ms DtoH + 2.38 ms HtoD -> 0.12 ms DtoD`); packed selector `tk_s`+`val_s` via `ggml_concat` into 1 `768 B` gather.
+    - `f076395f6` (`NV_OPT_FP4_RPW4_ALL`): `RPW=4` for non-gated `ne01>=3072` at `N<=4` (`92/92` `nvfp4` PASS, `pp4 120.75 -> 122.74 t/s`).
+    - `2c9aba3ba` (`NV_OPT_FP4_NO_YD`, `NV_OPT_FP8_R1K8`): col-scaled `NO_YD` `pair_h2` (`col_amax` in norm pass, `BN=5 gate=1` `REG 110->96`) + `R1xK8` `SHFL` half2-Y FP8 GEMM (`0` SMEM, `0` sync, `0` spills, `ne11=2..5`, `132/132` `f8_e4m3` PASS). `pp2 70.76->81.27 (+14.85%)`, `pp3 97.29->106.26 (+9.22%)`, `pp4 120.58->126.20 (+4.66%)`, `pp5 128.72->134.73 (+4.67%)`.
+    - `fd404ee3e` (`NV_OPT_FP4_GATE_R1`): `RPW=1, HAS_GATE=true, PACK_GLU=false` at `N=5` only (`REG:64 STACK:0 LOCAL:0`, `occ=4` vs `RPW=2` `REG:104` `occ=2`). `pp5 135.07->138.68 (+2.67%, -0.97 ms/fwd)`, `DF2 n=4 46.41->45.51 ms/rnd`. `92/92` `nvfp4` PASS; greedy parity vs `B58=0,R1=0` matched ~160 tokens (`ml=3.24` both).
+  - Verify-logit DtoH (`--backend-sampling`, no code change): cut `-0.26..-0.97 ms/rnd` across `-n 384` matrix (`-0.96 ms/rnd` on `-n 256`: `39.77 -> 38.81 ms/rnd`).
+  - Final matrix (`fd404ee3e`, `-n 384`, `temp=0`, `ALL_OFF -> ON -> ON+BS`):
+    - `code` `MTP n=3`: `40.56 -> 39.25 -> 38.91 ms/rnd (+4.24%)`, `dr=5.64`, `ml=2.42`, `62.2 t/s`.
+    - `code` `DF2 n=3`: `42.13 -> 39.28 -> 38.78 ms/rnd (+8.65%)`, `dr=5.70`, `ml=2.47`, `63.7 t/s` (`ON` was `71.8 t/s @ ml=2.82`; earlier `-n 256` `ON+BS` was `79.1 t/s @ 38.81 ms/rnd, ml=3.07`).
+    - `code` `DF2 n=4`: `51.21 -> 44.90 -> 44.64 ms/rnd (+14.71%)`, `dr=6.60`, `ml=2.79`, `62.5 t/s`.
+    - `prose` `MTP n=3`: `40.54 -> 39.16 -> 38.73 ms/rnd (+4.69%)`, `dr=5.64`, `ml=2.37`, `61.2 t/s`.
+    - `prose` `DF2 n=3`: `42.05 -> 39.75 -> 38.78 ms/rnd (+8.43%)`, `dr=5.78`, `ml=2.42`, `62.4 t/s`.
+    - `prose` `DF2 n=4`: `51.29 -> 44.97 -> 44.59 ms/rnd (+15.02%)`, `dr=6.60`, `ml=3.09`, `69.3 t/s`.
+  - Dead-ends / deferred (do not re-test):
+    - `CUDA Graphs` on `sm_60` (reverted): 128 P2P ARs split target into ~128 subgraphs (`pp1 43.13->40.38`, `pp4 126.15->120.90`, `tg128 44.56->44.12`, `DF2 n=3 40.26->40.08 ms`).
+    - Fused P2P AR (`push+poll+add`): existing event-based AR (`14.87 us/AR`, `1.90 ms`) beat all polled variants (`16.55-20.58 us/AR`).
+    - `NV_OPT_FP4_GATE_R1` at `N=3,4` (lost `PACK_GLU`, `RPW=2` already `occ=4`), `N=6` (`+2.17%` but `STACK:8`), `N=7,8` (`occ=2`, slower).
+    - `NVFP4 R1xK8 occ=8 SHFL`, `50/50 SMEM+LDG`, and `all_LDG` (all slower than pure SMEM `pair_h2` due to L1 `32 B/clk` cap and 2x weights/byte).
+    - `DF2-NVFP4 n=6,7` (plateau/drop in `ml`, `n=3` wins end-to-end).
+    - `DFlash2` tensor-split (skipped, low ROI): `common/speculative.cpp:3246` resets `-sm tensor` to `NONE` unless `-devd` overrides; only `899.5 MB` FFN+attn match `llama-model.cpp` split rules (`204.8 MB` `attn_conv_proj`+`ffn_conv_proj`+`fc` unsplit), and `src/models/dflash2.cpp:178` disables `NV_OPT_DF2_SHARD_TOPK` when `model.dev_output_is_meta()`. Ideal ceiling `~0.8-1.0 ms/rnd` minus 10 P2P ARs.
+
+
 
 
 
