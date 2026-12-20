@@ -3085,14 +3085,20 @@ static __device__ __forceinline__ float iq4_eval_b32_sm60(
         const int sb = b32 >> 3;
         const int ib = b32 & 7;
         const block_iq4_xs * blk = reinterpret_cast<const block_iq4_xs *>(row_ptr) + sb;
-        const int sc = (((__ldg(&blk->scales_l[ib >> 1]) >> (4 * (ib & 1))) & 0xF) |
-                        (((__ldg(&blk->scales_h) >> (2 * ib)) & 3) << 4)) - 32;
-        dl = __half2float(__ldg(&blk->d)) * (float) sc;
-        const uint32_t * qp = reinterpret_cast<const uint32_t *>(blk->qs + 16 * ib);
-        q0 = __ldg(&qp[0]);
-        q1 = __ldg(&qp[1]);
-        q2 = __ldg(&qp[2]);
-        q3 = __ldg(&qp[3]);
+        // block_iq4_xs is 136 B (8-byte aligned); coalesce header + qs into 3x LDG.64 vs 7 scalar/u32 loads.
+        const uint2 hdr = __ldg(reinterpret_cast<const uint2 *>(blk));
+        const uint16_t d_bits = (uint16_t) (hdr.x & 0xFFFFu);
+        const uint32_t sh     = hdr.x >> 16;
+        const uint32_t sl_b   = (hdr.y >> (8 * (ib >> 1))) & 0xFFu;
+        const int sc = (((sl_b >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+        dl = __half2float(*reinterpret_cast<const half *>(&d_bits)) * (float) sc;
+        const uint2 * qp = reinterpret_cast<const uint2 *>(blk->qs + 16 * ib);
+        const uint2 a = __ldg(&qp[0]);
+        const uint2 b = __ldg(&qp[1]);
+        q0 = a.x;
+        q1 = a.y;
+        q2 = b.x;
+        q3 = b.y;
     } else {
         const block_iq4_nl * blk = reinterpret_cast<const block_iq4_nl *>(row_ptr) + b32;
         dl = __half2float(__ldg(&blk->d));

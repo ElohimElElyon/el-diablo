@@ -84,12 +84,12 @@
 - `[Done]` `89_6bf7b7a` `NV130` `fp8_gemm_r1k8_sy_sm60` for `FP8 N=5..8` (`sYh[BN][4][8]` 0 bank conflicts + `q0/q1` hoist, `nv130-fp8.cu`, `REG:88..98 STACK:0 LOCAL:0 SHARED:2560..4096`, `132/132` `f8_e4m3` PASS, `--temp 0` `530/530` exact): `m=4096,k=14336` **`N=5 166.6->153.1 us (-8.1%/-36.5% vs shfl)`**, **`N=8 265.2->197.1 us (3.54->4.77 TF, +34.7%)`**; `Qwen3.8-27B-NVFP4-QAD-MTP` ABBA **`pp5 +0.42%, pp6 +6.04%, pp7 +4.57%, pp8 +4.08%`**
 - `[Done]` `90_3cb3ed5` `NV130` `hc_sigmoid_ftz_sm60` + `RPC=16` on `q8_0_hc_up_pre_hfma2_sm60 (!WQ8 && !WH2 && BN>1)` (`nv130-norm-fp4.cu`, `STACK:0`, `--temp 0` `528/528` exact; `fp4 pair_h2 lb(256,3)`, `hc DO_PF`, `hc_down lb(128,4)/256t` reverted): `nsys` `Qwen4 UD-Q4_K_M pp4` **`hc_up_pre<4,0,0,0> 18.75->18.27 us (-2.56%)`**, `hc_up_pre<4,0,0,1> -1.35%`, `hc_down_packed<4> -0.18%`
 - `[Done]` `91_200edfb` `NV130` route `Q8_0 N=4` (`M>=6144 || (M>=4096 && K>=8192)`) to `q8_0_shflx_k8_sm60<4,1>` (`nv130-q-hfma2.cu`, `REG:72 STACK:0 SHARED:0 LOCAL:0`, `127/127` PASS): `m=4096,k=14336` **`269.2->237.2 us (-11.9%)`**; `nsys` `M=6144 42.6->41.3 us (-3.1%)`; `Qwen4 UD-Q4_K_M` ABBA `pp4` **`223.35->223.80 (+0.20%)`**
-- `[Done]` `92_*` `NV130` fix `nv130-fattn-gemm.cu:488` `grid_a.y > 65535` crash (`col -> blockIdx.x`, `d2 -> blockIdx.y`): `test-backend-ops test -o FLASH_ATTN_EXT -p type_K=f16` **`2003/2003 PASS`**, full `perf -o FLASH_ATTN_EXT` **`2/2 OK`**
+- `[Done]` `92_abb9f2e` `NV130` fix `nv130-fattn-gemm.cu:488` `grid_a.y > 65535` crash (`col -> blockIdx.x`, `d2 -> blockIdx.y`): `test-backend-ops test -o FLASH_ATTN_EXT -p type_K=f16` **`2003/2003 PASS`**, full `perf -o FLASH_ATTN_EXT` **`2/2 OK`**
+- `[Done]` `93_*` `NV130` `IQ4_XS` `iq4_eval_b32_sm60` 7 scalar/u32 -> 3x `LDG.64` (`nv130-q-hfma2.cu:3085`, `REG:95 STACK:0`, `25/25` `MUL_MAT_ID iq4_xs` PASS, `--temp 0` `528/528` exact): microbench **`61.6->51.4 us (+20.0% BW)`**; `nsys` `Qwen4 UD-Q4_K_M pp4` **`62.77->56.80 us (-9.5%, 3.01->2.73 ms)`**; warmed ABBA `pp4 +0.46%`, `tg64 +0.29%` (raw mean `+1.76%/+1.73%`)
 
 ## Queue
 - `NV130`: Unified `SHFL_X` (`N=1..4`) + `32x8` (`N=5..8`) with `grid_x * split_k >= 112` rule for `F8_E4M3 N=1/4`, `Q4_K/NVFP4 N=8`, `IQ* N=1..8` (replace upstream `mul_mat_vec_q` `dp4a` fallback)
 - `NV130`: `exp/14,16` Persistent Grouped-MoE `dynq_bn32` & 1-warp `t32_bn16/32` for MTP small-batch MoE
 - `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` (`BN=3` lacks prefetch `DO_PF=false`, 64 CTAs) & `hc_down_scale_silu_packed` (Phase 2C)
 - `NV130`: `common/sampling.cpp` grammar + backend sampling lossless fast path (cut CPU logits transfer)
-- `NV130`: `ctx_dft` MTP cross-scheduler graph reuse with dedicated context sizing (fixing `ll-03`)
 - `NV130`: `q_hfma2_tiled_mmid_sm60` `BN=64` for large-ubatch (`-ub 2048`) MoE prefill (`1799 t/s`)

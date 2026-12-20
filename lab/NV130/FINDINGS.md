@@ -784,6 +784,16 @@
   - Fix (`ggml/src/ggml-cuda/nv130-fattn-gemm.cu:313,479`): swapped `grid_a` axes so `col = blockIdx.x` and `d2` chunk = `blockIdx.y`.
   - Verification: `test-backend-ops test -o FLASH_ATTN_EXT -p "type_K=f16"` **`2003/2003 PASS`**; full `test-backend-ops perf -o FLASH_ATTN_EXT` **`2/2 backends passed — OK`**.
 
+- **`IQ4_XS` `iq4_eval_b32_sm60` `3x LDG.64` Coalescing (2026-12-20, KEPT)**:
+  - Root cause: `nsys` on `Qwen4 UD-Q4_K_M pp4` showed `iq4_gemv_warp_hfma2_sm60<2,true,true>` running at `284 GB/s` (`62.77 us`, `3.01 ms`) vs `Q4_K`/`Q5_K`'s `427 GB/s`, issuing 7 scalar/u32 loads per `b32` (`d`, `scales_h`, `scales_l`, 4x `u32 qs`). `block_iq4_xs` is 136 B (8-byte aligned).
+  - Fix (`ggml/src/ggml-cuda/nv130-q-hfma2.cu:3085`): replaced with 1x `uint2` header load + 2x `uint2` `qs` loads (3x `LDG.64`, `-57%` load ops; `1-reg SHFL-LUT` microbenched equal at `51.9 vs 51.4 us`, not ported).
+  - Verification (`build-exp`, `sm_60`): `cuobjdump` `REG:95 STACK:0 SHARED:0 LOCAL:0`; `test-backend-ops test -o MUL_MAT_ID -p "type_a=iq4_xs"` **`25/25 PASS`**; standalone 250W microbench `61.59->51.35 us (+20.0% BW)`; `nsys` `Qwen4 UD-Q4_K_M pp4` **`62.77->56.80 us (-9.5%, 3.01->2.73 ms)`**; warmed ABBA (vs warmed `A2=222.35/86.71`; `A1` cold `216.66/84.24`) `pp4` **`222.35->223.37 (+0.46%)`**, `tg64` **`86.71->86.96 (+0.29%)`**; greedy `--temp 0` **`LCP A1-vs-B1=528/528`**.
+- **Audited Remaining Queue Items (2026-12-20, no code port)**:
+  - `Grouped-MoE dynq_bn32` / `IQ* N=1..8`: `nsys` `Q4_K_M pp4` has `N_eff~1` per expert (`g=(64,8,4)` -> 256 experts); `IQ*` `mul_mat_vec_q` is only `0.47 ms` (`0.01%`) of `UD-IQ1_S pp2048` (`3942 ms`). Deferred.
+  - `fattn-vec.cuh` `Q_ds.y` dead field: already DCE'd by `nvcc` (exact `88` spills, max `STACK:72 REG:255` unchanged after scalarizing `Q_ds` -> reverted).
+  - `ctx_dft` `ll-03`: already fixed in `df5536252` (`bins/78_df55362`, `NV_OPT_MTP_XREUSE`); stale queue line removed from `lab/ROADMAP.md`.
+  - `common/sampling.cpp` grammar + backend sampling: `src/llama-context.cpp:2696-2703` copies only top-k `t_sampled_logits` when `has_samplers` is active; enabling rejection-sampled grammar with backend sampling requires retaining full `t_logits` on GPU + lazy D2H fallback in `llama-graph.cpp`/`llama-context.cpp`. Deferred.
+
 
 
 
