@@ -9,6 +9,7 @@
 #include "nv130-q-hfma2.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2803,6 +2804,46 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+static int ggml_cuda_try_fuse_li_get_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool opt_li_fused = nv_opt_global() && nv_env_enabled("NV_OPT_LI_FUSED_POOL");
+    if (!opt_li_fused || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[4] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER };
+    const int out_idx = i + 3;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, &out_idx, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_idx, 1)) {
+        return 0;
+    }
+    ggml_tensor * gr = cgraph->nodes[i + 0];
+    ggml_tensor * rs = cgraph->nodes[i + 1];
+    ggml_tensor * fl = cgraph->nodes[i + 2];
+    ggml_tensor * li = cgraph->nodes[i + 3];
+    if (rs->src[0] != gr || li->src[1] != rs || li->src[2] != fl) {
+        return 0;
+    }
+    if (fl->type != GGML_TYPE_F32 || !ggml_is_contiguous(fl)) {
+        return 0;
+    }
+    const ggml_tensor * q     = li->src[0];
+    const ggml_tensor * k_src = gr->src[0];
+    const ggml_tensor * idxs  = gr->src[1];
+    const ggml_tensor * mask  = li->src[3];
+    if (q == nullptr || k_src == nullptr || idxs == nullptr || mask == nullptr) {
+        return 0;
+    }
+    if (fl->ne[0] != q->ne[1] || fl->ne[1] != q->ne[2] || fl->ne[2] != q->ne[3]) {
+        return 0;
+    }
+    const float w_val = ggml_get_op_params_f32(fl, 0);
+    if (!ggml_cuda_lightning_indexer_fused_f16(*cuda_ctx, q, k_src, idxs, mask, w_val, li)) {
+        return 0;
+    }
+    return 3;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2812,6 +2853,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
+        if (int n = ggml_cuda_try_fuse_li_get_rows(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }

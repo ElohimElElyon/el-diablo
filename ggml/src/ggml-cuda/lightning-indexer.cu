@@ -328,6 +328,111 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 }
 
+// Fused GET_ROWS(F16 pooled K, pool_cells) + constant FILL(weights) + LIGHTNING_INDEXER(n_embd=128, n_head=4).
+// Reads F16 rows directly once (shared across n_batch tokens for MTP verify), avoiding the F16->F32
+// materialization buffer and cutting barriers from 8 to 2 per token.
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK>
+static __global__ void lightning_indexer_kernel_vec_f16_indexed(
+        const char    * __restrict__ Q,
+        const char    * __restrict__ K_src,
+        const int32_t * __restrict__ idxs,
+        const char    * __restrict__ M,
+        float         * __restrict__ dst,
+        float w_val,
+        int n_batch, int64_t n_kv,
+        size_t nb1,
+        size_t nbq1, size_t nbq2,
+        size_t nbk1,
+        size_t nbm1) {
+    constexpr int K_VECS_PER_WARP   = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
+    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+
+    const int i_warp = threadIdx.y;
+    const int i_lane = threadIdx.x;
+    const int tid    = i_warp * WARP_SIZE + i_lane;
+
+    const int64_t start_kv_block = int64_t(blockIdx.x) * K_VECS_PER_BLOCK;
+    const int64_t start_kv       = start_kv_block + i_warp * K_VECS_PER_WARP;
+
+    float4 k_reg_f[K_VECS_PER_WARP];
+    #pragma unroll
+    for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+        const int64_t i_kv = start_kv + k;
+        if (i_kv < n_kv) {
+            const int32_t row = __ldg(idxs + i_kv);
+            const uint2 * k_ptr = reinterpret_cast<const uint2 *>(K_src + int64_t(row) * nbk1);
+            const uint2 h4 = __ldg(k_ptr + i_lane);
+            const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&h4.x));
+            const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&h4.y));
+            k_reg_f[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    __shared__ float4 q_shared_f[4][32];
+    __shared__ float  dst_shared[K_VECS_PER_BLOCK];
+
+    for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
+        const char * q_base = Q + int64_t(i_batch) * nbq2;
+        if (tid < 128) {
+            const int i_head = tid >> 5;
+            const int i_embd = tid & 31;
+            q_shared_f[i_head][i_embd] = __ldg(reinterpret_cast<const float4 *>(q_base + int64_t(i_head) * nbq1) + i_embd);
+        }
+        __syncthreads();
+
+        float score_k[K_VECS_PER_WARP];
+        #pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            score_k[k] = 0.0f;
+        }
+
+        #pragma unroll
+        for (int i_head = 0; i_head < 4; ++i_head) {
+            const float4 q_vec = q_shared_f[i_head][i_lane];
+            float qk[K_VECS_PER_WARP];
+            #pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                qk[k] = 0.0f;
+                ggml_cuda_mad(qk[k], q_vec.x, k_reg_f[k].x);
+                ggml_cuda_mad(qk[k], q_vec.y, k_reg_f[k].y);
+                ggml_cuda_mad(qk[k], q_vec.z, k_reg_f[k].z);
+                ggml_cuda_mad(qk[k], q_vec.w, k_reg_f[k].w);
+            }
+            #pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                float sum = warp_reduce_sum<WARP_SIZE, true>(qk[k]);
+                if (i_lane == 0) {
+                    sum = (sum > 0.0f) ? sum : 0.0f;
+                    score_k[k] += sum * w_val;
+                }
+            }
+        }
+
+        if (i_lane == 0) {
+            #pragma unroll
+            for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+                dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
+            }
+        }
+        __syncthreads();
+
+        if (tid < K_VECS_PER_BLOCK) {
+            const int64_t i_kv = start_kv_block + tid;
+            if (i_kv < n_kv) {
+                const half * m_base = reinterpret_cast<const half *>(M + int64_t(i_batch) * nbm1);
+                float * dst_base = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + int64_t(i_batch) * nb1);
+                dst_base[i_kv] = dst_shared[tid] + __half2float(__ldg(m_base + i_kv));
+            }
+        }
+        if (i_batch + 1 < n_batch) {
+            __syncthreads();
+        }
+    }
+    GGML_UNUSED(THREADS_PER_BLOCK);
+}
+
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
@@ -708,6 +813,62 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     } else {
         GGML_ABORT("fatal error");
     }
+}
+
+bool ggml_cuda_lightning_indexer_fused_f16(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * q,
+        const ggml_tensor * k_src,
+        const ggml_tensor * idxs,
+        const ggml_tensor * mask,
+        float w_val,
+        ggml_tensor * dst) {
+    if (q->type != GGML_TYPE_F32 || k_src->type != GGML_TYPE_F16 ||
+            idxs->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 ||
+            dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_batch  = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_kv     = idxs->ne[0];
+    if (n_embd != 128 || n_head != 4 || n_batch < 1 || n_batch >= LIGHTNING_INDEXER_TILE_TOKENS ||
+            n_stream != 1 || n_kv <= 0) {
+        return false;
+    }
+    if (k_src->ne[0] != 128 || k_src->ne[2] != 1 || k_src->ne[3] != 1 ||
+            idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || (q->nb[1] % 16) != 0 || (q->nb[2] % 16) != 0 ||
+            ((uintptr_t) q->data % 16) != 0 ||
+            k_src->nb[0] != sizeof(half) || (k_src->nb[1] % 8) != 0 || ((uintptr_t) k_src->data % 8) != 0 ||
+            idxs->nb[0] != sizeof(int32_t) || mask->nb[0] != sizeof(half) ||
+            dst->nb[0] != sizeof(float) || dst->nb[0] > dst->nb[1]) {
+        return false;
+    }
+    if (dst->ne[0] != n_kv || dst->ne[1] != n_batch || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return false;
+    }
+
+    constexpr int WARPS_PER_BLOCK  = 8;
+    constexpr int K_VECS_PER_BLOCK = 32;
+    const dim3 block(32, WARPS_PER_BLOCK);
+    const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK), 1, 1);
+    lightning_indexer_kernel_vec_f16_indexed<WARPS_PER_BLOCK, K_VECS_PER_BLOCK><<<grid, block, 0, ctx.stream()>>>(
+        (const char *) q->data,
+        (const char *) k_src->data,
+        (const int32_t *) idxs->data,
+        (const char *) mask->data,
+        (float *) dst->data,
+        w_val,
+        (int) n_batch, n_kv,
+        dst->nb[1],
+        q->nb[1], q->nb[2],
+        k_src->nb[1],
+        mask->nb[1]);
+    return true;
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
