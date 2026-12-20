@@ -3944,9 +3944,13 @@ private:
             }
 
             if (!draft.empty()) {
+                static const bool opt_split_ckpt = []() {
+                    const char * v = std::getenv("NV_OPT_DFT_SPLIT_CKPT");
+                    return v == nullptr || std::strcmp(v, "0") != 0;
+                }();
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (!opt_split_ckpt && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
 
                 const bool use_ckpt_dft =
@@ -4947,9 +4951,13 @@ private:
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                static const bool opt_split_ckpt = []() {
+                    const char * v = std::getenv("NV_OPT_DFT_SPLIT_CKPT");
+                    return v == nullptr || std::strcmp(v, "0") != 0;
+                }();
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (!opt_split_ckpt && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
@@ -4991,6 +4999,18 @@ private:
                 slot.spec_draft = std::move(accepted);
             }
 
+            static const bool opt_split_ckpt_post = []() {
+                const char * v = std::getenv("NV_OPT_DFT_SPLIT_CKPT");
+                return v == nullptr || std::strcmp(v, "0") != 0;
+            }();
+            const bool do_reeval_dft =
+                opt_split_ckpt_post &&
+                !slot.spec_is_replay &&
+                slot.ctx_dft != nullptr &&
+                ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                slot.spec_draft.size() < n_draft + 1 &&
+                (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_draft <= llama_n_rs_seq(slot.ctx_tgt));
+
             const auto ids = std::move(slot.spec_draft);
 
             size_t n_accepted = ids.size() - 1;
@@ -5017,8 +5037,24 @@ private:
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
+            const llama_token prev_sampled = slot.sampled;
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+
+            if (do_reeval_dft) {
+                const auto & ckpt = slot.spec_ckpt;
+                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                common_batch b_dft(slot.ctx_dft);
+                llama_pos pos_dft = ckpt.pos_max + 1;
+                b_dft.add(prev_sampled, pos_dft++, slot.id, false);
+                for (size_t i = 0; i < n_accepted; ++i) {
+                    b_dft.add(ids[i], pos_dft++, slot.id, false);
+                }
+                const int ret_dft = llama_process(slot.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b_dft.get());
+                if (ret_dft != 0) {
+                    GGML_ABORT("failed to replay accepted draft tokens, ret = %d\n", ret_dft);
+                }
+            }
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
