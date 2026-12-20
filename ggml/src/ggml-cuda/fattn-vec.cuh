@@ -948,6 +948,30 @@ static __global__ void flash_attn_ext_vec_hfma2(
              K_thr += gridDim.y*nthreads*nb11, V_thr += gridDim.y*nthreads*nb21,
              maskh += gridDim.y*nthreads) {
 
+        // Sparse-mask fast skip: build a warp-wide active bitmask of rows whose mask is not FP16 -inf (0xFC00).
+        // Skips entire 32-row tiles when all masked out, plus dead K loads and dead V rows inside mixed tiles.
+        uint32_t warp_active = 0xffffffffu;
+        if (mask) {
+            const int m_idx = threadIdx.y*WARP_SIZE + threadIdx.x;
+            bool row_alive = false;
+            if (k_VKQ_0 + m_idx < ne11) {
+                if constexpr (ncols2 > 1 && ncols1 == 1) {
+                    row_alive = (__half_as_ushort(__ldg(&maskh[m_idx])) != 0xFC00u);
+                } else {
+#pragma unroll
+                    for (int jq = 0; jq < ncols1; ++jq) {
+                        if (ncols1 == 1 || col_Q_0 + jq < int(ne01.z)) {
+                            row_alive |= (__half_as_ushort(__ldg(&maskh[jq*ne11 + m_idx])) != 0xFC00u);
+                        }
+                    }
+                }
+            }
+            warp_active = __ballot_sync(0xffffffffu, row_alive);
+            if (warp_active == 0u) {
+                continue;
+            }
+        }
+
         float KQ_reg[ncols];
         float KQ_max_new[ncols];
 #pragma unroll
@@ -958,34 +982,47 @@ static __global__ void flash_attn_ext_vec_hfma2(
         const char * K_cur = K_thr;
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0, K_cur += nb11_u32) {
-            const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+            const int i_KQ_in_warp = (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+            const int i_KQ = threadIdx.y*WARP_SIZE + i_KQ_in_warp;
+            const bool kq_alive = !mask || ((warp_active >> i_KQ_in_warp) & 1u) != 0u;
 
             if constexpr (fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) {
                 float sums[ncols];
-                if constexpr (fp16_vec_acc) {
-                    if constexpr (fast_f8_k) {
-                        vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                if (kq_alive) {
+                    if constexpr (fp16_vec_acc) {
+                        if constexpr (fast_f8_k) {
+                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                        } else {
+                            vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                        }
                     } else {
-                        vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                        if constexpr (fast_f8_k) {
+                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                        } else {
+                            vec_dot_fattn_vec_KQ_nvfp4_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                        }
+#endif
                     }
                 } else {
-#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-                    if constexpr (fast_f8_k) {
-                        vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
-                    } else {
-                        vec_dot_fattn_vec_KQ_nvfp4_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+#pragma unroll
+                    for (int j = 0; j < ncols; ++j) {
+                        sums[j] = 0.0f;
                     }
-#endif
                 }
-                const float mask_val = (ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
+                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
                     float sum = warp_reduce_sum<nthreads_KQ>(sums[j]);
-                    if (use_logit_softcap) {
-                        sum = logit_softcap*tanhf(sum);
-                    }
-                    if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                        sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                    if (!kq_alive) {
+                        sum = -INFINITY;
+                    } else {
+                        if (use_logit_softcap) {
+                            sum = logit_softcap*tanhf(sum);
+                        }
+                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                     if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
@@ -994,16 +1031,27 @@ static __global__ void flash_attn_ext_vec_hfma2(
                 }
             } else if constexpr (type_K == GGML_TYPE_Q8_0 && ncols > 1) {
                 float sums[ncols];
-                vec_dot_fattn_vec_KQ_q8_0_multi<D, nthreads_KQ, ncols>(K_cur, Q_i32, Q_ds, sums);
-                const float mask_val = (ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
+                if (kq_alive) {
+                    vec_dot_fattn_vec_KQ_q8_0_multi<D, nthreads_KQ, ncols>(K_cur, Q_i32, Q_ds, sums);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < ncols; ++j) {
+                        sums[j] = 0.0f;
+                    }
+                }
+                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
                     float sum = warp_reduce_sum<nthreads_KQ>(sums[j]);
-                    if (use_logit_softcap) {
-                        sum = logit_softcap*tanhf(sum);
-                    }
-                    if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                        sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                    if (!kq_alive) {
+                        sum = -INFINITY;
+                    } else {
+                        if (use_logit_softcap) {
+                            sum = logit_softcap*tanhf(sum);
+                        }
+                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                     if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
@@ -1013,13 +1061,17 @@ static __global__ void flash_attn_ext_vec_hfma2(
             } else {
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
-                    float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
+                    float sum = kq_alive ? vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]) : 0.0f;
                     sum = warp_reduce_sum<nthreads_KQ>(sum);
-                    if (use_logit_softcap) {
-                        sum = logit_softcap*tanhf(sum);
-                    }
-                    if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                    if (!kq_alive) {
+                        sum = -INFINITY;
+                    } else {
+                        if (use_logit_softcap) {
+                            sum = logit_softcap*tanhf(sum);
+                        }
+                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            sum += slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
                     if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
@@ -1066,7 +1118,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
         const char * V_cur = V_thr;
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter, V_cur += V_cols_per_iter*nb21_u32) {
-            const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+            const int k_in_warp = k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+            if (mask && ((warp_active >> k_in_warp) & 1u) == 0u) {
+                continue;
+            }
+            const int k = threadIdx.y*WARP_SIZE + k_in_warp;
 
             if constexpr (fp16_vec_acc) {
                 half2 KQ_k[ncols];
