@@ -1202,6 +1202,212 @@ static __global__ void fp4_gemm_pair_h2_sm60(
 }
 
 // ---------------------------------------------------------------------------
+// Path 2-sy (5 <= N <= 8, X_PADDED, allow_fp16_acc, K % 256 == 0):
+// 128-thr (4 warps x 4 rows/warp) R1xK8 coalesced 1 super_nvfp4_x4/step kernel.
+// Eliminates the 256-thr occ=2 cliff (BN>=6 or GT=1 BN>=5) using 2.9-4.6 KB SMEM
+// (broadcast LDS.128, 0 bank conflicts).
+//   - HAS_GATE=true,  MPAIR=1: 16 rows/CTA, MIN_BLK=6 (BN<=6) / 4 (BN>=7), optional PACK_GLU
+//   - HAS_GATE=false, MPAIR=2: 32 rows/CTA, MIN_BLK=4 (2x Y register reuse)
+// ---------------------------------------------------------------------------
+template <int BN, bool HAS_GATE, int MPAIR, bool PACK_GLU = false, bool NO_YD = false>
+__launch_bounds__(128, (HAS_GATE && BN <= 6) ? 6 : 4)
+static __global__ void fp4_gemm_r1k8_sy_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint8_t * __restrict__ G_ptr,
+        const uint4   * __restrict__ y_q,
+        const float   * __restrict__ y_d,
+        float         * __restrict__ D_ptr,
+        uint4         * __restrict__ out_yq,
+        float         * __restrict__ out_yd,
+        const float   * __restrict__ w_scale_ptr,
+        const float   * __restrict__ g_scale_ptr,
+        int M, int N, int K, int nb01, int ldc,
+        ggml_glu_op glu_op, float glu_limit) {
+#if NV130
+    static_assert(!PACK_GLU || (HAS_GATE && MPAIR == 1 && BN <= 8), "PACK_GLU requires HAS_GATE, MPAIR==1, BN<=8");
+    const int wid  = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int lm   = lane >> 3;
+    const int lk   = lane & 7;
+    const int row0 = ((blockIdx.x * 4 + wid) * 4 + lm) * MPAIR;
+
+    const int n_sub = K >> 4;
+    const int n_sup = K >> 8;
+    const uint32_t perm_sel = (lk & 1) ? 0x4342u : 0x4140u;
+
+    const float ws        = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float ws_f16    = fp4_safe_ws_f16_sm(ws);
+    const float ws_rem    = (ws / ws_f16) * 4.0f;
+    const float gs        = (HAS_GATE && g_scale_ptr) ? __ldg(g_scale_ptr) : 1.0f;
+    const float gs_f16    = HAS_GATE ? fp4_safe_ws_f16_sm(gs) : 1.0f;
+    const float gs_rem    = HAS_GATE ? ((gs / gs_f16) * 4.0f) : 1.0f;
+    const half2 ws_256_h2 = __float2half2_rn(ws_f16 * 256.0f);
+    const half2 sb_256_h2 = __float2half2_rn((HAS_GATE ? gs_f16 : ws_f16) * 256.0f);
+
+    __shared__ uint4 sYa[BN][16];
+    __shared__ uint4 sYb[BN][16];
+    __shared__ half2 sYd[NO_YD ? 1 : BN][NO_YD ? 1 : 16];
+
+    half2 acc[MPAIR][BN];
+    half2 gc[BN];
+    #pragma unroll
+    for (int r = 0; r < MPAIR; ++r) {
+        #pragma unroll
+        for (int j = 0; j < BN; ++j) {
+            acc[r][j] = make_half2(0.0f, 0.0f);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < BN; ++j) {
+        gc[j] = make_half2(0.0f, 0.0f);
+    }
+
+    const int row_clamped0 = min(row0, M - 1);
+    const super_nvfp4_x4 * w_row0 = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(row_clamped0) * nb01);
+    const super_nvfp4_x4 * w_row1 = (MPAIR == 2)
+        ? reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(min(row0 + 1, M - 1)) * nb01)
+        : nullptr;
+    const super_nvfp4_x4 * g_row0 = HAS_GATE
+        ? reinterpret_cast<const super_nvfp4_x4 *>(G_ptr + int64_t(row_clamped0) * nb01)
+        : nullptr;
+    const bool row1_valid = (MPAIR == 2) && ((row0 + 1) < M);
+
+    for (int sup = 0; sup < n_sup; ++sup) {
+        const int sub0 = sup << 4;
+        for (int idx = threadIdx.x; idx < BN * 16; idx += 128) {
+            const int j = idx >> 4;
+            const int s = idx & 15;
+            if (j < N) {
+                const int yi = j * n_sub + sub0 + s;
+                sYa[j][s] = __ldg(&y_q[yi * 2 + 0]);
+                sYb[j][s] = __ldg(&y_q[yi * 2 + 1]);
+                if constexpr (!NO_YD) {
+                    sYd[j][s] = __float2half2_rn(__ldg(&y_d[yi]) * 0.25f);
+                }
+            } else {
+                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                sYa[j][s] = z4;
+                sYb[j][s] = z4;
+                if constexpr (!NO_YD) {
+                    sYd[j][s] = make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+        uint4 qA = make_uint4(0u, 0u, 0u, 0u), qB = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t dpA = 0u, dpB = 0u;
+        if (row0 < M) {
+            qA  = __ldcs(reinterpret_cast<const uint4 *>(w_row0[sup].qs) + lk);
+            dpA = __ldcs(&w_row0[sup].d[lk >> 1]);
+            if constexpr (HAS_GATE) {
+                qB  = __ldcs(reinterpret_cast<const uint4 *>(g_row0[sup].qs) + lk);
+                dpB = __ldcs(&g_row0[sup].d[lk >> 1]);
+            } else if constexpr (MPAIR == 2) {
+                if (row1_valid) {
+                    qB  = __ldcs(reinterpret_cast<const uint4 *>(w_row1[sup].qs) + lk);
+                    dpB = __ldcs(&w_row1[sup].d[lk >> 1]);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (row0 < M) {
+            const half2 dwA = fp4_ue4m3x2_to_h2_sel(dpA, perm_sel, ws_256_h2);
+            const half2 dwB = (HAS_GATE || (MPAIR == 2 && row1_valid))
+                ? fp4_ue4m3x2_to_h2_sel(dpB, perm_sel, sb_256_h2)
+                : make_half2(0.0f, 0.0f);
+            const int s0 = lk << 1;
+            auto do_half = [&](uint32_t u0, uint32_t u1, uint32_t v0, uint32_t v1, half2 dw0, half2 dwb0, int s) {
+                half2 wa[4], wb[4];
+                no_fp4_e2m1x8_to_half2x4_eo_raw(u0, wa[0], wa[1], wa[2], wa[3]);
+                no_fp4_e2m1x8_to_half2x4_eo_raw(u1, wb[0], wb[1], wb[2], wb[3]);
+                half2 va[4], vb[4];
+                if constexpr (HAS_GATE || MPAIR == 2) {
+                    no_fp4_e2m1x8_to_half2x4_eo_raw(v0, va[0], va[1], va[2], va[3]);
+                    no_fp4_e2m1x8_to_half2x4_eo_raw(v1, vb[0], vb[1], vb[2], vb[3]);
+                }
+                #pragma unroll
+                for (int j = 0; j < BN; ++j) {
+                    const uint4 ya = sYa[j][s];
+                    const uint4 yb = sYb[j][s];
+                    const half2 * ha = reinterpret_cast<const half2 *>(&ya);
+                    const half2 * hb = reinterpret_cast<const half2 *>(&yb);
+                    half2 tA = __hmul2(wa[0], ha[0]);
+                    tA = __hfma2(wa[1], ha[1], tA); tA = __hfma2(wa[2], ha[2], tA); tA = __hfma2(wa[3], ha[3], tA);
+                    tA = __hfma2(wb[0], hb[0], tA); tA = __hfma2(wb[1], hb[1], tA); tA = __hfma2(wb[2], hb[2], tA); tA = __hfma2(wb[3], hb[3], tA);
+                    if constexpr (NO_YD) {
+                        acc[0][j] = __hfma2(tA, dw0, acc[0][j]);
+                    } else {
+                        const half2 dy = sYd[j][s];
+                        acc[0][j] = __hfma2(__hmul2(tA, dw0), dy, acc[0][j]);
+                    }
+                    if constexpr (HAS_GATE || MPAIR == 2) {
+                        half2 tB = __hmul2(va[0], ha[0]);
+                        tB = __hfma2(va[1], ha[1], tB); tB = __hfma2(va[2], ha[2], tB); tB = __hfma2(va[3], ha[3], tB);
+                        tB = __hfma2(vb[0], hb[0], tB); tB = __hfma2(vb[1], hb[1], tB); tB = __hfma2(vb[2], hb[2], tB); tB = __hfma2(vb[3], hb[3], tB);
+                        if constexpr (NO_YD) {
+                            if constexpr (HAS_GATE) gc[j]     = __hfma2(tB, dwb0, gc[j]);
+                            else                    acc[1][j] = __hfma2(tB, dwb0, acc[1][j]);
+                        } else {
+                            const half2 dy = sYd[j][s];
+                            if constexpr (HAS_GATE) gc[j]     = __hfma2(__hmul2(tB, dwb0), dy, gc[j]);
+                            else                    acc[1][j] = __hfma2(__hmul2(tB, dwb0), dy, acc[1][j]);
+                        }
+                    }
+                }
+            };
+            do_half(qA.x, qA.y, qB.x, qB.y, __low2half2(dwA), __low2half2(dwB), s0);
+            do_half(qA.z, qA.w, qB.z, qB.w, __high2half2(dwA), __high2half2(dwB), s0 + 1);
+        }
+        __syncthreads();
+    }
+
+    float (*s_glu_out)[16] = reinterpret_cast<float (*)[16]>(sYa);
+    if (row0 < M) {
+        #pragma unroll
+        for (int r = 0; r < MPAIR; ++r) {
+            if (MPAIR == 2 && r == 1 && !row1_valid) continue;
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                float v = __low2float(acc[r][j]) + __high2float(acc[r][j]);
+                float g = HAS_GATE ? (__low2float(gc[j]) + __high2float(gc[j])) : 0.0f;
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if constexpr (HAS_GATE) {
+                    g += __shfl_xor_sync(0xffffffffu, g, 4);
+                    g += __shfl_xor_sync(0xffffffffu, g, 2);
+                    g += __shfl_xor_sync(0xffffffffu, g, 1);
+                }
+                if (lk == 0 && j < N) {
+                    const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(j) * n_sub]) * 0.25f) : 1.0f;
+                    float val = v * ws_rem * yd_j;
+                    if constexpr (HAS_GATE) {
+                        val = fp4_apply_glu(val, g * gs_rem * yd_j, glu_op, glu_limit);
+                    }
+                    D_ptr[int64_t(j) * ldc + row0 + r] = val;
+                    if constexpr (PACK_GLU) {
+                        s_glu_out[j][wid * 4 + lm] = val;
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (PACK_GLU) {
+        __syncthreads();
+        const int64_t m_blocks = M >> 4;
+        if (wid < N) {
+            fp4_pack_glu16_warp_sm60(s_glu_out[wid], lane, out_yq, out_yd, int64_t(wid) * m_blocks + blockIdx.x);
+        }
+        if (wid + 4 < N) {
+            fp4_pack_glu16_warp_sm60(s_glu_out[wid + 4], lane, out_yq, out_yd, int64_t(wid + 4) * m_blocks + blockIdx.x);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, out_yq, out_yd, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit);
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Path 3 (N > 8): On-the-fly SMEM-Tiled HFMA2 GEMM (BM=64, BN=16/32, BK=32)
 // ---------------------------------------------------------------------------
 template <int BN, bool X_PADDED, bool SPLIT_K, bool EPILOGUE_GLU, bool IS_MXFP4 = false>
@@ -2918,6 +3124,62 @@ bool ggml_cuda_mul_mat_fp4(
         }
         const int k_steps = (int) (((ne00 >> 4) + 63) >> 6);
         if (allow_fp16_acc && x_padded) {
+            static const bool opt_r1k8_sy = nv_env_enabled("NV_OPT_FP4_R1K8_SY");
+            // N<=5 stays on pair_h2 (faster on 27B pp4/pp5); N=6..8 switches to 128-thr r1k8_sy (occ=4/6, STACK:0).
+            const bool use_r1k8_sy = opt_r1k8_sy && ne11 >= 6 && ne11 <= 8 && (ne00 & 255) == 0 && ne00 >= 256;
+            if (use_r1k8_sy) {
+                const bool pack_glu = has_gate && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
+                uint4 * out_yq = nullptr;
+                float * out_yd = nullptr;
+                if (pack_glu) {
+                    const size_t out_sub = (size_t) (ne01 >> 4) * (size_t) ne11;
+                    auto & gc = fp4_get_glu_cache(ctx.device, out_sub);
+                    out_yq = gc.yq;
+                    out_yd = gc.yd;
+                    gc.node = dst;
+                    gc.data = dst->data;
+                }
+                const int sy_rows_per_cta = has_gate ? 16 : 32;
+                const dim3 grid_sy((unsigned int) ((ne01 + sy_rows_per_cta - 1) / sy_rows_per_cta), 1, 1);
+                auto launch_sy = [&](auto bn_tag, auto gate_tag, auto mpair_tag, auto pack_tag) {
+                    constexpr int  BN_S  = decltype(bn_tag)::value;
+                    constexpr bool GT    = decltype(gate_tag)::value;
+                    constexpr int  MP    = decltype(mpair_tag)::value;
+                    constexpr bool PG    = decltype(pack_tag)::value;
+                    if (use_no_yd) {
+                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, true><<<grid_sy, 128, 0, stream>>>(
+                            (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
+                            y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                            w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
+                    } else {
+                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, false><<<grid_sy, 128, 0, stream>>>(
+                            (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
+                            y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                            w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
+                    }
+                };
+                if (has_gate) {
+                    if (pack_glu) {
+                        if (ne11 == 5)      launch_sy(std::integral_constant<int, 5>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+                        else if (ne11 == 6) launch_sy(std::integral_constant<int, 6>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+                        else if (ne11 == 7) launch_sy(std::integral_constant<int, 7>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+                        else                launch_sy(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{});
+                    } else {
+                        if (ne11 == 5)      launch_sy(std::integral_constant<int, 5>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{});
+                        else if (ne11 == 6) launch_sy(std::integral_constant<int, 6>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{});
+                        else if (ne11 == 7) launch_sy(std::integral_constant<int, 7>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{});
+                        else                launch_sy(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{});
+                    }
+                } else {
+                    if (ne11 == 5)      launch_sy(std::integral_constant<int, 5>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::false_type{});
+                    else if (ne11 == 6) launch_sy(std::integral_constant<int, 6>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::false_type{});
+                    else if (ne11 == 7) launch_sy(std::integral_constant<int, 7>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::false_type{});
+                    else                launch_sy(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 2>{}, std::false_type{});
+                }
+                return true;
+            }
             static const bool opt_rpw4_all = nv_env_enabled("NV_OPT_FP4_RPW4_ALL");
             static const bool opt_gate_r1 = nv_env_enabled("NV_OPT_FP4_GATE_R1");
             // RPW=1 keeps occ=4 (REG:64, STACK:0) at N=5 where RPW=2 drops to occ=2 (REG:96-110).

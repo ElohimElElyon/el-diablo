@@ -806,6 +806,19 @@
     - `Qwen3.8-27B NVFP4-QAD` (`BASE_CPU` vs `UVA_EMB`): `pp4` `133.41->133.65 (+0.18%)`, `pp512` `453.00->453.43 (+0.09%)`, `pp2048` `478.63->478.81 (+0.04%)`, `tg128` `44.23->44.23 (0.00%)`; coding `none` `43.4->43.5` (`22.90->22.85 ms`), `mtp_n3` `91.1->91.0` (`38.42->38.44 ms`, `ml 3.50`), `dflash2_n3` `ver 32.61->32.61`, `ms/rnd` `38.33->38.16 (-0.44%)` (`82.5->91.3 t/s`, `ml 3.19->3.48`).
     - `Qwen3.8-Flash-Next Coder Q4_K_M` (`BASE_CPU` vs `UVA_ALL`): `pp4` `126.39->125.99 (-0.32%)`, `pp512` **`799.40->892.71 (+11.67%)`**, `pp2048` **`774.40->862.27 (+11.35%)`**, `tg128` **`50.34->51.14 (+1.59%)`**; coding `none` `49.2->49.7` (`20.26->20.06 ms`), `mtp_n2` `ver 29.93->29.27`, `ms/rnd` **`33.12->32.38 (-2.23%)`** (`73.7->74.4 t/s`), `dflash2_n3` `ver 33.99->33.48`, `ms/rnd` **`38.02->37.54 (-1.26%)`** (`70.0->81.6 t/s`, `ml 2.66->3.06`).
 
+- **`NVFP4 N=6..8` `fp4_gemm_r1k8_sy_sm60` (2026-12-20, KEPT)**:
+  - Root cause: `fp4_gemm_pair_h2_sm60` (`256` thr) drops to `occ=2` (`REG:96..128`, `12-18 KB` SMEM) at `BN=6..8` (and `GT=1 BN=5`).
+  - Fix (`ggml/src/ggml-cuda/nv130-fp4.cu`, `NV_OPT_FP4_R1K8_SY` default ON): added `128`-thr (`4` warps x `4` rows/warp) `fp4_gemm_r1k8_sy_sm60<BN, HAS_GATE, MPAIR, PACK_GLU, NO_YD>` processing 1 `super_nvfp4_x4`/step with `2.56-4.61 KB` broadcast SMEM (`MIN_BLK=6` for `GT=1 BN<=6`, `4` otherwise; `MPAIR=2` for `GT=0`). Routed strictly to `6 <= N <= 8` (`(K & 255) == 0 && K >= 256`); `N=5` stayed on `pair_h2` because even `GT=1`-only at `N=5` regressed `27B pp5 -1.05%` (and both `-3.99%`).
+  - Verification (`build-exp`, `sm_60`): `cuobjdump` 24/24 **`STACK:0 LOCAL:0`** (`REG:75..103`, `SHARED:2560..4608`); `test-backend-ops test -o MUL_MAT -p "type_a=nvfp4"` **`92/92 PASS`** (both GPUs).
+  - Microbench (`scratch/mb_fp4_n5_8.cu`, 250W GPU 0): `27B gate_up (17408x5120) N=6 GT=1` `498.9 (r1) -> 369.5 us (+35.0%)`, `GT=0 N=6` `235.4 -> 172.7 us (+36.3%)`; `down (5120x17408) N=6 GT=1` `461.9 -> 344.2 us (+34.2%)`.
+  - `Qwen3.8-27B NVFP4-QAD` `llama-bench` (`-p 4,5,6,7,8 -r 5`, `SY=0` vs `1`): `pp4` `133.90->133.47 (-0.32%)`, `pp5` `139.03->139.35 (+0.23%)`, **`pp6` `145.65->151.67 (+4.13%)`**, **`pp7` `154.25->165.07 (+7.01%)`**, **`pp8` `169.67->174.65 (+2.94%)`**.
+  - `Qwen3.8-27B` `DFlash2` coding (`-n 384`): `df2_n5` `ver` **`45.01->43.06 ms (-1.95 ms)`**, `80.4->83.6 t/s (+4.0%)` at `ml=4.21`; `df2_n7` `ver` **`51.67->50.72 ms (-0.95 ms)`**, `73.1->79.9 t/s (+9.3%)`.
+
+- **`DFlash2` Viterbi log-softmax DP + `P_surv` dynamic early-stop (2026-12-20, REVERTED)**:
+  - Tested in `common/speculative.cpp` on `Qwen3.8-27B QAD` (coding + prose, `n3/n5/n7`) and `Flash-Next Q4_K_M` (coding, `n3/n5`).
+  - **Dynamic `P_surv` early-stop made `ver` +1.5..+6.0 ms/rnd SLOWER everywhere** (`27B n3` prose `32.16->38.14 ms`, coding `32.58->35.28 ms`; `27B n5` coding `43.33->48.82 ms`; `FN n3` coding `33.79->39.68 ms`). Root cause: varying verify batch `N` round-to-round invalidates `llama-context`'s cached `cgraph` (`graphs reused`), adding a `3-6 ms` rebuild/launch tax that dwarfs smaller-`N` savings. Any future variable-`N` early-stop on `-sm tensor` requires a per-`N` graph cache first.
+  - **Viterbi log-softmax DP (`V=1, ps=0`) regressed coding** (`27B n3` `91.2->82.6`, `n7` `79.4->64.2`; `FN n3` `80.6->79.2`, `n5` `61.9->57.0`), mixed on prose (`27B n3` `67.3->70.2`, `n5` `53.8->51.0`). Maximizing joint log-prob does not maximize expected accepted prefix length. Reverted cleanly.
+
 
 
 
