@@ -687,6 +687,18 @@
       - `f16 d=32768 tg64`: `67.53->67.47 t/s (-0.08%)`
     - Unrelated note spotted during `test-backend-ops perf`: pre-existing `nv130-fattn-gemm.cu:488` `invalid configuration argument` crash with `NV_OPT_FA_REGKQ=0`.
 
+- **Task 06: Gated DeltaNet `Reg-S` & 1-Warp `SHFL` WY Solve (2026-12-20, KILLED at microbench gate — code untouched)**:
+  - Audit of `ggml/src/ggml-cuda/gated_delta_net.cu` showed both `sm_60` kernels already hold state in registers: `gated_delta_net_small_n_f2_sm60` (`s_shard[4]`, `0 B` SMEM, `0` barriers, `64` regs, `16` blocks/SM) and `gdn_chunked_f32_sm60` (`st[8][4]` persistent across chunks + parallel 16-half-warp `__shfl_sync` forward substitution for `W = (I+A)^-1`, `125` regs, `31,616 B` SMEM, `14` barriers/chunk).
+  - Standalone 250W cold-L2 (`32 MB` flush) microbenches (`scratch/mb_sreg_gdn.cu`, `scratch/mb_sreg_gdn_v2.cu`, `D=128`, `H=16/32`, `T=2..2048`, `0` spills on all candidates except `nosf_only` `32 B` frame):
+    - `small_n` (`T=2..16`, `H=16`): `f4_regs(w2, vw2)` (32 lanes/col, `40` regs) `0.984x..1.074x` (`T=2: 0.984x`, `T=3: 1.003x`, `T=4: 1.074x`, `T=8: 1.028x`, `T=16: 1.027x`) — below `+15%` gate. Wider `f4_regs(w2, vw4/8)` (`0.458x..1.000x`), `f4_regs(w4, vw1)` (`0.809x..0.918x`), and `f2_wide(4c/w, 8c/w)` (`0.572x..0.772x`) regress due to reduced occupancy/latency hiding.
+    - `chunked` (`T=16..2048`, `H=16/32`) `SHFL` WY variants vs `gdn_chunk_v64` (`0.0332 ms` @ `H=16,T=16`, `0.572 ms` @ `H=16,T=512`, `0.839 ms` @ `H=32,T=512`, `2.235 ms` @ `H=16,T=2048`, `3.300 ms` @ `H=32,T=2048`):
+      - `nosf_only` (32-lane butterfly reduce-scatter replacing `S_f[64][34]` + 8 barriers with `248` `SHFL.BFLY`): **`0.720x..0.824x`** (`-18%..-28%`). On `sm_60`, `248` `SHFL.BFLY` instructions hurt more than `8` `__syncthreads()` + `LDS.64` broadcast.
+      - `chunk_regs_shfl(w8, W / fused)` (`96..100` regs, `19,840 B` SMEM, `2..3` barriers/chunk, moving `delta`/`U`/`out`/state-update off SMEM onto `SHFL.IDX`): **`0.518x..0.719x`** (`-28%..-48%`).
+      - `chunk_regs_shfl(w4, W / fused)` (`grid=(4,H,1)`): **`0.541x..0.763x`**.
+    - Secondary probes (`mb_sreg_gdn_v2.cu`, also below `+15%` gate, untouched):
+      - `V=32` (`w8, D_tile=64`, `grid=(4,H,1)` filling all 56 SMs on TP=2 `H=16`): `1.096x` (`H=16,T=16`), `1.062x` (`H=16,T=512`), `0.965x` (`H=16,T=2048`), `0.821x..0.826x` (`H=32`) — 2x duplicated Gram `A/P` + `W` work hurts full-grid shapes.
+      - `ex2.approx.ftz.f32` (`MUFU.EX2.FTZ`): **`+1.3%..+2.1%`** across all `chunked` shapes (`v64_w8`: `1.013x..1.021x`).
+
 
 
 
