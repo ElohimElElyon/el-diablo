@@ -750,6 +750,16 @@
     - Greedy `--temp 0` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/87_8b50704` vs `build-exp/bin`): `LCP A1-vs-A2=530/530`, **`LCP A1-vs-B1=530/530`** (char-exact).
     - Warmed paired ABBA `llama-bench` (`Qwen3.8-27B-NVFP4-QAD-MTP`, 94 dense `F8_E4M3` tensors, `bins/87_8b50704` vs `build-exp/bin`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`): `pp2` `82.16->82.12` (`-0.05%`), **`pp3` `105.25->110.02 t/s (+4.54%)`**, **`pp4` `125.71->132.24 t/s (+5.19%)`**, `pp5` `137.79->138.25` (`+0.33%`).
 
+- **`FP8` `N=5..8` Transposed-SMEM `fp8_gemm_r1k8_sy_sm60` (`NV_OPT_FP8_R1K8`, `NV_OPT_FP8_R1K8_MAX_N=8`, 2026-12-20, KEPT)**:
+  - Root cause: extending register-only `fp8_gemm_r1k8_sm60` to `BN=8` regressed (`N=8 265.2->552.5 us`) due to `REG:127` and L1/TEX thrashing on `Yh` (`>24 KB` across resident CTAs); naive SMEM `uint4 sYh[BN][32]` hit a 4-way bank conflict on `lk << 2` (`N=8 478.2 us`).
+  - Fix: added `fp8_gemm_r1k8_sy_sm60<BN, SPLIT_K>` for `BN=5..8` with transposed `uint4 sYh[BN][4][8]` (`sYh[j][p & 3][p >> 2]` write / `sYh[j][c][lk]` read -> 0 bank conflicts on both `STS.128` and `LDS.128`), `q0/q1` hoisted before `__syncthreads()`, and `2.5..4 KB` SMEM (`BN=2..4` stays on zero-SMEM `fp8_gemm_r1k8_sm60`; `fp8_gemm_shfl_sm60` retained).
+  - Verification (`build-exp`, `sm_60`):
+    - `cuobjdump --dump-resource-usage`: 8/8 `sm_60` fns `STACK:0 LOCAL:0` (`REG:88..98`, `SHARED:2560..4096`).
+    - `test-backend-ops test -o MUL_MAT -p "type_a=f8_e4m3"`: **`132/132 PASS`** (both GPUs).
+    - `test-backend-ops perf` (`m=4096, k=14336`): `N=4` `123.3->122.5 us` (untouched), **`N=5` `166.6->153.1 us` (`3.53->3.84 TF`, `-8.1%` vs `r1k8<5>`, `-36.5%` vs `shfl`)**, **`N=8` `265.2->197.1 us` (`3.54->4.77 TF`, `-25.7%` / `+34.7%` TF)**.
+    - Greedy `--temp 0` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/88_772e719` vs `build-exp/bin`): `LCP A1-vs-A2=530/530`, **`LCP A1-vs-B1=530/530`**.
+    - Warmed paired ABBA `llama-bench` (`Qwen3.8-27B-NVFP4-QAD-MTP`, `bins/88_772e719` vs `build-exp/bin`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`): `pp4` `132.53->132.36` (`-0.13%`), **`pp5` `137.93->138.51 (+0.42%)`**, **`pp6` `136.93->145.20 (+6.04%)`**, **`pp7` `147.31->154.04 (+4.57%)`**, **`pp8` `162.90->169.54 (+4.08%)`**.
+
 
 
 

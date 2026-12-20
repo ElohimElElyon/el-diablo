@@ -225,6 +225,121 @@ static __global__ void fp8_gemm_r1k8_sm60(
 #endif
 }
 
+// High-BW NV130 FP8 GEMM for 5 <= N <= 8: R1 x K8 coalesced 256B row loads + SMEM sYh[BN][128]
+// (avoids L1/TEX thrash and replaces 16 __shfl_sync/col with 4 conflict-free LDS.128 broadcasts).
+template <int BN, bool SPLIT_K = false>
+__launch_bounds__(128, 4)
+static __global__ void fp8_gemm_r1k8_sy_sm60(
+        const uint8_t * __restrict__ W_ptr, const half2 * __restrict__ Yh_ptr, float * __restrict__ D_ptr,
+        const float * __restrict__ d_scale,
+        int M, int N, int K, int nb01, int ldc,
+        int64_t stride_w, int64_t stride_d,
+        int split_k) {
+#if NV130
+    const int wid   = threadIdx.x >> 5;
+    const int lane  = threadIdx.x & 31;
+    const int lm    = lane >> 3;
+    const int lk    = lane & 7;
+    const int row   = (blockIdx.x * 4 + wid) * 4 + lm;
+    const int sk    = SPLIT_K ? (blockIdx.z % split_k) : 0;
+    const int batch = SPLIT_K ? (blockIdx.z / split_k) : blockIdx.z;
+
+    const uint8_t * W  = W_ptr + batch * stride_w + (int64_t) min(row, M - 1) * nb01;
+    const half2   * Yh = Yh_ptr + (int64_t) batch * N * (K >> 1);
+    float         * D  = D_ptr + batch * stride_d;
+
+    const int K2   = K >> 1;
+    const int n_sb = K >> 8;
+    const int s0   = SPLIT_K ? ((n_sb * sk) / split_k) : 0;
+    const int s1   = SPLIT_K ? ((n_sb * (sk + 1)) / split_k) : n_sb;
+
+    __shared__ uint4 sYh[BN][4][8]; // transposed by (c, lk) -> 0 bank conflicts on LDS.128
+
+    float facc[BN] = {0.0f};
+    for (int sb = s0; sb < s1; ++sb) {
+        const int k2_sb = sb << 7;
+        for (int idx = threadIdx.x; idx < BN * 32; idx += 128) {
+            const int j = idx >> 5;
+            const int p = idx & 31;
+            sYh[j][p & 3][p >> 2] = (j < N)
+                ? __ldg(reinterpret_cast<const uint4 *>(Yh + (int64_t) j * K2 + k2_sb) + p)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 q1 = make_uint4(0u, 0u, 0u, 0u);
+        if (row < M) {
+            const uint4 * qp = reinterpret_cast<const uint4 *>(W + (sb << 8)) + (lk << 1);
+            q0 = __ldcs(qp + 0);
+            q1 = __ldcs(qp + 1);
+        }
+        __syncthreads();
+
+        if (row < M) {
+            half2 w0[8];
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.x, w0[0], w0[1]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.y, w0[2], w0[3]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.z, w0[4], w0[5]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q0.w, w0[6], w0[7]);
+            half2 w1[8];
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.x, w1[0], w1[1]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.y, w1[2], w1[3]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.z, w1[4], w1[5]);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(q1.w, w1[6], w1[7]);
+
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                const uint4 y0 = sYh[j][0][lk];
+                const uint4 y1 = sYh[j][1][lk];
+                const uint4 y2 = sYh[j][2][lk];
+                const uint4 y3 = sYh[j][3][lk];
+                half2 ha = __hmul2(w0[0], *reinterpret_cast<const half2 *>(&y0.x));
+                ha = __hfma2(w0[1], *reinterpret_cast<const half2 *>(&y0.y), ha);
+                ha = __hfma2(w0[2], *reinterpret_cast<const half2 *>(&y0.z), ha);
+                ha = __hfma2(w0[3], *reinterpret_cast<const half2 *>(&y0.w), ha);
+                ha = __hfma2(w0[4], *reinterpret_cast<const half2 *>(&y1.x), ha);
+                ha = __hfma2(w0[5], *reinterpret_cast<const half2 *>(&y1.y), ha);
+                ha = __hfma2(w0[6], *reinterpret_cast<const half2 *>(&y1.z), ha);
+                ha = __hfma2(w0[7], *reinterpret_cast<const half2 *>(&y1.w), ha);
+                ha = __hfma2(w1[0], *reinterpret_cast<const half2 *>(&y2.x), ha);
+                ha = __hfma2(w1[1], *reinterpret_cast<const half2 *>(&y2.y), ha);
+                ha = __hfma2(w1[2], *reinterpret_cast<const half2 *>(&y2.z), ha);
+                ha = __hfma2(w1[3], *reinterpret_cast<const half2 *>(&y2.w), ha);
+                ha = __hfma2(w1[4], *reinterpret_cast<const half2 *>(&y3.x), ha);
+                ha = __hfma2(w1[5], *reinterpret_cast<const half2 *>(&y3.y), ha);
+                ha = __hfma2(w1[6], *reinterpret_cast<const half2 *>(&y3.z), ha);
+                ha = __hfma2(w1[7], *reinterpret_cast<const half2 *>(&y3.w), ha);
+                facc[j] += __low2float(ha) + __high2float(ha);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row >= M) {
+        return;
+    }
+    const float scale_full = (d_scale ? __ldg(d_scale) : 1.0f) * 256.0f;
+    #pragma unroll
+    for (int j = 0; j < BN; ++j) {
+        float v = facc[j];
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        if (lk == 0 && j < N) {
+            const float val = v * scale_full;
+            if constexpr (SPLIT_K) {
+                if (s0 < s1) {
+                    atomicAdd(&D[(int64_t) j * ldc + row], val);
+                }
+            } else {
+                D[(int64_t) j * ldc + row] = val;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, Yh_ptr, D_ptr, d_scale, M, N, K, nb01, ldc, stride_w, stride_d, split_k);
+#endif
+}
+
 template <int BN, bool SPLIT_K = false>
 __launch_bounds__(128, 4)
 static __global__ void fp8_gemm_shfl_sm60(
@@ -1158,7 +1273,11 @@ bool ggml_cuda_mul_mat_fp8_nv(
         const int64_t n_batch  = ne12 * ne13;
 
         static const bool opt_fp8_r1k8 = nv_env_enabled("NV_OPT_FP8_R1K8");
-        if (opt_fp8_r1k8 && ne11 >= 2 && ne11 <= 5 && (ne00 % 256 == 0)) {
+        static const int opt_fp8_r1k8_max_n = []() {
+            const char * s = std::getenv("NV_OPT_FP8_R1K8_MAX_N");
+            return s ? std::atoi(s) : 8;
+        }();
+        if (opt_fp8_r1k8 && ne11 >= 2 && ne11 <= opt_fp8_r1k8_max_n && ne11 <= 8 && (ne00 % 256 == 0)) {
             const int64_t total_y16 = n_batch * ne11 * (ne00 >> 4);
             ggml_cuda_pool_alloc<half2> yh_buf(ctx.pool(), (size_t) total_y16 * 8);
             fp8_pack_y_eo_sm60<<<(unsigned int) ((total_y16 + 127) / 128), 128, 0, stream>>>(
@@ -1194,10 +1313,27 @@ bool ggml_cuda_mul_mat_fp8_nv(
                         stride_w, stride_d, 1);
                 }
             };
+            auto launch_r1k8_sy = [&](auto bn_tag) {
+                constexpr int BN_R = decltype(bn_tag)::value;
+                if (split_k_r > 1) {
+                    fp8_gemm_r1k8_sy_sm60<BN_R, true><<<grid_r, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
+                        d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
+                        stride_w, stride_d, split_k_r);
+                } else {
+                    fp8_gemm_r1k8_sy_sm60<BN_R, false><<<grid_r, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
+                        d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
+                        stride_w, stride_d, 1);
+                }
+            };
             if (ne11 == 2)      launch_r1k8(std::integral_constant<int, 2>{});
             else if (ne11 == 3) launch_r1k8(std::integral_constant<int, 3>{});
             else if (ne11 == 4) launch_r1k8(std::integral_constant<int, 4>{});
-            else                launch_r1k8(std::integral_constant<int, 5>{});
+            else if (ne11 == 5) launch_r1k8_sy(std::integral_constant<int, 5>{});
+            else if (ne11 == 6) launch_r1k8_sy(std::integral_constant<int, 6>{});
+            else if (ne11 == 7) launch_r1k8_sy(std::integral_constant<int, 7>{});
+            else                launch_r1k8_sy(std::integral_constant<int, 8>{});
             return true;
         }
 
