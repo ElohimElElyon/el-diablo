@@ -724,6 +724,22 @@
     - Register ceiling under `__launch_bounds__(1024, 1)` on `sm_60` is `64 regs/thr`: `sreg_fp32<32, ftz>` (`128 KB`, `0 B` stack, `0` spills) hit `1.372x` (`rows=1, 32K`), `1.451x` (`rows=16, 32K`, `205 GB/s`), `1.595x` (`rows=32, 32K`, `305 GB/s`). `sreg_fp32<64>` (`320 B` stack) and `sreg_h2<32/38/64>` (`248..768 B` stack) all spilled (`0.63-1.14x`).
     - On `rows=1`, `multi_sm_2pass(56)` (`17-27` regs, `0` spills) dominated every single-CTA SREG kernel: `32K` **`2.376x`** (`0.0112 ms`), `64K` **`3.663x`** (`0.0129 ms`), `76K` **`4.009x`** (`0.0137 ms`), `128K` **`5.260x`** (`0.0168 ms`).
 
+- **`Q8_0` `N=5..8` Warp-`SHFL_X` Kernel (`q8_0_shflx_k8_sm60`, `NV_OPT_Q8_SHFLX`, 2026-12-20, KEPT; old `q_hfma2_vec_sm60` and `q8_0_gemm_hfma2_small_n_sm60` retained)**:
+  - Root cause found via `nsys` + `test-backend-ops perf` (`m=4096, k=14336`):
+    - `Q8_0 N=5..8` fell through the gap between `q8_0_try_gemm_small_n_sm60` (`N=1..4`) and `q_hfma2_min_batch=9` straight into upstream `mul_mat_vec_q<Q8_0, 8>` (software `dp4a` on `sm_60`, `531 us / 1.77 TF`). Forcing `GGML_Q_HFMA2_MIN_N=5` routed to `q_hfma2_vec_sm60`, which was even slower (`N=5: 480 vs 283 us`, `N=8: 571 vs 531 us`).
+    - All `IQ*` types (`tiled_only`) still skip `N=1..8` to upstream `mul_mat_vec_q` (`N=4->8` takes `1.91-2.37x` time).
+    - Also verified all 50 `__byte_perm` hits in `nv130-q-hfma2.cu` are in `IQ4` LUT (`14`), `iq_smallk` (`10`), and `y_reg` `0x5410/0x7632` pack (`26`) — none in hot `HFMA2` dot loops.
+    - Initial `ne01 >= 256` gate regressed `Qwen4 UD-IQ1_S pp8` (`209 -> 168 t/s`) because `M~288` launched `9` CTAs on `56` SMs (`24.2 -> 128.3 us`). Raising the gate to `ne01 >= 2048` (`>= 64` CTAs) eliminates SM underfill. `ne11 == 4` stayed on `q8_0_gemm_hfma2_small_n_sm60<4>` after `UD-Q4_K_M pp4` regressed `-2.62%` (`222.6 -> 216.7 t/s`); unpadded `ne11 == 5` skips `pack_y` and returns `false` (`282.8 vs 285.0 us`).
+  - Standalone 250W microbench (`scratch/mb_q8_shflx_32x8.cu`, `M=4096, K=14336`, `0` spills): `x_pad N=4: 288->183 us (1.57x)`, `N=5: 283->172 us (1.64x)`, `N=8: 531->303 us (1.75x)`.
+  - Changes (`ggml/src/ggml-cuda/nv130-q-hfma2.cu`, `#if NV130`, `nv_is_130(cc)`, local default-ON `NV_OPT_Q8_SHFLX`, reuses `q8_0_pack_y_h2_sm60` + `y_pack_cache`, zero deletions).
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: all 10 `sm_60` instantiations `STACK:0 SHARED:0 LOCAL:0` (`REG:72..128`; `sm_61/75` `NO_DEVICE_CODE` stubs only).
+    - `test-backend-ops test -o MUL_MAT -p "type_a=q8_0"`: **`127/127 PASS`**.
+    - `test-backend-ops perf` (`m=4096, k=14336`, unpadded): `N=4` `267.7->266.9 us` (untouched), `N=5` `282.8->282.8 us` (untouched), **`N=8` `531.23->408.72 us` (`1.77->2.30 TF, +30.0%`)**.
+    - Warmed paired ABBA `llama-bench` (`NV_OPT_Q8_SHFLX=0` vs `1`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`):
+      - `Qwen4 UD-IQ1_S`: `pp4/5/6/8` flat (`±0.2%`, `M~288` stays on `mul_mat_vec_q`).
+      - `Qwen4 UD-Q4_K_M`: `pp4` `222.88->222.22 t/s` (`-0.30%`, untouched), **`pp8` `308.71->310.70 t/s (+0.65%)`** (`A1=308.83, B1=310.48, B2=310.92, A2=308.58`).
+
 
 
 
