@@ -699,6 +699,21 @@
       - `V=32` (`w8, D_tile=64`, `grid=(4,H,1)` filling all 56 SMs on TP=2 `H=16`): `1.096x` (`H=16,T=16`), `1.062x` (`H=16,T=512`), `0.965x` (`H=16,T=2048`), `0.821x..0.826x` (`H=32`) — 2x duplicated Gram `A/P` + `W` work hurts full-grid shapes.
       - `ex2.approx.ftz.f32` (`MUFU.EX2.FTZ`): **`+1.3%..+2.1%`** across all `chunked` shapes (`v64_w8`: `1.013x..1.021x`).
 
+- **Task 07: `ssm_conv` `float4` + `SHFL_UP` 3-Float Halo Transpose (`NV_OPT_SSM_CONV_SHFL`, 2026-12-20, KEPT)**:
+  - `nsys` share baseline (`Qwen4-35B-A3B UD-IQ1_S`, `2xP100 -sm tensor -b 2048 -ub 2048`): `ssm_conv_long_token_f32<true,128,4,32>` took **`0.92%` (`36.08 ms`, `300.6 us` avg, `120` calls, `223 GB/s`)** on `pp2048` (`d_inner=4096, n_t=2048, d_conv=4, stride_x=2051`); `ssm_conv_state_f32` took `1.2%` on decode (`6.8 us` avg). Both exceed the `0.5%` gate.
+  - Standalone 250W cold-L2 microbench (`scratch/mb_sreg_ssm_conv.cu`, `scratch/mb_sreg_ssm_conv_v2.cu`, `0` spills, `max_abs <= 1e-5` vs FP32 `silu`):
+    - Zero-SMEM direct strided write (`nosmem_w4_ch4_ftz`): **`0.551x..0.933x`** (uncoalesced transpose write kills bandwidth).
+    - `f4_pipe_w8_ftz` (`C_TILE=32, T_TILE=128, WARPS=8`, prefetched `LDG.128`/`LDG.32` + `__shfl_up_sync` 3-float halo + bank-conflict-free `tile[128][33]` transpose + coalesced `STG.32` + `ex2.approx.ftz`/`rcp.approx.ftz`): `4096x67` **`1.77x` (`149 GB/s`)**, `4096x512` **`2.41x` (`394 GB/s`)**, `4096x2048` **`2.10x` (`424 GB/s`)**, `8192x2048` **`2.10x` (`436 GB/s`)** (even exact `expf` `f4_pipe_w8_ref` hit `2.07-2.24x` on `n_t>=512`; `base_ftz` alone only `1.09-1.11x`).
+  - Changes (`ggml/src/ggml-cuda/ssm-conv.cu`, `#if NV130` + `nv_is_130(cc)` isolated, local default-ON `NV_OPT_SSM_CONV_SHFL`, `nc == 4 && n_t > 32 && dst_nb0 == 4`, `0` edits to `nv-chip.cuh`).
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: `sm_60` `ssm_conv_shfl_f4_sm60<false>` **`REG:64 STACK:0 SHARED:16896 LOCAL:0`**, `<true>` **`REG:72 STACK:0 SHARED:16896 LOCAL:0`** (`sm_61/75` `NO_DEVICE_CODE` stubs only).
+    - `test-backend-ops test -o SSM_CONV,SSM_CONV_BIAS_SILU,SSM_CONV_CONCAT_FUSION`: **`251/251 PASS`**.
+    - Greedy `--temp 0` (`Qwen4-35B-A3B UD-IQ1_S`, `2xP100 -sm tensor -fa 1 -c 2048 -n 128 --single-turn`): `A1-vs-A2=282/529`, `A1-vs-B1=282/523` (coherent, identical run-to-run variance).
+    - `nsys` kernel verification (`pp2048`): `ssm_conv` dropped **`300.6 us -> 164.1 us` (`1.83x`, `36.08 -> 19.70 ms`, `0.92% -> 0.50%`)**.
+    - Warmed paired ABBA `llama-bench` (`NV_OPT_SSM_CONV_SHFL=0` vs `1`, `2xP100 250W -sm tensor -fa 1 -b 2048 -ub 2048 -t 8 -r 5`):
+      - `pp512`: **`1481.14 -> 1485.66 t/s (+0.31%)`** (`A1=1481.35, B1=1485.53, B2=1485.79, A2=1480.92`)
+      - `pp2048`: **`1814.64 -> 1823.16 t/s (+0.47%)`** (`A1=1814.54, B1=1823.94, B2=1822.38, A2=1814.74`)
+
 
 
 
