@@ -2391,6 +2391,35 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
+                // Bucketed step-0 logit-margin early-stop for greedy MTP:
+                // stop at result.size() == 1 (verify batch N=2, hits sched_no_out) when top-1
+                // softmax confidence over top-K candidates falls below NV_OPT_MTP_ADAPT.
+                static const float opt_mtp_pstop = []() {
+                    const char * g = std::getenv("NV_OPT");
+                    if (g != nullptr && std::strcmp(g, "0") == 0) {
+                        return 0.0f;
+                    }
+                    const char * v = std::getenv("NV_OPT_MTP_ADAPT");
+                    return v ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : 0.0f;
+                }();
+                if (!dp.result_q && params.p_min <= 0.0f && opt_mtp_pstop > 0.0f &&
+                        i == 0 && params.n_max >= 2 && cur_p->size > 1) {
+                    float s0 = cur_p->data[0].logit;
+                    for (size_t k = 1; k < cur_p->size; ++k) {
+                        s0 = std::max(s0, cur_p->data[k].logit);
+                    }
+                    float denom = 0.0f;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        denom += std::exp(cur_p->data[k].logit - s0);
+                    }
+                    const float p_top1 = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                    if (p_top1 < opt_mtp_pstop) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
+                }
+
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
                     chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
