@@ -2278,6 +2278,151 @@ static __global__ void q5k_gemv_sb1_hfma2_sm60(
 #endif
 }
 
+// Higher-MLP n_sb == 1 Q5_K GEMV (128 thr, 16 sub-warps x 4 rows = 64 rows/CTA) on NV130:
+// amortizes in-CTA Y-pack + barrier 8x and pipelines 2 rows in flight for HBM2 latency hiding.
+__launch_bounds__(128)
+static __global__ void q5k_gemv_sb1_r4_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const float   * __restrict__ Y_ptr,
+        const int32_t * __restrict__ ids_ptr,
+        float         * __restrict__ D_ptr,
+        int M, int stride_blk, int n_experts, int ne11,
+        int64_t nb02, int64_t nb11_f, int64_t nb12_f,
+        int64_t s1, int64_t s2, int64_t ids_s1) {
+#if NV130
+    constexpr int RPSW = 4;
+    const int sub_warp = threadIdx.x >> 3;
+    const int t8       = threadIdx.x & 7;
+    const int row0     = blockIdx.x * 64 + sub_warp * RPSW;
+
+    const int slot = blockIdx.y;
+    const int tok  = blockIdx.z;
+    float * D_exp = D_ptr + int64_t(slot) * s1 + int64_t(tok) * s2;
+    int expert_id = 0;
+    if (ids_ptr != nullptr) {
+        expert_id = ids_ptr[slot + int64_t(tok) * ids_s1];
+        if (expert_id < 0 || expert_id >= n_experts) {
+            if (t8 == 0) {
+                #pragma unroll
+                for (int r = 0; r < RPSW; ++r) {
+                    if (row0 + r < M) D_exp[row0 + r] = 0.0f;
+                }
+            }
+            return;
+        }
+    }
+
+    const int y_slot = (ne11 == 1) ? 0 : (slot < ne11 ? slot : (slot % ne11));
+    __shared__ uint4  sYh[32];
+    __shared__ float2 sYds[16];
+    if (threadIdx.x < 16) {
+        const float * yp = Y_ptr + int64_t(y_slot) * nb11_f + int64_t(tok) * nb12_f + (int64_t(threadIdx.x) << 4);
+        const float4 f0 = __ldg(reinterpret_cast<const float4 *>(yp +  0));
+        const float4 f1 = __ldg(reinterpret_cast<const float4 *>(yp +  4));
+        const float4 f2 = __ldg(reinterpret_cast<const float4 *>(yp +  8));
+        const float4 f3 = __ldg(reinterpret_cast<const float4 *>(yp + 12));
+        const float amax0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+        const float amax1 = fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w)));
+        const float amax2 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w)));
+        const float amax3 = fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w)));
+        const float amax16 = fmaxf(fmaxf(amax0, amax1), fmaxf(amax2, amax3));
+        const float inv = (amax16 > 1e-30f) ? __fdividef(32768.0f, amax16) : 0.0f;
+        const float sum16 = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w))
+                          + ((f2.x + f2.y) + (f2.z + f2.w)) + ((f3.x + f3.y) + (f3.z + f3.w));
+        uint4 u0, u1;
+        half2 * h0 = reinterpret_cast<half2 *>(&u0);
+        h0[0] = __float22half2_rn(make_float2(f0.x * inv, f0.z * inv));
+        h0[1] = __float22half2_rn(make_float2(f0.y * inv, f0.w * inv));
+        h0[2] = __float22half2_rn(make_float2(f1.x * inv, f1.z * inv));
+        h0[3] = __float22half2_rn(make_float2(f1.y * inv, f1.w * inv));
+        half2 * h1 = reinterpret_cast<half2 *>(&u1);
+        h1[0] = __float22half2_rn(make_float2(f2.x * inv, f2.z * inv));
+        h1[1] = __float22half2_rn(make_float2(f2.y * inv, f2.w * inv));
+        h1[2] = __float22half2_rn(make_float2(f3.x * inv, f3.z * inv));
+        h1[3] = __float22half2_rn(make_float2(f3.y * inv, f3.w * inv));
+        sYh[threadIdx.x * 2 + 0] = u0;
+        sYh[threadIdx.x * 2 + 1] = u1;
+        sYds[threadIdx.x] = make_float2(amax16, sum16);
+    }
+    __syncthreads();
+    if (row0 >= M) return;
+
+    const int il          = t8 >> 1;
+    const int half16      = t8 & 1;
+    const int qs_byte_off = t8 << 4;
+    const int qh_byte_off = half16 << 4;
+    const int h_shift     = il << 1;
+
+    const int b16_0 = (il << 2) + half16;
+    const int b16_1 = b16_0 + 2;
+
+    const uint4  y0_u0 = sYh[b16_0 * 2 + 0];
+    const uint4  y0_u1 = sYh[b16_0 * 2 + 1];
+    const float2 ds0   = sYds[b16_0];
+    const uint4  y1_u0 = sYh[b16_1 * 2 + 0];
+    const uint4  y1_u1 = sYh[b16_1 * 2 + 1];
+    const float2 ds1   = sYds[b16_1];
+
+    const half2 * yh0_0 = reinterpret_cast<const half2 *>(&y0_u0);
+    const half2 * yh0_1 = reinterpret_cast<const half2 *>(&y0_u1);
+    const half2 * yh1_0 = reinterpret_cast<const half2 *>(&y1_u0);
+    const half2 * yh1_1 = reinterpret_cast<const half2 *>(&y1_u1);
+
+    const block_q5_K * W_exp = reinterpret_cast<const block_q5_K *>(W_ptr + int64_t(expert_id) * nb02);
+    const block_q5_K * b0 = W_exp + int64_t(min(row0, M - 1)) * stride_blk;
+    uint4 h_c = __ldg(reinterpret_cast<const uint4 *>(b0));
+    uint4 q_c = __ldg(reinterpret_cast<const uint4 *>(b0->qs + qs_byte_off));
+    uint4 g_c = __ldg(reinterpret_cast<const uint4 *>(b0->qh + qh_byte_off));
+
+    #pragma unroll
+    for (int r = 0; r < RPSW; ++r) {
+        uint4 h_n, q_n, g_n;
+        if (r + 1 < RPSW) {
+            const block_q5_K * bn = W_exp + int64_t(min(row0 + r + 1, M - 1)) * stride_blk;
+            h_n = __ldg(reinterpret_cast<const uint4 *>(bn));
+            q_n = __ldg(reinterpret_cast<const uint4 *>(bn->qs + qs_byte_off));
+            g_n = __ldg(reinterpret_cast<const uint4 *>(bn->qh + qh_byte_off));
+        }
+
+        float d, dmin, sc0, m0, sc1, m1;
+        qk_decode_hdr_sm60(h_c, il, d, dmin, sc0, m0, sc1, m1);
+
+        half2 le, lo, he, ho;
+        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.x, g_c.x >> h_shift, le, lo, he, ho);
+        half2 h0 = __hfma2(lo, yh0_0[1], __hmul2(le, yh0_0[0]));
+        half2 h1 = __hfma2(ho, yh1_0[1], __hmul2(he, yh1_0[0]));
+
+        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.y, g_c.y >> h_shift, le, lo, he, ho);
+        h0 = __hfma2(le, yh0_0[2], h0);
+        h1 = __hfma2(he, yh1_0[2], h1);
+        h0 = __hfma2(lo, yh0_0[3], h0);
+        h1 = __hfma2(ho, yh1_0[3], h1);
+
+        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.z, g_c.z >> h_shift, le, lo, he, ho);
+        h0 = __hfma2(le, yh0_1[0], h0);
+        h1 = __hfma2(he, yh1_1[0], h1);
+        h0 = __hfma2(lo, yh0_1[1], h0);
+        h1 = __hfma2(ho, yh1_1[1], h1);
+
+        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.w, g_c.w >> h_shift, le, lo, he, ho);
+        h0 = __hfma2(le, yh0_1[2], h0);
+        h1 = __hfma2(he, yh1_1[2], h1);
+        h0 = __hfma2(lo, yh0_1[3], h0);
+        h1 = __hfma2(ho, yh1_1[3], h1);
+
+        const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
+        const float v = warp_reduce_sum<8>(d * 16.0f * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y));
+        if (t8 == 0 && row0 + r < M) {
+            D_exp[row0 + r] = v;
+        }
+        h_c = h_n; q_c = q_n; g_c = g_n;
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, Y_ptr, ids_ptr, D_ptr,
+                     M, stride_blk, n_experts, ne11, nb02, nb11_f, nb12_f, s1, s2, ids_s1);
+#endif
+}
+
 // Lean N=1 Q4_K/Q5_K HFMA2 GEMV on NV130: pre-packed Y16, 8 lanes/sb, 128-bit LDGs, fuses gate+up+GLU.
 template <int ROWS_PER_WARP, bool HAS_GATE, bool IS_Q4_K = false>
 __launch_bounds__(64, 12)
@@ -2720,6 +2865,19 @@ static bool qk_try_gemv_n1_sm60(
     auto run_choice = [&](int ch, float * out_ptr) -> bool {
         if (ch == 0) {
             if (!can_sb_small) return false;
+            static const bool opt_sb1_r4 = nv_opt_global() && nv_env_enabled("NV_OPT_Q5K_SB1_R4");
+            if (opt_sb1_r4 && n_sb == 1 && !has_gate && !is_q4k && ne01 >= 64) {
+                const int64_t m_blocks_r4 = (ne01 + 63) / 64;
+                if (m_blocks_r4 > 0 && m_blocks_r4 <= 65535 && m_blocks_r4 * n_slots * n_tok >= 56) {
+                    const dim3 grid_r4((unsigned int) m_blocks_r4, (unsigned int) n_slots, (unsigned int) n_tok);
+                    q5k_gemv_sb1_r4_hfma2_sm60<<<grid_r4, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data,
+                        (const float *) src1->data, ids ? (const int32_t *) ids->data : nullptr,
+                        out_ptr, (int) ne01, stride_blk, (int) ne02, (int) ne11,
+                        (int64_t) nb02, nb11_f, nb12_f, s1, s2, ids_s1);
+                    return true;
+                }
+            }
             const int rows_per_cta = 8 / n_sb;
             const int64_t m_blocks = (ne01 + rows_per_cta - 1) / rows_per_cta;
             if (m_blocks <= 0 || m_blocks > 65535) return false;
