@@ -470,5 +470,17 @@
     - `-ub 2048` vs `-ub 512`: `pp512` **`1306.5 -> 1433.98 t/s`**, `pp2048` **`1247.3 -> 1771.02 t/s (+42.0%)`** at `d=0`. Prefill throughput matches Scream-P100 (1674–1801 t/s) via full batching without draft vocab trimming.
   - Context depth TG breakdown (`d=0` to `65536`):
     - `d=0`: 80.60 t/s -> `d=16k`: 71.09 t/s -> `d=32k`: 66.16 t/s -> `d=48k`: 61.45 t/s -> `d=64k`: 59.28 t/s.
-    - `nsys` profile during 64k decode isolated top GPU kernel time: MoE `q_hfma2_tiled_mmid_sm60` (**20.5%**), cuBLAS dense `maxwell_hgemm` (**23.2%**), `lightning_indexer_kernel_tile` (**9.36%**, 3.35 ms/call), while `flash_attn_tile_hfma2` accounts for only **6.16%** (2.2 ms/call).
+    - Correction (pure decode window after last `maxwell_hgemm_256x128_tn`, dev0 242.80 ms): the earlier "last 15s" slice included prefill. Actual 64k pure decode top kernels are `q8_0_gemm_hfma2_small_n_sm60` (**17.2%**), `flash_attn_ext_vec_hfma2` (**11.6%**, 175.7 us/call), `k_get_rows_float<half,float>` (**10.3%**, 78.0 us/call), `q8_0_hc_down_scale_silu_packed_sm60` (**4.9%**), `q8_0_hc_up_pre_hfma2_sm60` (**5.3%**), `q5k_gemv_sb1_hfma2_sm60` (**3.2%**), `lightning_indexer_kernel_vec` (**3.1%**, 46.9 us/call), `q5k_gemv_n1_hfma2_sm60` (**2.5%**).
+
+- **2026-12-20 -- `NV130` Higher-MLP `q5k_gemv_sb1_r4_hfma2_sm60` (`73_2015aa2`):**
+  - `ggml/src/ggml-cuda/nv130-q-hfma2.cu` (`NV_OPT_Q5K_SB1_R4`, default ON):
+    - Microbench (`Q5_K sb1`, `M=2048, K=256, 128 exp`): baseline `64 thr / 1 row/sub-warp` hit only `224-263 GB/s` (`12.85 us` N=1, `33.33 us` N=3 unique, `32.92 us` N=3 50%-dup MTP) due to 256x redundant in-CTA Y-pack + barrier and single-row MLP.
+    - New `q5k_gemv_sb1_r4_hfma2_sm60` (`128 thr`, `16 sub-warps x 4 rows = 64 rows/CTA`, 2-row software-pipelined loads, 8x less Y-pack/barrier): microbench **`9.29 us (-27.7%)`** N=1, **`25.55 us (-23.3%)`** N=3 unique, **`22.92 us (-30.4%)`** N=3 dup50. Pre-packed Y16 variant was slower due to launch overhead.
+    - Gates: `cuobjdump` **`REG:56 STACK:0 SHARED:640 LOCAL:0`** (`sm_60`), `0` spills across all `sm_60/61/75` functions in `nv130-q-hfma2.cu.o`; `test-backend-ops` `Q5_K` (`MUL_MAT_ID` 5/5, `MUL_MAT` 92/92) passed; greedy `--temp 0` `OFF1-vs-OFF2 first_diff=220`, `OFF1-vs-ON1 first_diff=499` (coherent).
+    - Paired ABBA / ABBAAB (2xP100 PL 250W, `GGML_SM60_AUTOTUNE=1`, `-sm tensor -fa 1`):
+      - `Qwen4 UD-Q4_K_M` `llama-bench tg128`: **`86.83 -> 87.30 t/s (+0.54%)`** (both ON > both OFF).
+      - `Qwen4` MTP `n=2` `code`: **`108.23 -> 109.47 t/s (+1.14%)`**, acceptance-normalized `ms/rnd` **`21.54 -> 21.32 ms (-1.03%)`**.
+      - `Qwen4` MTP `n=2` `prose`: **`91.77 -> 92.33 t/s (+0.62%)`**, acceptance-normalized `ms/rnd` **`21.58 -> 20.98 ms (-2.78%)`** (all 3 ON < all 3 OFF).
+      - `3.8-FN` MTP `n=2` `code`: **`71.00 -> 71.37 t/s (+0.52%)`**, `ms/rnd` **`32.82 -> 32.60 ms (-0.66%)`**; `tg128` flat (`54.05 t/s`).
+
 
