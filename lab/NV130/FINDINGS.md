@@ -768,6 +768,17 @@
   - Kept (`ggml/src/ggml-cuda/nv130-norm-fp4.cu`): `hc_sigmoid_ftz_sm60` (`ex2/rcp.approx.ftz`, `#if NV130`) in HC `up_pre`/`down_scale_silu_packed` + `ROWS_PER_CTA=16` (`g=128, b=128`) on `q8_0_hc_up_pre_hfma2_sm60<BN> (!WQ8 && !WH2 && BN>1)` to eliminate `64`-CTA wave tail on 56 SMs.
   - Verification: `cuobjdump` `STACK:0`; `nsys` `Qwen4 UD-Q4_K_M pp4` **`hc_up_pre<4,0,0,0> 18.75->18.27 us (-2.56%, 4.39->4.28 ms)`**, `hc_up_pre<4,0,0,1> 20.75->20.47 us (-1.35%)`, `hc_down_scale_silu_packed<4> 16.78->16.75 us (-0.18%)`; greedy `--temp 0` `LCP A1-vs-A2=528/528`, **`A1-vs-B1=528/528`**.
 
+- **`Q8_0` `N=4` `q8_0_shflx_k8_sm60<4,1>` Gate (`NV_OPT_Q8_SHFLX`, 2026-12-20, KEPT)**:
+  - Root cause from `nsys` on `Qwen4 UD-Q4_K_M pp4`: `q8_0_gemm_hfma2_small_n_sm60<4,1,0>` spent `7.66 ms` at `M=6144` (`42.58 us`, `315 GB/s`) and `2.01 ms` at `M=4096` (`33.57 us`), while `RPW=2` regressed at `M=2048` (`64` CTAs).
+  - Fix (`ggml/src/ggml-cuda/nv130-q-hfma2.cu`): route `N=4` (`!has_gate`, `K%256==0`) to `q8_0_shflx_k8_sm60<4,1>` (`16` rows/CTA) when `ne01 >= 6144 || (ne01 >= 4096 && ne00 >= 8192)` (leaves `M=2048` and `M=4096,K=2048` on `small_n` where `nsys` showed `33.57 vs 35.32 us`).
+  - Verification (`build-exp`, `sm_60`):
+    - `cuobjdump`: `q8_0_shflx_k8_sm60<4,1,false/true>` both `REG:72 STACK:0 SHARED:0 LOCAL:0`.
+    - `test-backend-ops test -o MUL_MAT -p "type_a=q8_0"`: **`127/127 PASS`**.
+    - `test-backend-ops perf` (`m=4096, n=4, k=14336`): **`269.15->237.15 us (-11.9%)`**.
+    - `nsys` `Qwen4 UD-Q4_K_M pp4`: `M=6144` **`42.58->41.28 us (-3.1%, 7.66->7.43 ms)`**.
+    - Warmed paired ABBA `llama-bench` (`Qwen4 UD-Q4_K_M pp4`, `r=7`, `bins/90_3cb3ed5` vs `build-exp/bin`): `A1=223.38, B1=223.78, B2=223.82, A2=223.32` -> **`223.35->223.80 t/s (+0.20%)`**.
+    - Greedy `--temp 0`: `LCP A1-vs-A2=138/534`, `A1-vs-B1=170/534`.
+
 
 
 

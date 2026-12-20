@@ -4478,7 +4478,10 @@ static bool q8_0_try_gemm_small_n_sm60(
     GGML_TENSOR_BINARY_OP_LOCALS;
     const bool has_gate = (gate != nullptr);
     const int64_t min_m = (ne11 == 1 && !has_gate) ? 1024 : 256;
-    const bool use_shflx = nv_opt_q8_shflx() && !has_gate && ne11 >= 5 && ne11 <= 8 && (ne00 % 256) == 0 && ne01 >= 2048;
+    // N=4 wins on large M (6144+ at any K>=256) or long K (4096+ at K>=8192); avoids M=4096,K=2048 regression.
+    const bool use_shflx = nv_opt_q8_shflx() && !has_gate && (ne00 % 256) == 0 &&
+                           ((ne11 >= 5 && ne11 <= 8 && ne01 >= 2048) ||
+                            (ne11 == 4 && (ne01 >= 6144 || (ne01 >= 4096 && ne00 >= 8192))));
     if (!use_shflx && (ne11 < 1 || ne11 > 4 || ne01 < min_m || (ne00 % 32) != 0)) {
         return false;
     }
@@ -4551,7 +4554,14 @@ static bool q8_0_try_gemm_small_n_sm60(
                 yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc);
         };
         auto disp_sx = [&](auto pad_tag) {
-            if      (N == 5) launch_sx(std::integral_constant<int, 5>{}, pad_tag);
+            if (N == 4) {
+                const int rows_per_cta = 16;
+                const int gx = (M + rows_per_cta - 1) / rows_per_cta;
+                q8_0_shflx_k8_sm60<4, 1, decltype(pad_tag)::value><<<gx, 128, 0, stream>>>(
+                    decltype(pad_tag)::value ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
+                    yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc);
+            }
+            else if (N == 5) launch_sx(std::integral_constant<int, 5>{}, pad_tag);
             else if (N == 6) launch_sx(std::integral_constant<int, 6>{}, pad_tag);
             else if (N == 7) launch_sx(std::integral_constant<int, 7>{}, pad_tag);
             else             launch_sx(std::integral_constant<int, 8>{}, pad_tag);
