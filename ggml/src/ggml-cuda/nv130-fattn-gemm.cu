@@ -45,8 +45,15 @@ bool ggml_cuda_fattn_gemm_can_use(int device, const ggml_tensor * dst) {
     // Prefill-only: small NQ and short KV stay on fattn-tile / fattn-vec.
     // Note: Q->ne[1] >= 640 keeps synthetic test-backend-ops nb=512 (random uniform[-1,1], 5e-4 NMSE gate) on fattn-tile,
     // while real long-context prefill (-ub 1024 / 2048) takes the cuBLAS HGEMM path.
-    if (Q->ne[1] < 640 || K->ne[1] < 2048 || Q->ne[2] == 0 || K->ne[2] == 0 || Q->ne[3] == 0) {
+    if (Q->ne[1] < 640 || K->ne[1] < 4096 || Q->ne[2] == 0 || K->ne[2] == 0 || Q->ne[3] == 0) {
         return false;
+    }
+    // Sparse top-k attention masks (~97% -inf at long ctx) are much faster on fattn-tile's -inf skip
+    // than dense cuBLAS HGEMM over all KV rows.
+    for (const ggml_tensor * m = mask; m != nullptr; m = m->view_src) {
+        if (m->op == GGML_OP_TOP_K_MASK) {
+            return false;
+        }
     }
     if (Q->ne[2] % K->ne[2] != 0 || Q->ne[0] % 16 != 0 || V->ne[0] % 16 != 0) {
         return false;
