@@ -519,6 +519,13 @@
       - `Qwen4 UD-Q4_K_M` `tg64` **`d=65536`**: **`71.69 -> 73.84 t/s (+2.99%)`**.
       - `Qwen4` MTP `n=2` `code` (`nvfp4` KV, short ctx): `ms/rnd` **`21.80 -> 21.55 ms (-1.13%)`** (`TG 105.50 -> 116.90`, `ml` boosted on ON1); `prose` `ms/rnd` flat (`21.57 -> 21.58`, `+0.07%`).
 
+- **2026-12-20 -- `NV130` Dead-end: Phase 2C `hc_up` `BN=3` `DO_PF` + `RPC=8` & `hc_down` `PF=1` (dropped):**
+  - `exp/q4-hc-up-pf` (branched from `f482af6fe`, discarded):
+    - Microbench (`scratch/bench_hc_fast.cu`, cold L2 `2.23-2.26 MB`): `hc_up` `RPC=8 PF=1 U=1 __expf` looked `-24.2%` (`18.27 -> 13.85 us`) and `hc_down` `PF=1 __expf` `-9.9%` (`16.84 -> 15.18 us`), while `W-ONLY` roof is `6.77-7.12 us`.
+    - Real kernel hit `STACK:192..200` on `BN=3` with `#pragma unroll 4` (`cuobjdump`). Reverting to `#pragma unroll (BN == 1 ? 4 : 1)` gave `0` spills across all `sm_60/61/75` functions.
+    - Paired ABBAAB (`bins/76_3297373` vs `build-exp`, 2xP100 PL 250W): `qwen4 tg128` flat (`OFF2 85.02` vs `ON 84.98/85.12`); **`qwen4 mtp2 code` `ms/rnd` `21.33 -> 21.72 (+1.84%)`**, **`prose` `21.52 -> 21.78 (+1.22%)`**, `3.8-FN` flat (`32.46 -> 32.50`, `+0.11%`). Discarded.
+
+
 
 
 
