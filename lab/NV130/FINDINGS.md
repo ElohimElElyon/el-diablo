@@ -779,6 +779,11 @@
     - Warmed paired ABBA `llama-bench` (`Qwen4 UD-Q4_K_M pp4`, `r=7`, `bins/90_3cb3ed5` vs `build-exp/bin`): `A1=223.38, B1=223.78, B2=223.82, A2=223.32` -> **`223.35->223.80 t/s (+0.20%)`**.
     - Greedy `--temp 0`: `LCP A1-vs-A2=138/534`, `A1-vs-B1=170/534`.
 
+- **Bugfix: `nv130-fattn-gemm.cu:488` `invalid configuration argument` crash (2026-12-20, KEPT)**:
+  - Root cause: `nv130_fa_accum_o` placed `total_cols = n_q_h * NQ` on `grid_a.y` (`maxGridSize[1] = 65535`). On `test-backend-ops perf -o FLASH_ATTN_EXT` (`nh=16, nb=5776`), `total_cols = 92416 > 65535`.
+  - Fix (`ggml/src/ggml-cuda/nv130-fattn-gemm.cu:313,479`): swapped `grid_a` axes so `col = blockIdx.x` and `d2` chunk = `blockIdx.y`.
+  - Verification: `test-backend-ops test -o FLASH_ATTN_EXT -p "type_K=f16"` **`2003/2003 PASS`**; full `test-backend-ops perf -o FLASH_ATTN_EXT` **`2/2 backends passed — OK`**.
+
 
 
 

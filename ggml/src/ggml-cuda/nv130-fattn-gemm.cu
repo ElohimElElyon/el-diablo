@@ -310,8 +310,8 @@ static __global__ void nv130_fa_accum_o(
     const float * __restrict__ CORR,
     int64_t DV, int64_t total_cols, bool first_chunk
 ) {
-    const int64_t d2  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t col = blockIdx.y;
+    const int64_t col = (int64_t) blockIdx.x;
+    const int64_t d2  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (d2 >= DV / 2 || col >= total_cols) {
         return;
     }
@@ -476,7 +476,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 Otmp.ptr, CUDA_R_16F, (int) DV,   cols_per_kh * DV,
                 (int) n_kv_h, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT));
 
-            dim3 grid_a((unsigned)((DV / 2 + 127) / 128), (unsigned) total_cols, 1);
+            dim3 grid_a((unsigned) total_cols, (unsigned)((DV / 2 + 127) / 128), 1);
             nv130_fa_accum_o<<<grid_a, 128, 0, stream>>>(
                 (const half2 *) Otmp.ptr, (float2 *) O_acc.ptr, C_buf.ptr, DV, total_cols, k0 == 0);
         }
