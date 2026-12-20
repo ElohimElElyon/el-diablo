@@ -633,6 +633,27 @@
     - `Qwen4-35B-A3B UD-Q4_K_M` (`-r 5`, 2 runtime `BF16->F16` tensors `ple_key (2048,8192)` + `ple_value (2048,2048)`): **`pp16 348.64 -> 350.53 (+0.54%)`**, **`pp32 502.21 -> 505.00 (+0.56%)`**, **`pp48 588.72 -> 591.78 (+0.52%)`**, **`pp64 687.70 -> 690.16 (+0.36%)`** (`pp128/pp512` flat, `-0.09..-0.13%`).
     - `Qwen3.8-27B-NVFP4-QAD-MTP`: flat (`-0.03..+0.05%`; its 9 big `BF16->F16` tensors are `token_embd` lookup and inactive `blk.64` MTP).
 
+- **IQ1_S & IQ1_M 8 KB SMEM-LUT + `Reg-Y` + Stream-K (Dense & MoE `MUL_MAT_ID`, Task 04, 2026-12-20)**:
+  - Changes (`ggml/src/ggml-cuda/nv130-q-hfma2.cuh`, `nv130-q-hfma2.cu`, `ggml-cuda.cu`, `sm_60` isolated, default-ON `NV_OPT_IQ1_REGY`):
+    - Added `GGML_TYPE_IQ1_S` and `GGML_TYPE_IQ1_M` to `ggml_cuda_is_q_hfma2_type`, enabling dense `q_dense_regy_all_sm60`, MoE `q_mmid_regy64_sm60` / `q_hfma2_tiled_mmid_sm60`, and fused `gate+up+GLU` routing in `fusion.cu`.
+    - Preloads the exact 8 KB `iq1s_grid_gpu[2048]` (`uint32_t`, 4 `uint4` loads/thread) into freed SMEM (`17408 B` dense, `17920 B` mmid `regy64`, `19584 B` mmid `BN=16` -> preserves 3 CTAs/SM = 12 warps/SM; `22272 B` mmid `BN=32`).
+    - Decodes bit-exact `block_iq1_s` (50B, 2B-aligned `__ldg`) and `block_iq1_m` (56B, `uint16_t` `scales[0..3]` top-nibble super-scale + 3-bit sub-scales) using `q_hfma2_u16_bias1024_to_h2` + `__hfma2` with exact `h_off = d * delta`.
+    - Fixed `q_hfma2_tiled_mmid_sm60` `dyn_smem` to `std::max(lut_smem, 16384u - base_smem)` when `cap4_c` is set.
+    - Guarded `ggml_cuda_mul_mat_id_needs_sync` (`ggml-cuda.cu:2797`) with `nv_opt_iq1_regy()` because `IQ1_M` lacks a sync-free `mmq` fallback on `sm_60` (and hits the stream-sync fallback when `NV_OPT_IQ1_REGY=0`).
+  - Verification (`build-exp`, `sm_60/61/75`):
+    - `cuobjdump --dump-resource-usage`: **0 spills (`STACK:0 LOCAL:0`)** across `nv130-q-hfma2.cu.o` (1998 fns; `dense regy`: `REG:164..167, SHARED:17408`; `mmid regy64`: `REG:111, SHARED:9728+8192=17920`), `ggml-cuda.cu.o` (12 fns), `fusion.cu.o` (3 fns).
+    - `test-backend-ops`: `MUL_MAT iq1_s` **49/49**, `MUL_MAT iq1_m` **49/49**, `MUL_MAT_ID iq1_s` **4/4**, `MUL_MAT_ID iq1_m` **4/4** PASS.
+    - Accuracy (`scratch/mb_iq1`, 12 shapes incl. `Dense N=64/128/257` & `MoE N=128/256 GLU=false/true`): 0 NaN/Inf, `l2_rel=2.53e-3..6.36e-3`, `cos=0.999980..0.999993` (`max_diff/max_val=0.0043..0.0080`).
+    - Greedy `--temp 0` coherence (`2x P100 -sm tensor -fa 1 -c 2048 -b 512 -ub 512 -n 128 --single-turn`): `UD-IQ1_S` `OFF1-vs-OFF2=1181/1621`, `OFF1-vs-ON=1461/1618`; `UD-IQ1_M` `OFF1-vs-OFF2=1098/1593`, `OFF1-vs-ON=1098/1593`.
+  - Standalone microbench (`CUDA0`, 250W, `scratch/mb_iq1`, `NV_OPT_IQ1_REGY=0 -> 1`):
+    - Dense `IQ1_S 12800x5120`: `N=16` `2.396->0.403 ms` (`5.95x`, `5.20 TF`), `N=64` `2.503->1.053 ms` (`2.38x`, `7.96 TF`), `N=128` `2.653->1.391 ms` (`1.91x`, `12.06 TF`), `N=256` `3.649->2.727 ms` (`1.34x`, `12.30 TF`).
+    - Dense `IQ1_M 12800x5120`: `N=16` `2.416->0.445 ms` (`5.43x`, `4.72 TF`), `N=64` `2.525->1.102 ms` (`2.29x`, `7.61 TF`), `N=128` `2.676->1.438 ms` (`1.86x`, `11.67 TF`), `N=256` `3.671->2.824 ms` (`1.30x`, `11.88 TF`).
+    - MoE `IQ1_S (512x2048, E=256, used=8, GLU=true)`: `N=64` `1.935->1.648 ms` (`1.17x`), `N=128` `2.192->1.915 ms` (`1.14x`), `N=256` `3.118->2.196 ms` (`1.42x`), `N=512` `5.047->3.370 ms` (`1.50x`), `N=1024` `9.443->5.214 ms` (`1.81x`, `6.59 TF`).
+    - MoE `IQ1_M (512x2048, E=256, used=8, GLU=true)`: `N=64` `5.329->1.855 ms` (`2.87x`), `N=128` `6.982->2.141 ms` (`3.26x`), `N=256` `16.677->2.429 ms` (`6.87x`), `N=512` `39.047->3.660 ms` (`10.67x`), `N=1024` `58.167->5.550 ms` (`10.48x`, `6.19 TF`).
+  - End-to-end `llama-bench` (`Qwen4-35B-A3B`, `2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -t 8`, 250W):
+    - `UD-IQ1_S` (`48 IQ1_S + 16 IQ1_M` MoE tensors; clean `bins/82_574804d` & `OFF` vs `ON`, `-r 3..5`): `pp16` `207.9->275.5 (+32.5%)`, `pp64` `386.5->569.5 (+47.4%)`, `pp128` `544.2->828.3 (+52.2%)`, `pp256` `732.8->1089.2 (+48.6%)`, `pp512` `953.5->1365.8 (+43.3%)`, `pp1024` `1118.9->1546.3 (+38.2%)`, `pp2048` `1266.3->1697.8 (+34.1%)`, `tg64` `70.1->71.6 (+2.1%)` (`A1` in `-r 5` ABBA ran cold vs `A2`/`82_574804d`; reported against clean `A2`/`82_574804d` baseline).
+    - `UD-IQ1_M` (`16 IQ1_M` MoE tensors; paired ABBA `-r 5`, `A1==A2` within `0.1%`): `pp16` `204.7->260.4 (+27.2%)`, `pp64` `376.8->544.9 (+44.6%)`, `pp128` `498.0->784.9 (+57.6%)`, `pp256` `641.4->1027.4 (+60.2%)`, `pp512` `814.1->1289.4 (+58.4%)`, `pp1024` `981.5->1447.8 (+47.5%)`, `pp2048` `1166.8->1585.1 (+35.9%)`, `tg64` `69.27->68.96 (-0.45%)`.
+
 
 
 

@@ -2795,6 +2795,7 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
     if (nv_opt_q() && nv_is_130(cc) && ggml_cuda_is_q_hfma2_type(src0->type) &&
+            !((src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M) && !nv_opt_iq1_regy()) &&
             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         return false;
     }
