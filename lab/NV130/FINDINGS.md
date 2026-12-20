@@ -714,6 +714,16 @@
       - `pp512`: **`1481.14 -> 1485.66 t/s (+0.31%)`** (`A1=1481.35, B1=1485.53, B2=1485.79, A2=1480.92`)
       - `pp2048`: **`1814.64 -> 1823.16 t/s (+0.47%)`** (`A1=1814.54, B1=1823.94, B2=1822.38, A2=1814.74`)
 
+- **Task 08: `SHFL-LUT32` SFU Bypass & `>48 KB` Big-SREG Rows (2026-12-20, logged as microbench findings — code untouched)**:
+  - **Exploit A — 1-reg 32-seg `SHFL.IDX + HFMA2` LUT (`scratch/mb_shfl_sfu_lut.cu`, 250W, `grid=224, blk=256, it=4096, 0 spills`)**: **DEAD-END vs `MUFU.EX2.FTZ`**.
+    - Accuracy on `2^x, x in [-12, 12]`: `exp2f` `max_rel=1.391e-7`, `ex2.approx.ftz.f32` **`1.391e-7`**, `shfl32_h` (1 reg) `7.345e-4`, `shfl32_f32` (2 reg) `2.962e-5`.
+    - Throughput vs `ex2.approx.ftz.f32`: `shfl32_h` **`0.433x` (ratio 0) / `0.689x` (ratio 8) / `0.825x` (ratio 16)**; `shfl32_f32` **`0.507x / 0.714x / 0.836x`**.
+    - Key `.ftz` trap confirmed on `sm_60` silicon: `ex2.approx.ftz.f32` beats non-FTZ `ex2.approx.f32`/`exp2f` by **`1.50x`** (`0.5896 vs 0.8850 ms`), `rcp.approx.ftz.f32` beats non-FTZ `rcp.approx.f32` by **`1.91x`** (`0.5666 vs 1.0809 ms`), and `silu_ex2ftz_rcpftz` beats `x/(1+expf(-x))` by **`3.03x`** (`0.6898 vs 2.0893 ms`, vs `silu_shfl32_rcpftz` `1.474x`).
+  - **Exploit B — Single-CTA `128-256 KB` SREG Rows (`scratch/mb_sreg_bigrow.cu`, 250W cold-L2 `32 MB` flush)**: **NO PORT (`soft_max` is `0.00%` of `Qwen4 d=32k`!)**.
+    - `nsys` (`Qwen4-35B-A3B UD-IQ1_S`, `2xP100 -sm tensor -b 2048 -ub 2048 -d 32768 -n 16`, `bins/86_0e409c1`): `soft_max` **not launched (`0.00%`)**; `unary_op_kernel_strided<&op_silu, float>` is `0.3%` (`36.8 us`); `ssm_conv_shfl_f4_sm60` confirmed `163.9 us` avg (`0.5%`).
+    - Register ceiling under `__launch_bounds__(1024, 1)` on `sm_60` is `64 regs/thr`: `sreg_fp32<32, ftz>` (`128 KB`, `0 B` stack, `0` spills) hit `1.372x` (`rows=1, 32K`), `1.451x` (`rows=16, 32K`, `205 GB/s`), `1.595x` (`rows=32, 32K`, `305 GB/s`). `sreg_fp32<64>` (`320 B` stack) and `sreg_h2<32/38/64>` (`248..768 B` stack) all spilled (`0.63-1.14x`).
+    - On `rows=1`, `multi_sm_2pass(56)` (`17-27` regs, `0` spills) dominated every single-CTA SREG kernel: `32K` **`2.376x`** (`0.0112 ms`), `64K` **`3.663x`** (`0.0129 ms`), `76K` **`4.009x`** (`0.0137 ms`), `128K` **`5.260x`** (`0.0168 ms`).
+
 
 
 
