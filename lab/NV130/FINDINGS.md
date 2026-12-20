@@ -599,6 +599,24 @@
     - Lowering `NVFP4` `regy_max_n` to `128` regressed `Muse-Glimmer NVFP4 pp256` by `-2.02%` (`407.62 -> 399.38 t/s`, sharded `M` on `-sm tensor`). Restored to `256`.
     - `NV_OPT_REGY_BAND` (routing `Q5_K/Q6_K/Q8_0/IQ4_XS` `N > 128` to cuBLAS) regressed `Qwen4 pp256` by `-35.56%` (`1234.82 -> 795.67 t/s`). Removed.
 
+- **FP8 (per-tensor & block128) `Reg-Y + .H0_H0/.H1_H1 + Stream-K` (Task 02, 2026-12-20)**:
+  - Changes (`ggml/src/ggml-cuda/nv130-fp8.cu` only, `sm_60` isolated, default-ON `NV_OPT_FP8_REGY`, `STACK:0 LOCAL:0` across all 291 functions, `SHARED:4608`, `REG:80..168`, `2883/2883` `MUL_MAT` incl. `132/132` `f8_e4m3` PASS, `test_fp8_b128` PASS):
+    - Unified `fp8_gemm_regy_sm60<BLOCK128, FUSE_GATE, BM, BN, THR, BK, DB, K_CHUNK, STREAM_K, MIN_CTAS>` using hardware `.H0_H0`/`.H1_H1` broadcast (`0` inner-loop `PRMT`), `wr[2]` SMEM prefetch, K-major M-paired `sW`, and overflow-free unscaled `no_fp8_e4m3x4_to_half2x2_eo_raw` (`E4M3 * 2^-8`), applying `w_scale * Yd * 256.0f` in FP32 at each `K_CHUNK` flush.
+    - `fp8_pack_y_regy_sm60<128/256/512>` matches `q4k_pack_y_regy_sm60` byte-for-byte (`sc = max(amax*0.25, 1e-30->1.0)`), reusing `Y_PACK_FMT_REGY_KC256/512` (`NV_OPT_FP8_REGY_YPACKC`) without touching `common.cuh`; `K_CHUNK=128` uses a 1-warp-per-chunk zero-SMEM fast path.
+    - `BLOCK128=true`: `K_CHUNK=128` (exact 128x128 scale tile), handles all `N >= 9` with direct `FUSE_GATE=true` on non-SK 2D paths and `fp8_f32_glu_inplace_sm60` on Stream-K paths.
+    - `BLOCK128=false` (per-tensor, 94 dense tensors in `Qwen3.8-27B-NVFP4-QAD-MTP.gguf`): `K_CHUNK=512/256/128`, `NV_OPT_FP8_REGY_MIN_N=33`, `NV_OPT_FP8_REGY_MAX_N=1024`, gated `(M >= 1024 || N >= 256)` so small-M `attn_k/v` (`M=512`) avoid 336-CTA Stream-K `atomicAdd` over-splitting at `N <= 128`.
+  - Numerical accuracy (`scratch/check_fp8_regy_acc.cpp`, vs CPU, incl. `scale=100` overflow stress): all finite (`pt` & `b128`), `b128` `l2_rel=5.75e-4..7.69e-4`; on `pt M1024 K512 N1024`, `Reg-Y` is more accurate than cuBLAS FP16 (`l2_rel=2.088e-3, maxd=0.576` vs cuBLAS `2.721e-3, maxd=0.788`).
+  - Greedy `--temp 0` coherence (`Qwen3.8-27B-NVFP4-QAD-MTP.gguf`, `2x P100 -sm tensor -c 2048 -b 512 -ub 512 -n 128`): `OFF1-vs-OFF2 = 758/758`, `OFF1-vs-ON = 758/758` (char-exact).
+  - Microbench (`CUDA0`, 250W, `M=4096, K=4096` `BLOCK128` old DualSMEM -> new `Reg-Y KC=128`):
+    - `N=9`: `0.3060 -> 0.1111 ms` (`0.99 -> 2.72 TF`, **`+175%`**), `N=16`: `0.3033 -> 0.1253 ms` (`1.77 -> 4.28 TF`, **`+142%`**), `N=32`: `0.3694 -> 0.1660 ms` (`2.91 -> 6.47 TF`, **`+122%`**), `N=64`: `0.4901 -> 0.2466 ms` (`4.38 -> 8.71 TF`, **`+99%`**), `N=128`: `0.5835 -> 0.3986 ms` (`7.36 -> 10.78 TF`, **`+46%`**), `N=256`: `1.0410 -> 0.7372 ms` (`8.25 -> 11.65 TF`, **`+41%`**), `N=512`: `2.1142 -> 1.4813 ms` (`8.13 -> 11.60 TF`, **`+43%`**), `N=2048`: `7.2105 -> 5.5143 ms` (`9.53 -> 12.46 TF`, **`+31%`**).
+  - Per-tensor microbench (`CUDA0`, 250W, `Qwen3.8-27B` TP2 shapes):
+    - `M=5120, K=5120` (`attn_qkv/2`): `N=64 8.44->10.70 TF (+26.8%)`, `N=128 8.30->11.88 TF (+43.1%)`, `N=256 10.89->12.40 TF (+13.9%)`, `N=512 8.51->13.33 TF (+56.6%)`, `N=768 7.22->13.38 TF (+85.3%)`, `N=1024 7.53->13.43 TF (+78.4%)` (`N=2048` cuBLAS `15.22 TF` wins).
+    - `M=6144, K=5120` (`attn_q/2`): `N=64 8.16->10.79 TF (+32.2%)`, `N=128 8.84->11.66 TF (+31.9%)`, `N=256 9.59->12.47 TF (+30.0%)`, `N=512 6.99->12.29 TF (+75.8%)`.
+  - Paired ABBA `llama-bench` (`NV_OPT_FP8_REGY=0` vs `1`, `Qwen3.8-27B-NVFP4-QAD-MTP.gguf`, `2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -r 3`):
+    - Unthrottled `A1 -> B1`: `pp16 183.32->183.44 (+0.07%)`, `pp32 218.55->218.52 (-0.01%)`, **`pp64 307.70->313.19 (+1.78%)`**, **`pp128 363.24->374.50 (+3.10%)`**, **`pp256 394.35->401.03 (+1.69%)`**, **`pp512 434.14->452.40 (+4.21%)`**, **`pp1024 452.79->464.42 (+2.57%)`**, `pp2048 476.88->474.20` (cold `477.46->477.20`, flat).
+    - ABBA avg: `pp64 +1.74%`, `pp128 +3.07%`, `pp256 +2.00%`, `pp512 +4.92%`, `pp1024 +3.75%`, `pp2048 +0.77%` (some late-run thermal throttle on `B2/A2`).
+  - Note: `bins/NN_<hash>/llama-bench` embeds `RUNPATH=build-exp/bin`; always use `LD_LIBRARY_PATH=<snap>` or env kill-switch for true A/B.
+
 
 
 
