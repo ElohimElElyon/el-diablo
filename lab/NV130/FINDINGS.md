@@ -483,4 +483,18 @@
       - `Qwen4` MTP `n=2` `prose`: **`91.77 -> 92.33 t/s (+0.62%)`**, acceptance-normalized `ms/rnd` **`21.58 -> 20.98 ms (-2.78%)`** (all 3 ON < all 3 OFF).
       - `3.8-FN` MTP `n=2` `code`: **`71.00 -> 71.37 t/s (+0.52%)`**, `ms/rnd` **`32.82 -> 32.60 ms (-0.66%)`**; `tg128` flat (`54.05 t/s`).
 
+- **2026-12-20 -- `NV130` Fused `GET_ROWS(F16) + RESHAPE + FILL + LIGHTNING_INDEXER` (`74_d240f92`):**
+  - `ggml/src/ggml-cuda/{lightning-indexer.cuh,lightning-indexer.cu,fusion.cu}` (`NV_OPT_LI_FUSED_POOL`, default ON):
+    - Root cause on 64k pure decode (`nvfp4` KV): Qwen4 indexer cache uses `GGML_TYPE_F16` (`llama-memory-hybrid-idx.cpp:68`), so `k_get_rows_float<__half, float>` materialized all 16,448 pooled F16 rows (`4.21 MB`) into F32 (`8.42 MB`) using 16,448 half-empty 256-thread CTAs (`151.9 us/layer`, `83 GB/s`, `10.0%` of 64k decode), followed by `fill_kernel<float>` (`3.3 us`) and `lightning_indexer_kernel_vec<F32>` (`46.9 us`, reading `8.42 MB` back).
+    - Fix: fused 4-node pattern `GET_ROWS -> RESHAPE -> FILL -> LIGHTNING_INDEXER` (`n_embd=128, n_head=4, n_batch<8, F16 k_src`) into `lightning_indexer_kernel_vec_f16_indexed` — reads F16 rows directly via `pool_cells` once across the entire MTP verify batch (`n_batch`), takes `FILL` weight as a scalar arg, and cuts barriers from 8 to 2 per token.
+    - Gates: `cuobjdump` **`REG:48 STACK:0 SHARED:2176 LOCAL:0`** (`sm_60`/`sm_61`), `REG:63 STACK:0 LOCAL:0` (`sm_75`); `test-backend-ops LIGHTNING_INDEXER` **264/264 PASS**; greedy `--temp 0` (`nvfp4` KV) `OFF1-vs-OFF2=133`, `OFF1-vs-ON1=162` (coherent).
+    - Paired ABBA (2xP100 PL 250W, `GGML_SM60_AUTOTUNE=1`, `-sm tensor -fa 1`):
+      - `Qwen4 UD-Q4_K_M` `tg64` (`nvfp4` KV) **`d=0`**: **`80.44 -> 84.14 t/s (+4.60%)`**.
+      - `Qwen4 UD-Q4_K_M` `tg64` (`nvfp4` KV) **`d=32768`**: **`67.68 -> 72.94 t/s (+7.78%)`**.
+      - `Qwen4 UD-Q4_K_M` `tg64` (`nvfp4` KV) **`d=65536`**: **`60.78 -> 68.22 t/s (+12.22%)`**!
+      - `Qwen4` MTP `n=2` (`nvfp4` KV, short ctx): `code` `ms/rnd` **`21.63 -> 21.32 ms (-1.42%)`**; `prose` `ms/rnd` **`21.56 -> 21.24 ms (-1.52%)`**, TG **`90.20 -> 93.00 t/s (+3.10%)`**.
+      - `Qwen4` MTP `n=2` (`f16` KV): `ms/rnd` **`21.03 -> 20.98 ms (-0.21%)`**.
+      - `3.8-FN` MTP `n=2` `code`: `ms/rnd` **`32.78 -> 32.47 ms (-0.97%)`**, TG flat (`71.25 -> 71.15`).
+
+
 

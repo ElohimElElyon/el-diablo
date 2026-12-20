@@ -65,10 +65,11 @@
  - `[Done]` `exp/own-streaming` tensor-split Meta backend sampling for `logit-bias`/`penalties` before `top-k` (`--backend-sampling` warning gone, host merge unchanged, suffix on CPU): forced-token checks pass; server spot check decode `42.70 -> 44.12 t/s (+3.3%)`
 - `[Done]` `c954c91` `NV130` dead code purge (`q4k_mmid_regy_sm60`, -190 LOC, 0 spills) + Qwen4 prefill & 64k depth audit: `-ub 2048` prefill hits `pp2048 1771.0 t/s (+42.0%)` matching Scream-P100; pure 64k decode (dev0) isolated to `q8_0_small_n` (17.2%), `flash_attn_ext_vec_hfma2` (11.6%), `k_get_rows_float` (10.3%), `q8_0_hc` (10.2%), `q5k_gemv` (5.7%), `lightning_indexer_vec` (3.1%)
 - `[Done]` `73_2015aa2` `NV130` `q5k_gemv_sb1_r4_hfma2_sm60` (`NV_OPT_Q5K_SB1_R4`, 128 thr / 64 rows per CTA / 2-row pipelined, `REG:56 STACK:0`): microbench `-23..-30%` on `Q5_K sb1`; `Qwen4` MTP `n=2` `code` `108.2 -> 109.5 t/s (+1.14%, ms/rnd -1.03%)`, `prose` `ms/rnd 21.58 -> 20.98 (-2.78%)`, `tg128 86.8 -> 87.3 (+0.54%)`; `3.8-FN` MTP `n=2` `code` `+0.52%`
+- `[Done]` `74_d240f92` `NV130` fused `GET_ROWS(F16) + RESHAPE + FILL + LIGHTNING_INDEXER` (`NV_OPT_LI_FUSED_POOL`, `REG:48 STACK:0`): eliminates `151.9 us/layer` `k_get_rows_float<half,float>` F16->F32 dump + 2-barrier shared-K verify; `Qwen4` `nvfp4` KV `tg64` **`d=0 +4.60%`**, **`d=32k +7.78%`**, **`d=64k 60.78 -> 68.22 t/s (+12.22%)`**; MTP `n=2` `ms/rnd -1.42..-1.52%`
 
 ## Queue
-- `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` & `q8_0_hc_down_scale_silu_packed` optimization (Phase 2C, 10-11% dev0)
-- `NV130`: `Qwen4` 64k decode `flash_attn_ext_vec_hfma2` (11.6%) & `k_get_rows_float<half,float>` (10.3%)
+- `NV130`: `Qwen4` 64k decode `flash_attn_ext_vec_hfma2` (`REG:213`, 11.6%) + `top_k_radix` (8.3%)
+- `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` (`BN=3` lacks prefetch `DO_PF=false`, 64 CTAs) & `hc_down_scale_silu_packed` (Phase 2C)
 - `NV130`: `common/sampling.cpp` grammar + backend sampling lossless fast path (cut CPU logits transfer)
 - `NV130`: `ctx_dft` MTP cross-scheduler graph reuse with dedicated context sizing (fixing `ll-03`)
 - `NV130`: `q_hfma2_tiled_mmid_sm60` `BN=64` for large-ubatch (`-ub 2048`) MoE prefill (`1799 t/s`)
