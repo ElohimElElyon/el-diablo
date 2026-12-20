@@ -850,7 +850,7 @@ static __global__ void fp4_gemm_smem_y_sm60(
 // and optional fire-and-forget RED.E.ADD.F32 Split-K.
 // ---------------------------------------------------------------------------
 template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false, bool NO_YD = false>
-__launch_bounds__(256, (BN <= 4 || (!HAS_GATE && BN <= 5)) ? 4 : 2)
+__launch_bounds__(256, (BN <= 4 || (!HAS_GATE && BN <= 5) || (HAS_GATE && RPW == 1 && BN <= 5)) ? 4 : 2)
 static __global__ void fp4_gemm_pair_h2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -2846,7 +2846,10 @@ bool ggml_cuda_mul_mat_fp4(
         const int k_steps = (int) (((ne00 >> 4) + 63) >> 6);
         if (allow_fp16_acc && x_padded) {
             static const bool opt_rpw4_all = nv_env_enabled("NV_OPT_FP4_RPW4_ALL");
-            const int h2_rpw = (!has_gate && ne11 <= 4 && (ne01 > 8192 || (opt_rpw4_all && ne01 >= 3072))) ? 4 : 2;
+            static const bool opt_gate_r1 = nv_env_enabled("NV_OPT_FP4_GATE_R1");
+            // RPW=1 keeps occ=4 (REG:64, STACK:0) at N=5 where RPW=2 drops to occ=2 (REG:96-110).
+            const bool use_gate_r1 = has_gate && opt_gate_r1 && ne11 == 5;
+            const int h2_rpw = use_gate_r1 ? 1 : ((!has_gate && ne11 <= 4 && (ne01 > 8192 || (opt_rpw4_all && ne01 >= 3072))) ? 4 : 2);
             const int h2_rows_per_cta = 8 * h2_rpw;
             const int64_t h2_m_tiles = (ne01 + h2_rows_per_cta - 1) / h2_rows_per_cta;
             int h2_split_k = 1;
@@ -2858,7 +2861,7 @@ bool ggml_cuda_mul_mat_fp4(
                 CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
             }
             const dim3 grid_h2((unsigned int) h2_m_tiles, 1, (unsigned int) h2_split_k);
-            const bool pack_glu = has_gate && (h2_split_k == 1) && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
+            const bool pack_glu = has_gate && !use_gate_r1 && (h2_split_k == 1) && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
             uint4 * out_yq = nullptr;
             float * out_yd = nullptr;
             if (pack_glu) {
@@ -2893,7 +2896,9 @@ bool ggml_cuda_mul_mat_fp4(
                     (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
             };
             if (has_gate) {
-                if (pack_glu) {
+                if (use_gate_r1) {
+                    launch_h2(std::integral_constant<int, 5>{}, std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::false_type{}, std::false_type{});
+                } else if (pack_glu) {
                     if (ne11 <= 2)      launch_h2(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
                     else if (ne11 == 3) launch_h2(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
                     else if (ne11 == 4) launch_h2(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 1>{}, std::true_type{}, std::false_type{});
