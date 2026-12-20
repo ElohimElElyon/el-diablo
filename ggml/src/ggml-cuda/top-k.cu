@@ -248,9 +248,471 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+static inline bool nv_opt_topk_1cta() {
+    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_TOPK_1CTA");
+    return v;
+}
+
+// Register-cached single-CTA 12/10/10 radix top-k for ncols <= ITEMS_PER_THR * 1024 (covers 64k pooled indexer).
+// One coalesced global load, zero global re-reads across passes/gather, exact tie-breaking in column order.
+template<int ITEMS_PER_THR>
+static __global__ __launch_bounds__(1024, 1) void top_k_radix_1row_reg12_sm60(
+        const float * __restrict__ src,
+        int         * __restrict__ dst,
+        int ncols,
+        int k) {
+#if NV130
+    constexpr int BS       = 1024;
+    constexpr int NWARPS   = BS / 32;
+    constexpr int MAX_BINS = 4096;
+    constexpr uint32_t NEG_INF_KEY = 0x007FFFFFu; // top_k_float_to_ordered(-INFINITY)
+    constexpr int NEG_INF_BIN      = NEG_INF_KEY >> 20; // 7
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const unsigned lane_lt = (1u << lane) - 1u;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int         * row_dst = dst + (size_t) row * k;
+
+    __shared__ int      s_hist[MAX_BINS];
+    __shared__ int      s_warp[32];
+    __shared__ int      s_wties[NWARPS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_pmask;
+    __shared__ int      s_rank;
+    __shared__ int      s_gcnt;
+    __shared__ int      s_done;
+
+    if (tid == 0) {
+        s_prefix  = 0u;
+        s_pmask   = 0u;
+        s_rank    = k;
+        s_gcnt    = 0;
+        s_done    = 0;
+    }
+
+    uint32_t keys[ITEMS_PER_THR];
+    #pragma unroll
+    for (int i = 0; i < ITEMS_PER_THR; ++i) {
+        const int col = i * BS + tid;
+        keys[i] = (col < ncols) ? top_k_float_to_ordered(__ldg(&row_src[col])) : 0u;
+    }
+
+    constexpr int SHIFTS[3] = { 20, 10, 0 };
+    constexpr int BITS[3]   = { 12, 10, 10 };
+
+    #pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift   = SHIFTS[pass];
+        const int nbins   = 1 << BITS[pass];
+        const uint32_t bmask = (uint32_t) (nbins - 1);
+
+        if (pass == 0) {
+            s_hist[tid]        = 0;
+            s_hist[tid + 1024] = 0;
+            s_hist[tid + 2048] = 0;
+            s_hist[tid + 3072] = 0;
+        } else {
+            s_hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t pmask  = s_pmask;
+        const int      rank   = s_rank;
+
+        if (pass == 0) {
+            int neg_inf_cnt = 0;
+            #pragma unroll
+            for (int i = 0; i < ITEMS_PER_THR; ++i) {
+                const int col = i * BS + tid;
+                if (col < ncols) {
+                    const uint32_t ky = keys[i];
+                    if (ky == NEG_INF_KEY) {
+                        ++neg_inf_cnt;
+                    } else {
+                        atomicAdd(&s_hist[(ky >> shift) & bmask], 1);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                neg_inf_cnt += __shfl_down_sync(0xffffffffu, neg_inf_cnt, off);
+            }
+            if (lane == 0 && neg_inf_cnt > 0) {
+                atomicAdd(&s_hist[NEG_INF_BIN], neg_inf_cnt);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < ITEMS_PER_THR; ++i) {
+                const int col = i * BS + tid;
+                if (col < ncols) {
+                    const uint32_t ky = keys[i];
+                    if ((ky & pmask) == prefix) {
+                        atomicAdd(&s_hist[(ky >> shift) & bmask], 1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        int sum_t = 0;
+        if (pass == 0) {
+            const int bh = (nbins - 1) - (tid * 4);
+            c0 = s_hist[bh];
+            c1 = s_hist[bh - 1];
+            c2 = s_hist[bh - 2];
+            c3 = s_hist[bh - 3];
+            sum_t = c0 + c1 + c2 + c3;
+        } else {
+            c0 = s_hist[(nbins - 1) - tid];
+            sum_t = c0;
+        }
+
+        int inc = sum_t;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) {
+                inc += n;
+            }
+        }
+        if (lane == 31) {
+            s_warp[warp] = inc;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            int wv = s_warp[lane];
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, wv, off);
+                if (lane >= off) {
+                    wv += n;
+                }
+            }
+            s_warp[lane] = wv;
+        }
+        __syncthreads();
+
+        const int tot_inc  = inc + (warp > 0 ? s_warp[warp - 1] : 0);
+        const int tot_prev = tot_inc - sum_t;
+        if (pass == 0) {
+            const int bh = (nbins - 1) - (tid * 4);
+            const int p0 = tot_prev, i0 = p0 + c0;
+            const int p1 = i0,       i1 = p1 + c1;
+            const int p2 = i1,       i2 = p2 + c2;
+            const int p3 = i2,       i3 = tot_inc;
+            int chosen = -1, ch_prev = 0, ch_inc = 0;
+            if      (p0 < rank && i0 >= rank) { chosen = bh;     ch_prev = p0; ch_inc = i0; }
+            else if (p1 < rank && i1 >= rank) { chosen = bh - 1; ch_prev = p1; ch_inc = i1; }
+            else if (p2 < rank && i2 >= rank) { chosen = bh - 2; ch_prev = p2; ch_inc = i2; }
+            else if (p3 < rank && (i3 >= rank || bh - 3 == 0)) { chosen = bh - 3; ch_prev = p3; ch_inc = i3; }
+            if (chosen >= 0) {
+                s_prefix = prefix | (uint32_t(chosen) << shift);
+                s_pmask  = pmask  | (bmask << shift);
+                s_rank   = rank - ch_prev;
+                if (ch_inc == rank) {
+                    s_done = 1;
+                }
+            }
+        } else {
+            const int b = (nbins - 1) - tid;
+            if (tot_prev < rank && (tot_inc >= rank || b == 0)) {
+                s_prefix = prefix | (uint32_t(b) << shift);
+                s_pmask  = pmask  | (bmask << shift);
+                s_rank   = rank - tot_prev;
+                if (shift > 0 && tot_inc == rank) {
+                    s_done = 1;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_done) {
+            break;
+        }
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int      rank      = s_rank;
+    const int      done      = s_done;
+
+    #pragma unroll
+    for (int i = 0; i < ITEMS_PER_THR; ++i) {
+        const int      col   = i * BS + tid;
+        const bool     valid = col < ncols;
+        const uint32_t ky    = keys[i];
+        const bool     is_gt = valid && (done ? (ky >= threshold) : (ky > threshold));
+        const unsigned gm    = __ballot_sync(0xffffffffu, is_gt);
+        if (gm != 0u) {
+            const int lead = __ffs(gm) - 1;
+            int gb = 0;
+            if (lane == lead) {
+                gb = atomicAdd(&s_gcnt, __popc(gm));
+            }
+            gb = __shfl_sync(0xffffffffu, gb, lead);
+            if (is_gt) {
+                row_dst[gb + __popc(gm & lane_lt)] = col;
+            }
+        }
+    }
+
+    if (done) {
+        return;
+    }
+
+    // Exact ascending column-order tie fill directly from registers.
+    int cur_pos = 0;
+    #pragma unroll
+    for (int i = 0; i < ITEMS_PER_THR; ++i) {
+        const int      col    = i * BS + tid;
+        const bool     valid  = col < ncols;
+        const bool     is_tie = valid && (keys[i] == threshold);
+        const unsigned tm     = __ballot_sync(0xffffffffu, is_tie);
+        if (lane == 0) {
+            s_wties[warp] = __popc(tm);
+        }
+        __syncthreads();
+
+        int w_excl = 0;
+        int w_tot  = 0;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            const int c = s_wties[w];
+            if (w < warp) {
+                w_excl += c;
+            }
+            w_tot += c;
+        }
+        const int t_pos = cur_pos + w_excl + __popc(tm & lane_lt);
+        if (is_tie && t_pos < rank) {
+            row_dst[k - rank + t_pos] = col;
+        }
+        cur_pos += w_tot;
+        __syncthreads();
+
+        if (cur_pos >= rank) {
+            break;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, ncols, k);
+#endif
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_1row_sm60(
+        const float * __restrict__ src,
+        int         * __restrict__ dst,
+        int ncols,
+        int k) {
+#if NV130
+    constexpr int NBINS  = 1 << RADIX_BITS;
+    constexpr int NWARPS = BLOCK_SIZE / 32;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const unsigned lane_lt = (1u << lane) - 1u;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int         * row_dst = dst + (size_t) row * k;
+
+    __shared__ int      s_hist[NBINS];
+    __shared__ int      s_warp[NBINS / 32];
+    __shared__ int      s_warp_ties[NWARPS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_greater_count;
+    __shared__ int      s_done;
+
+    if (tid == 0) {
+        s_prefix        = 0u;
+        s_prefix_mask   = 0u;
+        s_rank          = k;
+        s_greater_count = 0;
+        s_done          = 0;
+    }
+
+    const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0u;
+    const int  n4       = aligned4 ? (ncols >> 2) : 0;
+    const int  tail0    = n4 << 2;
+    const float4 * row_src4 = reinterpret_cast<const float4 *>(row_src);
+
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        if (tid < NBINS) {
+            s_hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix      = s_prefix;
+        const uint32_t prefix_mask = s_prefix_mask;
+        const int      rank        = s_rank;
+
+        for (int idx = tid; idx < n4; idx += BLOCK_SIZE) {
+            const float4 f = __ldg(&row_src4[idx]);
+            const uint32_t k0 = top_k_float_to_ordered(f.x);
+            const uint32_t k1 = top_k_float_to_ordered(f.y);
+            const uint32_t k2 = top_k_float_to_ordered(f.z);
+            const uint32_t k3 = top_k_float_to_ordered(f.w);
+            if ((k0 & prefix_mask) == prefix) atomicAdd(&s_hist[(k0 >> shift) & (NBINS - 1)], 1);
+            if ((k1 & prefix_mask) == prefix) atomicAdd(&s_hist[(k1 >> shift) & (NBINS - 1)], 1);
+            if ((k2 & prefix_mask) == prefix) atomicAdd(&s_hist[(k2 >> shift) & (NBINS - 1)], 1);
+            if ((k3 & prefix_mask) == prefix) atomicAdd(&s_hist[(k3 >> shift) & (NBINS - 1)], 1);
+        }
+
+        for (int col = tail0 + tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(__ldg(&row_src[col]));
+            if ((key & prefix_mask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        int my_c = 0;
+        int my_inc = 0;
+        if (tid < NBINS) {
+            const int b = (NBINS - 1) - tid;
+            my_c = s_hist[b];
+            my_inc = my_c;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, my_inc, off);
+                if (lane >= off) {
+                    my_inc += n;
+                }
+            }
+            if (lane == 31) {
+                s_warp[warp] = my_inc;
+            }
+        }
+        __syncthreads();
+
+        if (tid < 32) {
+            constexpr int nscan_warps = NBINS / 32;
+            int wval = (tid < nscan_warps) ? s_warp[tid] : 0;
+            #pragma unroll
+            for (int off = 1; off < nscan_warps; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, wval, off);
+                if (tid >= off) {
+                    wval += n;
+                }
+            }
+            if (tid < nscan_warps) {
+                s_warp[tid] = wval;
+            }
+        }
+        __syncthreads();
+
+        if (tid < NBINS) {
+            const int b = (NBINS - 1) - tid;
+            const int inc  = my_inc + ((warp > 0) ? s_warp[warp - 1] : 0);
+            const int prev = inc - my_c;
+            if (prev < rank && (inc >= rank || b == 0)) {
+                s_prefix      = prefix | (uint32_t(b) << shift);
+                s_prefix_mask = prefix_mask | (uint32_t(NBINS - 1) << shift);
+                s_rank        = rank - prev;
+                if (shift > 0 && inc == rank) {
+                    s_done = 1;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_done) {
+            break;
+        }
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int      rank      = s_rank;
+    const int      done      = s_done;
+
+    const int warp_chunk = ((ncols + NWARPS * 32 - 1) / (NWARPS * 32)) * 32;
+    const int warp_begin = warp * warp_chunk;
+    const int warp_end   = min(warp_begin + warp_chunk, ncols);
+
+    int nties = 0;
+    for (int tile = warp_begin; tile < warp_end; tile += 32) {
+        const int      col   = tile + lane;
+        const bool     valid = col < warp_end;
+        const uint32_t key   = valid ? top_k_float_to_ordered(__ldg(&row_src[col])) : 0u;
+        const bool     is_gt = valid && (done ? (key >= threshold) : (key > threshold));
+        const unsigned gm    = __ballot_sync(0xffffffffu, is_gt);
+        if (gm != 0u) {
+            const int lead = __ffs(gm) - 1;
+            int g_base = 0;
+            if (lane == lead) {
+                g_base = atomicAdd(&s_greater_count, __popc(gm));
+            }
+            g_base = __shfl_sync(0xffffffffu, g_base, lead);
+            if (is_gt) {
+                row_dst[g_base + __popc(gm & lane_lt)] = col;
+            }
+        }
+        if (!done) {
+            const bool is_tie = valid && (key == threshold);
+            nties += __popc(__ballot_sync(0xffffffffu, is_tie));
+        }
+    }
+
+    if (done) {
+        return;
+    }
+
+    if (lane == 0) {
+        s_warp_ties[warp] = nties;
+    }
+    __syncthreads();
+
+    int pos = 0;
+    #pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+        if (w < warp) {
+            pos += s_warp_ties[w];
+        }
+    }
+    if (pos >= rank || nties == 0) {
+        return;
+    }
+
+    const int pos_end = min(pos + nties, rank);
+    for (int tile = warp_begin; tile < warp_end && pos < pos_end; tile += 32) {
+        const int      col    = tile + lane;
+        const bool     valid  = col < warp_end;
+        const bool     is_tie = valid && (top_k_float_to_ordered(__ldg(&row_src[col])) == threshold);
+        const unsigned tm     = __ballot_sync(0xffffffffu, is_tie);
+        const int      t_pos  = pos + __popc(tm & lane_lt);
+        if (is_tie && t_pos < pos_end) {
+            row_dst[k - rank + t_pos] = col;
+        }
+        pos += __popc(tm);
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, ncols, k);
+#endif
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (nv_opt_topk_1cta() && nv_is_130(cc) && nrows > 0 && nrows <= 56 && k > 0 && k <= ncols && ncols <= 65536) {
+        if (ncols <= 17 * 1024) {
+            top_k_radix_1row_reg12_sm60<17><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+        } else {
+            top_k_radix_1row_sm60<1024, 8><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+        }
+        return;
+    }
+
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
