@@ -934,6 +934,12 @@ void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t b
             return;
         }
     }
+    if (backend_src && backend_src != backend_dst && backend_src->iface.cpy_tensor_async != NULL &&
+            backend_src->iface.cpy_tensor_async != backend_dst->iface.cpy_tensor_async) {
+        if (backend_src->iface.cpy_tensor_async(backend_src, backend_dst, src, dst)) {
+            return;
+        }
+    }
 
     // an async copy would normally happen after all the queued operations on both backends are completed
     // to simulate the same behavior, we need to synchronize both backends first, and do a blocking copy
@@ -2226,7 +2232,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
-    if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+    if ((!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) &&
+        (!input_backend->iface.cpy_tensor_async || input_backend->iface.cpy_tensor_async == split_backend->iface.cpy_tensor_async ||
+         !input_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy))) {
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);

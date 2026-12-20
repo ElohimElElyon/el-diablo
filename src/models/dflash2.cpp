@@ -227,28 +227,32 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         res->add_input(std::move(inp_offs));
 
         const int64_t n_vocab = res->t_logits->ne[0];
-        ggml_tensor * lg_3d = ggml_reshape_3d(ctx0, res->t_logits, 1, n_vocab, n_lg_rows);
-        ggml_tensor * tk_s  = ggml_top_k(ctx0, res->t_logits, k_eff);
-        ggml_tensor * val_s = ggml_get_rows(ctx0, lg_3d, tk_s);
-        ggml_backend_sched_set_tensor_backend(g.sched, lg_3d, meta_be);
-        ggml_backend_sched_set_tensor_backend(g.sched, tk_s,  meta_be);
-        ggml_backend_sched_set_tensor_backend(g.sched, val_s, meta_be);
+        ggml_tensor * lg_3d    = ggml_reshape_3d(ctx0, res->t_logits, 1, n_vocab, n_lg_rows);
+        ggml_tensor * tk_s     = ggml_top_k(ctx0, res->t_logits, k_eff);
+        ggml_tensor * val_s    = ggml_get_rows(ctx0, lg_3d, tk_s);
+        ggml_tensor * tk_f32_s = ggml_cast(ctx0, tk_s, GGML_TYPE_F32);
+        ggml_tensor * val_2d_s = ggml_reshape_2d(ctx0, val_s, k_eff, n_lg_rows);
+        ggml_tensor * packed_s = ggml_concat(ctx0, tk_f32_s, val_2d_s, 1);
+        ggml_backend_sched_set_tensor_backend(g.sched, lg_3d,    meta_be);
+        ggml_backend_sched_set_tensor_backend(g.sched, tk_s,     meta_be);
+        ggml_backend_sched_set_tensor_backend(g.sched, val_s,    meta_be);
+        ggml_backend_sched_set_tensor_backend(g.sched, tk_f32_s, meta_be);
+        ggml_backend_sched_set_tensor_backend(g.sched, val_2d_s, meta_be);
+        ggml_backend_sched_set_tensor_backend(g.sched, packed_s, meta_be);
 
-        ggml_tensor * tk_g  = ggml_dup(ctx0, tk_s);
-        ggml_tensor * val_g = ggml_dup(ctx0, val_s);
-        ggml_backend_sched_set_tensor_backend(g.sched, tk_g,  b0);
-        ggml_backend_sched_set_tensor_backend(g.sched, val_g, b0);
+        // Single Meta->b0 gather for both top-k indices and values (avoids 2 separate host-staged bounces).
+        ggml_tensor * packed_g = ggml_dup(ctx0, packed_s);
+        ggml_backend_sched_set_tensor_backend(g.sched, packed_g, b0);
 
-        ggml_tensor * val_2d   = ggml_reshape_2d(ctx0, val_g, k_eff, n_lg_rows);
+        ggml_tensor * tk_g_f32 = ggml_view_2d(ctx0, packed_g, k_eff, n_lg_rows, packed_g->nb[1], 0);
+        ggml_tensor * val_2d   = ggml_view_2d(ctx0, packed_g, k_eff, n_lg_rows, packed_g->nb[1], n_lg_rows * packed_g->nb[1]);
         ggml_tensor * best_idx = ggml_top_k(ctx0, val_2d, top_k);
-        ggml_tensor * tk_abs   = ggml_cast(ctx0,
-                ggml_add(ctx0, ggml_cast(ctx0, tk_g, GGML_TYPE_F32), t_offs),
-                GGML_TYPE_I32);
+        ggml_tensor * tk_abs   = ggml_cast(ctx0, ggml_add(ctx0, tk_g_f32, t_offs), GGML_TYPE_I32);
         candidates = ggml_reshape_2d(ctx0,
                 ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, tk_abs, 1, k_eff, n_lg_rows), best_idx),
                 top_k, n_lg_rows);
         unary = ggml_reshape_2d(ctx0,
-                ggml_get_rows(ctx0, val_g, best_idx),
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, val_2d, 1, k_eff, n_lg_rows), best_idx),
                 top_k, n_lg_rows);
         if (skip_anchor) {
             ggml_tensor * z_f32  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, top_k, 1), 0.0f);
