@@ -496,5 +496,18 @@
       - `Qwen4` MTP `n=2` (`f16` KV): `ms/rnd` **`21.03 -> 20.98 ms (-0.21%)`**.
       - `3.8-FN` MTP `n=2` `code`: `ms/rnd` **`32.78 -> 32.47 ms (-0.97%)`**, TG flat (`71.25 -> 71.15`).
 
+- **2026-12-20 -- `NV130` Sparse FP16 `-inf` mask skip in `flash_attn_ext_vec_hfma2` (`75_69dbdfa`):**
+  - `ggml/src/ggml-cuda/fattn-vec.cuh` (gated by existing `NV_OPT_FA`, default ON):
+    - Root cause on 64k pure decode (`nvfp4` KV): `flash_attn_ext_vec_hfma2` (`175.7 us/layer`, `11.6%` of dev0) read and multiplied all masked-out KV rows even when sparse `top_k` attention masked ~96.9% of rows to FP16 `-inf` (`0xFC00u`).
+    - Fix: compute warp-wide `warp_active = __ballot_sync(0xffffffffu, row_alive)` across active query columns (`0xFC00u` check); skip whole 32-row tiles when `warp_active == 0`, skip dead K loads/dot (keeping `warp_reduce_sum` warp-uniform with `sums=0 -> -INFINITY`), and skip dead V rows.
+    - Gates: `cuobjdump` **`REG:179 STACK:0 SHARED:8704 LOCAL:0`** (`sm_60` for `<256,1,40,40,0,2>`, down from `REG:213`, -34 regs), `STACK:0 LOCAL:0` on `sm_61/75` (34 pre-existing spills elsewhere in `fattn-vec-instance-nvfp4-nvfp4.cu.o`); `test-backend-ops FLASH_ATTN_EXT` **4496/4496 PASS** on `CUDA0`; greedy `--temp 0` (`nvfp4` KV) `OFF1-vs-OFF2=220`, `OFF1-vs-ON1=133` (coherent).
+    - Paired ABBA (2xP100 PL 250W, `GGML_SM60_AUTOTUNE=1`, `-sm tensor -fa 1`, `nvfp4` KV):
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=0`**: `82.88 -> 84.06 t/s (+1.42%)` (OFF2 `84.20`, neutral).
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=32768`**: **`72.03 -> 75.03 t/s (+4.16%)`**.
+      - `Qwen4 UD-Q4_K_M` `tg64` **`d=65536`**: **`67.62 -> 73.45 t/s (+8.63%)`** (**`+20.8%..+23.9%`** combined vs `72_505f141` `59.28-60.78 t/s`!).
+      - `Qwen4` MTP `n=2` `code` (`nvfp4` KV, short ctx): `ms/rnd 21.35 -> 21.36 (+0.06%)` (TG variance from `ml=2.36/2.40` vs `2.26/2.43`).
+      - `3.8-FN` MTP `n=2` `code`: `ms/rnd` **`32.53 -> 32.35 ms (-0.54%)`**, TG `71.80 -> 71.40 (-0.56%)`.
+
+
 
 
