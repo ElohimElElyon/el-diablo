@@ -831,6 +831,20 @@
     - `27B-QAD` `n3` **coding** (`ps=0 -> 0.70`): `ver` `32.72->31.73 ms (-3.0%)`, `87.1->89.3 t/s (+2.5%)`; `n3` **prose** (`ps=0.55`): `70.8->69.2 t/s (-2.3%)` (hence default `0.0` at `n_max <= 3`).
     - `Flash-Next Q4_K_M` **coding**: `n3` (`ps=0 -> 0.55`): `ver` **`33.37->31.42 ms (-5.8%)`**, **`73.2->79.0 t/s (+7.9%)`** (`ps=0.35`: `81.9 t/s`); `n5` (`ps=0 -> 0.55`): `ver` **`48.06->40.67 ms (-15.4%)`**, **`65.0->74.9 t/s (+15.2%)`** (`ps=0.70`: **`76.0 t/s, +16.9%`**).
 
+- **Dense `iq4_gemm_small_n_sm60` for `IQ4_XS`/`IQ4_NL` `N=1..8` (2026-12-20, REVERTED)**:
+  - Tested replacing upstream `mul_mat_vec_q<IQ4_XS/IQ4_NL, 4>` (`16.28 ms = 6.0%` of `Flash-Next pp4`) in `ggml/src/ggml-cuda/nv130-q-hfma2.cu`.
+  - Passed `test-backend-ops` (`iq4_xs` `71/71`, `iq4_nl` `78/78`), but `BN=7..8` spilled `STACK:8..24` under `__launch_bounds__(128, 6)` and paired ABBA `llama-bench` on `Flash-Next` regressed `pp2 -1.65%`, `pp3 -5.06%`, `pp4 -2.50%`, `pp6 -3.65%`, `pp8 -4.04%` (`tg64 +0.67%`). Reverted cleanly.
+
+- **`IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE GLU `S-p2 + s_sgn[16]` `HFMA2` (`bins/97_adb1818`, 2026-12-20, KEPT; `NV_OPT_MMID_DEDUP` opt-in)**:
+  - Root cause (`nsys` `Flash-Next pp4`): `IQ2_S` (`149.2 us`), `IQ3_XXS` (`138.6 us`), `IQ3_S` (`149.4 us`) totaled `41.00 ms` (`~19-20%` of pass time) using `no_dp4a` `int32` emulated MAC + `uint64_t` `s_iq2s` SMEM LUT + `q8_1` activations (`rel_l2=5.5e-3`).
+  - Fix (`ggml/src/ggml-cuda/nv130-q-hfma2.cu`, `NV_OPT_IQ_GLU_SP2` default ON): added `iq_gemv_glu_sp2_hfma2_sm60` using pre-shifted FP16 subnormal `uint2` codebooks (`grid * 2^-20`, `iq2s_p0/p1_sm60`, `iq3xxs_p_sm60`, `iq3s_p_sm60`), 128-byte `s_sgn[16]` sign-mask SMEM LUT (replacing `XMAD` sign synthesis), 16 lanes/row (`2` rows/half-warp), and shared `y16` packed activation cache (`rel_l2=7.5e-4` vs exact FP32, `7x` tighter than `q8_1`).
+  - Also implemented `mmid_small_coalesce_sm60` (`MAX_BN=2`, `n_slots <= 64`, `2 <= N <= 5`) behind `NV_OPT_MMID_DEDUP`, set default **OFF** (opt-in `=1`): even after switching from serial ballot (`15.57 us`, `4.39 ms`) to a parallel `rank` coalescer (`12.84 us`, `3.62 ms`, `REG:31 STACK:0`), `dedup` remained slightly slower than `sp2`-only on `Flash-Next` (`pp4 131.52 -> 130.90 -0.47%`; coding `mtp_n2` `32.57 -> 32.93 ms/rnd`, `dflash2_n3` `37.43 -> 37.70 ms/rnd`). Note: `ub=4` greedy coding matched `sp2`-only identically (`48.86` vs `48.88 t/s`, `105.66` vs `105.45 pp t/s`).
+  - Verification (`build-exp`, `sm_60`): `cuobjdump` 7/7 **`STACK:0 LOCAL:0`** (`IQ2_S REG:144..165`, `IQ3_XXS REG:106..115`, `IQ3_S REG:104..105`, `coalesce REG:31`); `test-backend-ops test -o MUL_MAT_ID` **`1516/1518`** (only 2 pre-existing `bf16 wide_range` fail), and final `iq2_s`/`iq3_xxs`/`iq3_s` **`3/3 backends PASS`**.
+  - Microbench (`scratch/mb_iq23_v3.cu`, 250W GPU 0, 20% dup): `IQ2_S` `157.15 -> 103.03 us (+52.5%)` (`0%` dup: `123.01 us +27.8%`), `IQ3_XXS` `119.93 -> 91.79 us (+30.7%)`, `IQ3_S` `130.89 -> 107.93 us (+21.3%)`.
+  - `nsys` `Flash-Next pp4` (`282` calls across 6 passes): `IQ2_S` **`149.2 -> 114.0 us (+30.9%, 17.90 -> 13.68 ms)`**, `IQ3_XXS` **`138.6 -> 115.4 us (+20.1%, 14.14 -> 11.77 ms)`**, `IQ3_S` **`149.4 -> 123.2 us (+21.3%, 8.96 -> 7.39 ms)`**; total IQ MoE **`41.00 -> 32.84 ms (-8.16 ms, +24.8%)`**.
+  - Paired ABBA `Flash-Next` (`llama-bench`, 250W, `NV_OPT_IQ_GLU_SP2=0` vs `1`): **`pp1 46.78->48.02 (+2.64%)`**, **`pp2 81.84->84.43 (+3.16%)`**, **`pp3 112.57->113.46 (+0.79%)`**, **`pp4 131.24->131.96 (+0.55%)`**, **`pp5 128.95->130.83 (+1.46%)`**, **`pp6 137.56->138.43 (+0.63%)`**, **`pp8 138.12->139.66 (+1.12%)`**, `tg64 50.62->50.55 (-0.13%)`. Coding (`-n 384`): `mtp_n2` `73.4->74.0 (+0.82%)`, `dflash2_n3` `77.0->77.9 (+1.17%)`.
+
+
 
 
 
