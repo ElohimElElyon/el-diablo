@@ -2828,7 +2828,8 @@ bool ggml_cuda_mul_mat_fp4(
         }
         const int k_steps = (int) (((ne00 >> 4) + 63) >> 6);
         if (allow_fp16_acc && x_padded) {
-            const int h2_rpw = (!has_gate && ne11 <= 4 && ne01 > 8192) ? 4 : 2;
+            static const bool opt_rpw4_all = nv_env_enabled("NV_OPT_FP4_RPW4_ALL");
+            const int h2_rpw = (!has_gate && ne11 <= 4 && (ne01 > 8192 || (opt_rpw4_all && ne01 >= 3072))) ? 4 : 2;
             const int h2_rows_per_cta = 8 * h2_rpw;
             const int64_t h2_m_tiles = (ne01 + h2_rows_per_cta - 1) / h2_rows_per_cta;
             int h2_split_k = 1;
