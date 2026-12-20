@@ -819,6 +819,18 @@
   - **Dynamic `P_surv` early-stop made `ver` +1.5..+6.0 ms/rnd SLOWER everywhere** (`27B n3` prose `32.16->38.14 ms`, coding `32.58->35.28 ms`; `27B n5` coding `43.33->48.82 ms`; `FN n3` coding `33.79->39.68 ms`). Root cause: varying verify batch `N` round-to-round invalidates `llama-context`'s cached `cgraph` (`graphs reused`), adding a `3-6 ms` rebuild/launch tax that dwarfs smaller-`N` savings. Any future variable-`N` early-stop on `-sm tensor` requires a per-`N` graph cache first.
   - **Viterbi log-softmax DP (`V=1, ps=0`) regressed coding** (`27B n3` `91.2->82.6`, `n7` `79.4->64.2`; `FN n3` `80.6->79.2`, `n5` `61.9->57.0`), mixed on prose (`27B n3` `67.3->70.2`, `n5` `53.8->51.0`). Maximizing joint log-prob does not maximize expected accepted prefix length. Reverted cleanly.
 
+- **2-Bucket Verify Graph Cache + Greedy `DFlash2` `P_surv` Early-Stop (2026-12-20, KEPT)**:
+  - Root cause of variable-`N` early-stop regression: `llama-context` only kept one active graph slot for target verify (`n_outputs > 0`), leaving `sched_no_out` + `gf_res_prev[0]` + `Meta` `stc_compute[0]` unused on non-MTP contexts (`ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && ctx_other == nullptr`).
+  - Fix:
+    - `src/llama-context.cpp` (`NV_OPT_VERIFY_2BUCKET` default ON, `NV_OPT_VERIFY_SMALL_N` default `2`): reuses `sched_no_out` + `gf_res_prev[0]` for `n_outputs > 0 && n_tokens <= verify_small_n`, keeping both `N=2` and `N=max` graphs live simultaneously (`last_sched` passed to all post-compute tensor reads).
+    - `common/speculative.cpp` (`NV_OPT_DFLASH2_PSURV`, default `0.55` for `n_max >= 4`, `0.0` for `n_max <= 3`): keeps native forward greedy walk (no Viterbi) and buckets draft lengths strictly into `{small_draft, n_max}`.
+  - Verification (`build-exp`, `2x P100 250W -sm tensor`):
+    - Graph reuse restored to **`96-97%`** (`110/115`, `151/156`, `122/127`).
+    - `27B-QAD` `n5` **prose** (`ps=0 -> 0.55`): `ver` **`42.70->34.97 ms (-18.1%)`**, **`58.5->62.9 t/s (+7.5%)`**; `ps=0.70`: `ver 32.28 ms (-24.4%)`.
+    - `27B-QAD` `n5` **coding** (`ps=0 -> 0.55`): `ver` **`43.29->40.69 ms (-6.0%)`**; `n7` `ver` **`50.14->46.85 ms (-6.6%)`** (`82.7->82.4 t/s`).
+    - `27B-QAD` `n3` **coding** (`ps=0 -> 0.70`): `ver` `32.72->31.73 ms (-3.0%)`, `87.1->89.3 t/s (+2.5%)`; `n3` **prose** (`ps=0.55`): `70.8->69.2 t/s (-2.3%)` (hence default `0.0` at `n_max <= 3`).
+    - `Flash-Next Q4_K_M` **coding**: `n3` (`ps=0 -> 0.55`): `ver` **`33.37->31.42 ms (-5.8%)`**, **`73.2->79.0 t/s (+7.9%)`** (`ps=0.35`: `81.9 t/s`); `n5` (`ps=0 -> 0.55`): `ver` **`48.06->40.67 ms (-15.4%)`**, **`65.0->74.9 t/s (+15.2%)`** (`ps=0.70`: **`76.0 t/s, +16.9%`**).
+
 
 
 

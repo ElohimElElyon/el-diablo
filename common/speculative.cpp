@@ -1729,7 +1729,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            static const float opt_psurv_env = []() {
+                const char * v = std::getenv("NV_OPT_DFLASH2_PSURV");
+                return v ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : -1.0f;
+            }();
+            static const int32_t opt_small_draft = []() {
+                const char * v = std::getenv("NV_OPT_VERIFY_SMALL_N");
+                const int32_t sn = v ? std::max(2, std::atoi(v)) : 2;
+                return sn - 1; // verify batch N = draft + 1
+            }();
+
+            // Default 0.55 for n_max >= 4 (steep N>=5 verify cliff), 0.0 for n_max <= 3 (preserves 27B n3 prose).
+            // Override explicitly with NV_OPT_DFLASH2_PSURV=<0..1>.
+            const int32_t n_draft_cur = n_block_tokens - 1;
+            const float opt_psurv = (opt_psurv_env >= 0.0f) ? opt_psurv_env : (n_draft_cur >= 4 ? 0.55f : 0.0f);
+
+            // Pure native forward greedy walk (preserves prefix acceptance).
+            // When opt_psurv > 0 and !sample, bucket strictly into {opt_small_draft, n_max}
+            // so the target hits its 2-bucket cached graph without rebuild thrashing.
+            const bool bucket_stop = !sample && opt_psurv > 0.0f && n_draft_cur > opt_small_draft;
             int32_t predecessor = 0;
+            float p_surv = 1.0f;
+            bool drop_to_small = false;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
@@ -1737,7 +1758,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || bucket_stop || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1745,8 +1766,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    const float p_max = 1.0f / sum;
+                    if (params.p_min > 0.0f && p_max < params.p_min) {
                         break;
+                    }
+                    if (bucket_stop) {
+                        p_surv *= p_max;
+                        if (i <= opt_small_draft + 1 && p_surv < opt_psurv) {
+                            drop_to_small = true;
+                        }
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
@@ -1777,6 +1805,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+            if (drop_to_small && result.size() > (size_t) opt_small_draft) {
+                result.resize((size_t) opt_small_draft);
             }
 
             if (result.size() < (size_t) params.n_min) {

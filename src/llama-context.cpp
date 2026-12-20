@@ -803,7 +803,15 @@ void llama_context::sched_reserve() {
         /*.op_offload =*/ cparams.op_offload,
     });
     sched_no_out.reset();
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+    static const bool opt_verify_2bucket = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_VERIFY_2BUCKET");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (opt_verify_2bucket && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.ctx_other == nullptr)) {
         sched_no_out.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
             max_nodes, cparams.pipeline_parallel, cparams.op_offload));
@@ -1916,9 +1924,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    static const bool opt_verify_2bucket = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_VERIFY_2BUCKET");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const uint32_t verify_small_n = []() {
+        const char * e = std::getenv("NV_OPT_VERIFY_SMALL_N");
+        return e ? (uint32_t) std::max(1, std::atoi(e)) : 2u;
+    }();
+    const bool use_verify_2bucket = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.ctx_other == nullptr) && opt_verify_2bucket && (sched_no_out != nullptr);
+    const int sched_idx = use_verify_2bucket
+        ? ((n_outputs > 0 && ubatch.n_tokens <= verify_small_n) ? 0 : 1)
+        : ((n_outputs == 0 && sched_no_out) ? 0 : 1);
+    auto * res = use_verify_2bucket ? gf_res_prev[sched_idx].get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
-    const int sched_idx = (n_outputs == 0 && sched_no_out) ? 0 : 1;
     ggml_backend_sched_t active_sched = (sched_idx == 0) ? sched_no_out.get() : sched.get();
 
     // the new graph parameters
@@ -2107,9 +2130,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
+    ggml_backend_sched_t last_sched = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+
     // extract logits
     if (logits.data && t_logits) {
-        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(last_sched, t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
@@ -2120,7 +2145,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (embd.data && t_embd_span) {
         output_embd_spans(ubatch, t_embd_span);
     } else if (embd.data && t_embd) {
-        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+        ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(last_sched, t_embd);
         GGML_ASSERT(backend_embd != nullptr);
 
         switch (cparams.pooling_type) {
@@ -2175,7 +2200,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     // extract nextn embeddings (hidden state before the final output norm)
     if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(last_sched, t_h_nextn);
         GGML_ASSERT(backend_h != nullptr);
 
         const uint32_t n_embd = hparams.n_embd_out();
@@ -2564,9 +2589,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
+        ggml_backend_sched_t last_sched = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(last_sched, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
 
@@ -2583,7 +2610,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (embd.data && t_embd_span) {
             output_embd_spans(ubatch, t_embd_span);
         } else if (embd.data && t_embd && n_outputs > 0) {
-            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
+            ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(last_sched, t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
             switch (cparams.pooling_type) {
@@ -2653,7 +2680,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
-                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(last_sched, t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd = hparams.n_embd_out();
@@ -2697,10 +2724,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, last_sched);
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, last_sched, &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, last_sched, &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, last_sched, &sampling.candidates_count);
 
             if (model.dev_output_is_meta() && t_logits != nullptr && n_outputs > 0) {
                 const auto ss = ggml_backend_meta_tensor_split_state_pub(t_logits);
@@ -2997,7 +3024,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        ggml_backend_sched_t last_sched_l = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(last_sched_l, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
