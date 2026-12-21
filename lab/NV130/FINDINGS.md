@@ -1121,6 +1121,16 @@
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 32`): **`pp2048 @ d65536` `1530.46 -> 1540.28 t/s (+0.64%, peak 1545.67; cumulative from `114`: `1464.24 -> 1540.28 t/s, +5.19%, +76.0 t/s`)`**, `tg32 @ d65536` flat (`69.94 -> 69.79 t/s`).
   - **Dead-ends rejected (`mb_topk_t12.cu`, `mb_li_regq.cu`)**: `top_k_radix` `1cta_reg12` at `ncols=16k/32k` (`359.5/672.5 us` vs `231.4/431.0 us` 4-pass), `top_k_radix_histogram` `float4` (`373.42 -> 380.41 ms` in `nsys`), and streaming per-chunk `SHFL` Q (`1.506` vs `1.283 ms` preloaded).
 
+- **Task 13: `fp4_gemv_gate_pack` `(256, 2)` & Remove Stale `splitk2` Dispatch (`117_22176cc`, code `22176cc11`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +2/-10`, `ggml/src/ggml-cuda/nv130-fp4.cu`)**:
+    1. Relaxed `fp4_gemv_gate_pack_hfma2_sm60` `__launch_bounds__(256, 3)` -> `(256, 2)` (`REG:80 -> 92`, `STACK:0 SHARED:64 LOCAL:0`) and hoisted `gsup` pointer calculation before `__ldg` loads.
+    2. Removed stale FP32 `fp4_gemv_splitk2_hfma2_sm60` dispatch (`attn_gate` `grid_x=192` now routes directly to `FP16_ACC` `fp4_gemv_hfma2_sm60`, dropping `__threadfence()`, `atomicInc()`, pool alloc, and flag memset).
+  - **Verification (`2x P100 150.00 W -sm tensor -ctk/-ctv nvfp4`, `sm_60`, `bins/116_7cb8620` vs `bins/117_22176cc`)**:
+    - `test-backend-ops` `MUL_MAT type_a=nvfp4`: **`92/92 PASS`**.
+    - `nsys` `27B-QAD tg64` (`qad_tg64.sqlite` vs `qad_tg64_t15.sqlite`): `gate_pack` **`101.75 -> 96.41 us (-5.2%, 6.512 -> 6.170 ms/tok)`**; `attn_gate` `splitk2` `28.00 us` (`1.064 ms/tok`) -> `fp4_gemv_hfma2` `28.27 us` (`1.074 ms/tok`); `dev0` **`21.271 -> 20.869 ms/tok (-0.402 ms/tok)`** (`tg64` `42.69 -> 43.52 t/s` under `nsys`).
+    - `27B-QAD` `llama-bench` ABBA (`-b 2048 -ub 2048, -p 1 -n 128, r=3`): **`pp1` `43.41 -> 44.25 t/s (+1.92%)`**, **`tg128` `44.82 -> 45.89 t/s (+2.38%, +1.07 t/s)`**.
+  - **Note on next `27B-QAD` bottleneck**: `g=192` `attn_gate` (`8.85 MB`) runs at `28.27 us` (`313 GB/s`) vs `g=320` `ssm_out` (`8.85 MB`) at `22.7 us` (`390 GB/s`) — `mb_fp4_body2.cu` showed `2w x 4r` (`b=64, g=384`) hits `20.49 us` (`432 GB/s`). Also `mul_mat_scale_dense` runs `94x/tok` (`0.384 ms/tok`) after `fp8_mr4`.
+
 
 
 
