@@ -1081,6 +1081,14 @@
     - `Qwen4` coding (`bench_trio_tensor.py --n-tokens 384`): `none` `11.54 -> 11.55 ms`, **`mtp_n2` `ver 16.28 -> 15.85 ms (-2.64%, ms/rnd 18.94 -> 18.57, 148.4 t/s at ml=2.76)`**, `dflash2_n3` `ver 18.25 -> 18.27 ms` (`ms/rnd 22.66 -> 22.37`).
   - **Dead-ends rejected (`mb_moe_q56_t07.cu`, `mb_moe_q56_t07b.cu`)**: global prepacked `Yh/Yds` for `q6k_sb1` (`34.61 vs 27.35 us`), `q6k_sb1` `r4`/`r8` (`32.95/35.77 us`), `q4k/q5k gate+up` `SB_PF` (`39.98/58.62 vs 32.68/43.75 us`, `REG:119/156`), and serial/1-row/4-warp `q4k/q5k gate+up` variants.
 
+- **Task 08: `q8_0 N=3 M=128..1023 !HAS_GATE` Wave-Fill (`112_322bcb5`, code `322bcb5b5`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +6/-1`, `ggml/src/ggml-cuda/nv130-q-hfma2.cu`)**: dispatched `<3, true, false, 1, 1>` (`g=256 b=32`, `REG:62 STACK:0 LOCAL:0`) on padded `q8_0 N=3 !HAS_GATE M=128..1023` (previously `g=32 b=128`, leaving 24/56 SMs idle) and set `WARPS==1` `minBlocksPerMultiprocessor=16`.
+  - **Verification (`2x P100 150.00 W -sm tensor`, `sm_60`, `bins/111_bf54a10` vs `bins/112_322bcb5`)**:
+    - `test-backend-ops` `MUL_MAT type_a=q8_0`: **`127/127 PASS`**.
+    - `nsys` `t08c_mtp_new.sqlite` vs `t07_mtp_new.sqlite`: `q8_0<3> M=256 !GATE` **`7.48 -> 5.62 us (-24.9%)`** with zero neighbor regressions (`M=2048 10.68`, `M=4096 28.34`, `M=6144 37.87`, `shexp_gu 9.34`, `GDN 18.40`, `ssm_conv 8.86 us`).
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `pp3` `204.59 -> 205.03 (+0.22%)`, `tg128` `90.16 -> 90.24 (+0.09%)`.
+  - **Reverted via `nsys` diff**: `M>=2048 r4_w2` regressed `M=2048` (`10.68 -> 11.92 us, +11.6%`); `M>=4096 r4_w2` won `M=4096` (`28.35 -> 25.36 us`) and stayed flat on `M=6144` (`37.90 -> 38.05 us`) but regressed neighbors (`shexp_gu +1.26 us`, `GDN +0.87 us`, `ssm_conv +0.81 us`, `pp3 205.81 -> 203.59, -1.08%`); `M=256 HAS_GATE=1 r1_w1` was flat (`9.34 -> 9.31 us`).
+
 
 
 
