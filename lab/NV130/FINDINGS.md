@@ -1089,6 +1089,14 @@
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `pp3` `204.59 -> 205.03 (+0.22%)`, `tg128` `90.16 -> 90.24 (+0.09%)`.
   - **Reverted via `nsys` diff**: `M>=2048 r4_w2` regressed `M=2048` (`10.68 -> 11.92 us, +11.6%`); `M>=4096 r4_w2` won `M=4096` (`28.35 -> 25.36 us`) and stayed flat on `M=6144` (`37.90 -> 38.05 us`) but regressed neighbors (`shexp_gu +1.26 us`, `GDN +0.87 us`, `ssm_conv +0.81 us`, `pp3 205.81 -> 203.59, -1.08%`); `M=256 HAS_GATE=1 r1_w1` was flat (`9.34 -> 9.31 us`).
 
+- **Task 09: `PROLOGUE=true` in `gated_delta_net_small_n_f2_sm60` (`113_e5072b8`, code `e5072b8e0`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +42/-2`, `ggml/src/ggml-cuda/gated_delta_net.cu`)**: added `bool PROLOGUE = false` template parameter to `gated_delta_net_small_n_f2_sm60` and dispatched it from `ggml_cuda_op_gated_delta_net_prologue` on `NV130` (`S_v==128, n_tokens 1..8`, 16B-aligned `q/k`), switching `g=(16,1,8) b=(32,4) r=108` `float` -> `g=(16,1,32) b=(32,2) r=56/64` `float2` (`50%` vs `25%` occupancy).
+  - **Verification (`2x P100 150.00 W -sm tensor`, `sm_60`, `bins/112_322bcb5` vs `bins/113_e5072b8`)**:
+    - `cuobjdump`: `REG:56` (`REPLAY=false`), `REG:64` (`REPLAY=true`), `STACK:0 SHARED:0 LOCAL:0`.
+    - `test-backend-ops -o GATED_DELTA_NET`: **`94/94 PASS`**; `Qwen4 PPL b=3` (`--no-backend-sampling`): `7.4146 +/- 0.58977` (vs `7.3994 +/- 0.58755`).
+    - `nsys` `t09_mtp_new.sqlite` vs `t08c_mtp_new.sqlite`: `GDN` small-N **`17.74 -> 17.32 us (-2.4%)`**.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): **`tg128` `90.43 -> 91.76 t/s (+1.47%, +1.33 t/s, peak 91.82)`**, **`pp1` `87.35 -> 88.15 (+0.92%)`**, `pp2` `152.25 -> 152.42`, `pp3` `205.43 -> 205.10`, `pp4` `245.71 -> 245.71`.
+
 
 
 
