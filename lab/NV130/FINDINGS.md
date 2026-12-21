@@ -1139,7 +1139,17 @@
     - `test-backend-ops` `MUL_MAT type_a=f8_e4m3`: **`132/132 PASS`**.
     - `nsys` `27B-QAD tg64` (`qad_tg64_t15.sqlite` vs `qad_tg64_t18.sqlite`): `mul_mat_scale_dense` **`6,110 -> 0` (`24.94 -> 0.00 ms`, `-0.384 ms/tok`)**; `mul_mat_vec_f_mr4_sm60` `190.42 -> 193.46 ms`; `dev0` total **`1737.95 -> 1713.02 ms (-24.93 ms)`**; steady-state wall/tok **`22.787 -> 22.370 ms (-0.417 ms/tok)`**.
     - `27B-QAD` `llama-bench` ABBA (`-b 2048 -ub 2048, -p 1 -n 128, r=3`): **`pp1` `44.30 -> 45.05 t/s (+1.68%)`**, **`tg128` `45.86 -> 46.67 t/s (+1.77%, +0.81 t/s)`** (cumulative from `116`: `44.82 -> 46.67 t/s`, `+4.13%`).
-  - **Dead-end checked & reverted**: `fp4_gemv_hfma2_sm60<true, false, true, 2, 12>` (`g=384, b=64`) on `attn_gate` (`3072x5120`) was flat in real `nsys` (`qad_tg64_t17.sqlite`: `28.27 -> 28.24 us` despite `19.82 us` in `mb_fp4_body2.cu`); reverted.
+  - **Dead-end checked & reverted**: `fp4_gemv_hfma2_sm60<true, false, true, 2, 12>` (`g=384, b=64`) on `attn_gate` (`3072x5120`) was flat in real `nsys` (`qad_tg64_t17.sqlite`: `28.27 -> 28.24 us` despite `19.82 us` in `mb_fp4_body2.cu`); reverted. Root cause isolated with `mb_gdn_l2b.cu`: `GDN` writes `1.57 MB` of dirty F32 state `S` into the 4 MB L2, and `attn_gate` pays the deferred HBM writeback (`+3.75 us` even on a bare `8.85 MB` read). Also reverted `mul_mat_vec_f_mr4_sm60` `k_split2` (`g=64 -> 128`, `10.82 -> 9.20 us` in `qad_tg64_t19.sqlite`, but neighbor small kernels regressed `+4.5 ms` and ABBA dropped `46.71 -> 46.56 t/s`).
+
+- **Task 15: Resident-K Paired-Key `.H0_H0/.H1_H1` `T64xK64` `lightning_indexer` (`119_af5f2c0`, code `af5f2c0ac`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +267/-0`, `ggml/src/ggml-cuda/lightning-indexer.cu`)**:
+    1. Added `lightning_indexer_kernel_tile_t64_sm60<TYPE_K>` for `N_EMBD=128, N_HEAD=4, n_batch>=32` (`__launch_bounds__(256, 3)`, `REG:78`, `SHARED:20,480 B`, `STACK:0 LOCAL:0`, `3 CTAs/SM`): `16x16` thread grid covering `64 tokens x 64 keys`, resident `k_smem[128][32]` paired-key `half2` (`16 KB`, loaded once via 2-row paired loads with 0 `STS.16` and 0 bank conflicts), streamed `q_smem[64][4]` `uint4` (`4 KB`, `LDS.128` broadcast), native `.H0_H0/.H1_H1` `HFMA2` with `chunk32` FP32 flush, and coalesced `float4` (`STG.128`) output + `uint2` mask load.
+    2. Cuts LSU pressure `5.4x` vs `SHFL.IDX` + `LDS.U.32` (`mb_li_h0h1c.cu`: `1.385 -> 1.050 ms`, `6.20 -> 8.18 TF/s`, `-24.2%`).
+  - **Verification (`2x P100 150.00 W -sm tensor -ctk/-ctv nvfp4`, `sm_60`, `bins/118_868fbd0` vs `bins/119_af5f2c0`)**:
+    - `test-backend-ops` `-o LIGHTNING_INDEXER`: **`264/264 PASS`**.
+    - `nsys` `Qwen4 d=65536 pp2048` (`t13_d65k_new.sqlite` vs `t23_d65k_new.sqlite`): `lightning_indexer_kernel_tile` **`1263.17 -> 848.88 ms` (`-414.29 ms`, `584.80 -> 393.00 us`, `-32.8%`; cumulative from `114`: `2676.56 -> 848.88 ms, -68.3%`!)**, 0 neighbor regressions.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 0, r=2`): **`pp2048 @ d65536` `1553.04 -> 1596.27 t/s (+2.78%, +43.2 t/s; cumulative from 114: 1464.24 -> 1596.27 t/s, +9.02%, +132.0 t/s)`**.
+  - **Dead-end checked & reverted**: `4 CTA/SM` `k_shared[64][57] + k_reg[2][8]` (`t20`/`t21_d65k_new.sqlite`) was flat even with `__ldg` (`1263.17 -> 1263.76 ms` at `REG:64`).
 
 
 
