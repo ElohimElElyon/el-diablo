@@ -952,6 +952,22 @@
       - `cache 3072` + `GGML_CUDA_REGISTER_HOST=1` (`raw`, `n=96`): **`PP 82.8 (+86%) / TG 43.0 (+10%)`** (`85.65%`, `pinned 2,825 MiB` in `1.1s`, coherent Python).
       - **`cache 1536` + `GGML_CUDA_REGISTER_HOST=1` (`mtp2`, `54%` slots)**: **`PP 115.4 (+186%) / TG 64.3 (+14.6%)`** (`ml=2.34`, `87.55%` hit, `837 MiB` free total).
 
+- **Zero-mask `I32` indexed sparse `QSA` + chunked `lightning_indexer` (`104_3fbad0d`, `NV_OPT_FA_QSA`, default ON, KEPT)**:
+  - **Root causes & dead-ends found via `nsys` (`prof_qsa*_d0/d65k.sqlite`)**:
+    - v1 custom `nv130_fa_qsa_indexed_d256_kernel` + unfused `get_rows` `sel_idx` regressed `pp2048` (`1807 -> 1245 t/s` at `d=0`, `1424 -> 1028` at `d=65k`): `k_get_rows_float` (`16.65 s` / `24.5 ms/call`) + `k_get_rows_float_vec` (`15.54 s` / `22.9 ms/call`) ate 80% of the loss, and redundant per-query NVFP4 dequant inside 1-token CTAs took `12.14 / 21.31 ms/call` vs `flash_attn_tile_hfma2` sparse `2.03 / 8.39 ms/call`.
+    - Per-layer `ggml_view_2d(pool_mask)` inside chunked loop triggered 10x redundant H2D uploads (`+639 MiB` at `65k`, `+1320 MiB` at `132k`); hoisting `pool_mask_chunks`/`tail_idxs_chunks` into `build_inp_kpool` cut `132k` `Meta()` compute from `1991.50 -> 801.04 MiB`.
+    - Routing `NQ=1` `i32_sel` to `fattn-tile` forced full-cache `NVFP4 -> F16` dequant per token (`tg64 @ 196k` `66.94 -> 42.12 t/s`); routing `NQ=1` to `fattn-vec` keeps `NVFP4` in registers and restores/beats `tg64`.
+  - **Final implementation (`11 files, +327/-51`)**: `top_k_sel_idx_kernel` in `top-k-mask.cu` emits flat `KV_max`-compatible `I32` `[rows | counts]` (0 B dense `[n_kv, n_tokens]` mask, `0` `compact_mask`), `q_chunk=256` chunking in `qwen4exp.cpp` when `n_pool * n_tokens > 8M` with hoisted chunk views, `fattn-tile` sparse for prefill (`maskh == nullptr`), and `fattn-vec` for `NQ=1` decode. Runtime toggle: `NV_OPT_FA_QSA=0`.
+  - **Next `pp2048 @ 200k` bottleneck found (`prof_qsa0_d65k.sqlite`)**: `lightning_indexer_kernel_tile` runs in **`GGML_TYPE_F32`** (`79 ms/step` at `65k`, `~237 ms/step` at `196k`, `mem_idx = 1600 MiB` at `320k`), plus `pool_mask` PCIe upload (`201 MiB/step` at `196k`) and `top_k_radix` (`17 ms/step` at `65k`). Address in Task 02 (compact `kpool` `F16`/`F8` `mem_idx`).
+  - **Gates**: `cuobjdump` `STACK:0 LOCAL:0` (`sm_60/61/75`: `top_k_sel_idx_kernel` `REG:40/40/53`, `flash_attn_ext_vec_hfma2` `nvfp4` `d=256`); `test-backend-ops` `FLASH_ATTN_EXT` `4496/4496` & `TOP_K_MASK` `3/3` PASS; `llama-perplexity` (`README.md`, 2 chunks, `n_ctx=2048`, `nvfp4` KV) `1.8038 ± 0.05791 -> 1.7962 ± 0.05725`; greedy `--temp 0` coherent Python.
+  - **`Qwen4 UD-Q4_K_XL` (`2xP100 150W -sm tensor -fa 1 -ctk/-ctv nvfp4 -b/-ub 2048 -t 8`)**:
+    - `d=0`: `pp2048 1807.43 -> 1830.45 (+1.27%)`, `tg64 85.10 -> 85.03 (-0.08%)`.
+    - `d=32768`: `pp2048 1551.30 -> 1580.55 (+1.89%)`, `tg64 76.28 -> 77.82 (+2.02%)`.
+    - `d=65536`: `pp2048 1423.89 -> 1450.73 (+1.89%)`, `tg64 74.16 -> 75.84 (+2.27%)`.
+    - `d=131072`: `pp2048 1239.17 -> 1267.25 (+2.27%)`, `tg64 70.12 -> 72.21 (+2.98%)`.
+    - `d=196608`: `pp2048 1096.71 -> 1118.32 (+1.97%)`, `tg64 66.94 -> 68.70 (+2.63%)`.
+    - Max ctx VRAM: `c=262144` (`-ub 2048`) `QSA=0` OOM (`2596.07 MiB` fail) vs `QSA=1` PASS (`Meta() compute = 1054.65 MiB`); `c=327680` PASS (`KV 900 MiB`, `mem_idx 1600 MiB`, `compute 1247.59 MiB`).
+
 
 
 
