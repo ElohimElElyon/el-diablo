@@ -596,7 +596,7 @@ static void mul_mat_vec_f_switch_fusion(
 
 }
 
-template <typename T, bool has_fusion>
+template <typename T, bool has_fusion, bool has_scale = false>
 static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
         const T * __restrict__ x_ptr, const float * __restrict__ y_ptr,
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
@@ -745,6 +745,9 @@ static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
             }
         }
         if (tid == 0) {
+            if constexpr (!has_fusion && has_scale) {
+                val *= __ldg(static_cast<const float *>(fusion.x_scale));
+            }
             if constexpr (has_fusion) {
                 if (use_scale) val *= x_scale[0];
                 if (use_bias)  val += x_bias[row0 + r];
@@ -1134,9 +1137,10 @@ void launch_mul_mat_vec_f_cuda(
             (!fusion.gate || (((uintptr_t) fusion.gate & 15) == 0)) &&
             (stride_channel_x % elem_align == 0) && (stride_sample_x % elem_align == 0) &&
             (stride_channel_y % 4 == 0) && (stride_sample_y % 4 == 0)) {
-            const bool mr4_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr ||
-                                    fusion.gate_bias != nullptr || fusion.x_scale != nullptr ||
-                                    fusion.gate_scale != nullptr;
+            const bool mr4_gate_or_bias = fusion.gate != nullptr || fusion.x_bias != nullptr ||
+                                          fusion.gate_bias != nullptr || fusion.gate_scale != nullptr;
+            const bool mr4_scale_only = !mr4_gate_or_bias && fusion.x_scale != nullptr;
+            const bool mr4_fusion = mr4_gate_or_bias || mr4_scale_only;
             if constexpr (std::is_same_v<T, half>) {
                 if (!mr4_fusion && nrows >= 16 && nrows < 896 && ncols >= 1024) {
                     const dim3 grid_row((unsigned int) nrows, (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
@@ -1151,13 +1155,18 @@ void launch_mul_mat_vec_f_cuda(
             if (nrows >= 128 && (nrows % 4 == 0)) {
                 const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
                 const dim3 block_mr4(32, 2, 1);
-                if (mr4_fusion) {
-                    mul_mat_vec_f_mr4_sm60<T, true><<<grid_mr4, block_mr4, 0, stream>>>(
+                if (mr4_gate_or_bias) {
+                    mul_mat_vec_f_mr4_sm60<T, true, false><<<grid_mr4, block_mr4, 0, stream>>>(
+                        x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                        channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                        sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                } else if (mr4_scale_only) {
+                    mul_mat_vec_f_mr4_sm60<T, false, true><<<grid_mr4, block_mr4, 0, stream>>>(
                         x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                         channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                         sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
                 } else {
-                    mul_mat_vec_f_mr4_sm60<T, false><<<grid_mr4, block_mr4, 0, stream>>>(
+                    mul_mat_vec_f_mr4_sm60<T, false, false><<<grid_mr4, block_mr4, 0, stream>>>(
                         x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                         channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
                         sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
