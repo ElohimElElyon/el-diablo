@@ -1937,9 +1937,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return e ? (uint32_t) std::max(1, std::atoi(e)) : 2u;
     }();
     const bool use_verify_2bucket = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.ctx_other == nullptr) && opt_verify_2bucket && (sched_no_out != nullptr);
+    static const bool opt_mtp_fuse = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_MTP_FUSE_CATCHUP");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    const bool use_mtp_2bucket = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && opt_verify_2bucket && opt_mtp_fuse && (sched_no_out != nullptr);
     const int sched_idx = use_verify_2bucket
         ? ((n_outputs > 0 && ubatch.n_tokens <= verify_small_n) ? 0 : 1)
-        : ((n_outputs == 0 && sched_no_out) ? 0 : 1);
+        : (use_mtp_2bucket
+            ? ((n_outputs == 0 || ubatch.n_tokens == 1) ? 0 : 1)
+            : ((n_outputs == 0 && sched_no_out) ? 0 : 1));
     auto * res = use_verify_2bucket ? gf_res_prev[sched_idx].get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
     ggml_backend_sched_t active_sched = (sched_idx == 0) ? sched_no_out.get() : sched.get();
@@ -2130,7 +2141,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
-    ggml_backend_sched_t last_sched = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+    ggml_backend_sched_t last_sched = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
 
     // extract logits
     if (logits.data && t_logits) {
@@ -2589,7 +2600,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        ggml_backend_sched_t last_sched = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+        ggml_backend_sched_t last_sched = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -3024,7 +3035,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_sched_t last_sched_l = (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+        ggml_backend_sched_t last_sched_l = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(last_sched_l, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
