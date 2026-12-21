@@ -126,44 +126,12 @@ static __global__ void top_k_radix_histogram(
     __syncthreads();
 
     const top_k_radix_state state = states[row];
-#if NV130
-    const bool first = (state.prefix_mask == 0u);
-    int64_t col = col_begin + tid;
-    if ((((uintptr_t) (row_src + col_begin)) & 15) == 0) {
-        col = col_begin + (int64_t) tid * 4;
-        for (; col + 3 < col_end; col += BLOCK_SIZE * 4) {
-            const float4 v = __ldg(reinterpret_cast<const float4 *>(row_src + col));
-            const uint32_t k0 = top_k_float_to_ordered(v.x);
-            const uint32_t k1 = top_k_float_to_ordered(v.y);
-            const uint32_t k2 = top_k_float_to_ordered(v.z);
-            const uint32_t k3 = top_k_float_to_ordered(v.w);
-            if (first || (k0 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k0 >> shift) & (NBINS - 1)], 1);
-            if (first || (k1 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k1 >> shift) & (NBINS - 1)], 1);
-            if (first || (k2 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k2 >> shift) & (NBINS - 1)], 1);
-            if (first || (k3 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k3 >> shift) & (NBINS - 1)], 1);
-        }
-        for (; col < col_end; ++col) {
-            const uint32_t key = top_k_float_to_ordered(row_src[col]);
-            if (first || (key & state.prefix_mask) == state.prefix) {
-                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
-            }
-        }
-    } else {
-        for (; col < col_end; col += BLOCK_SIZE) {
-            const uint32_t key = top_k_float_to_ordered(row_src[col]);
-            if (first || (key & state.prefix_mask) == state.prefix) {
-                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
-            }
-        }
-    }
-#else
     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
         const uint32_t key = top_k_float_to_ordered(row_src[col]);
         if ((key & state.prefix_mask) == state.prefix) {
             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
         }
     }
-#endif
     __syncthreads();
 
     const size_t histogram_offset =

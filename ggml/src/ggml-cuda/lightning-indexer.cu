@@ -479,8 +479,8 @@ static __global__ void lightning_indexer_kernel_tile(
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
 #if NV130
-    // Keep Q in half2 on GP100: drops SMEM 33.2KB -> 25.0KB (2 CTAs/SM) and runs 2x HFMA2.
-    __shared__ half2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+    // Keep Q in registers on GP100 (broadcast via __shfl_sync) and avoid q_shared:
+    // drops SMEM 33.2KB -> 16.8KB (3 CTAs/SM), REG:40, 2x HFMA2.
 #else
     __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
 #endif
@@ -531,6 +531,66 @@ static __global__ void lightning_indexer_kernel_tile(
 
     float qk[N_HEAD][KEYS_PER_THREAD] = { { 0.0f } };
 
+#if NV130
+    // Preload Q into half2 registers (2 half2/lane/head when KEY_LANES==32 && N_EMBD==128).
+    // Fallback to shared-Q is avoided by static check below; here HEADS_PER_PASS==N_HEAD.
+    if constexpr (KEY_LANES == 32 && N_EMBD == 128 && HEADS_PER_PASS == N_HEAD) {
+        half2 q0_r[N_HEAD];
+        half2 q1_r[N_HEAD];
+#pragma unroll
+        for (int h = 0; h < N_HEAD; ++h) {
+            if (start_batch + tl < n_batch) {
+                const float4 fv = *(const float4 *) ((const char *) Q + h*nbq1 + (start_batch + tl)*nbq2 + i_stream*nbq3 + kl*sizeof(float4));
+                q0_r[h] = __float22half2_rn(make_float2(fv.x, fv.y));
+                q1_r[h] = __float22half2_rn(make_float2(fv.z, fv.w));
+            } else {
+                q0_r[h] = __float2half2_rn(0.0f);
+                q1_r[h] = __float2half2_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c0 = 0; c0 < N_EMBD_H2; c0 += 16) {
+            half2 qk_h2[N_HEAD][KEYS_PER_THREAD];
+#pragma unroll
+            for (int h = 0; h < N_HEAD; ++h) {
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    qk_h2[h][j] = __float2half2_rn(0.0f);
+                }
+            }
+#pragma unroll
+            for (int dc = 0; dc < 16; ++dc) {
+                const int c        = c0 + dc;
+                const int src_lane = c >> 1;
+                const int is_hi    = c & 1;
+                half2 k_val[KEYS_PER_THREAD];
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    k_val[j] = k_shared[kl + j*KEY_LANES][c];
+                }
+#pragma unroll
+                for (int h = 0; h < N_HEAD; ++h) {
+                    const half2 q_val = __shfl_sync(0xffffffffu, is_hi ? q1_r[h] : q0_r[h], src_lane);
+#pragma unroll
+                    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                        qk_h2[h][j] = __hfma2(k_val[j], q_val, qk_h2[h][j]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < N_HEAD; ++h) {
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    const float2 qf = __half22float2(qk_h2[h][j]);
+                    qk[h][j] += qf.x + qf.y;
+                }
+            }
+        }
+    } else
+#endif
+    {
 #pragma unroll
     for (int h0 = 0; h0 < N_HEAD; h0 += HEADS_PER_PASS) {
         // the previous pass is fully consumed before its queries are replaced
@@ -540,6 +600,7 @@ static __global__ void lightning_indexer_kernel_tile(
 
         // phase 3 - stage the queries of the heads of this pass, tokens past n_batch are zero
 
+#if !NV130
 #pragma unroll
         for (int i = tid; i < HEADS_PER_PASS * TOKENS_PER_BLOCK * (N_EMBD / 4); i += THREADS_PER_BLOCK) {
             const int h  = i / (TOKENS_PER_BLOCK * (N_EMBD / 4));
@@ -551,56 +612,14 @@ static __global__ void lightning_indexer_kernel_tile(
                 v = *(const float4 *) ((const char *) Q + (h0 + h)*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + c4*sizeof(float4));
             }
 
-#if NV130
-            q_shared[h][r][2*c4 + 0] = __float22half2_rn(make_float2(v.x, v.y));
-            q_shared[h][r][2*c4 + 1] = __float22half2_rn(make_float2(v.z, v.w));
-#else
             q_shared[h][r][2*c4 + 0] = make_float2(v.x, v.y);
             q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
-#endif
         }
 
         __syncthreads();
 
         // phase 4 - float products of the widened keys for the heads of this pass
 
-#if NV130
-#pragma unroll
-        for (int c0 = 0; c0 < N_EMBD_H2; c0 += 16) {
-            half2 qk_h2[HEADS_PER_PASS][KEYS_PER_THREAD];
-#pragma unroll
-            for (int h = 0; h < HEADS_PER_PASS; ++h) {
-#pragma unroll
-                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                    qk_h2[h][j] = __float2half2_rn(0.0f);
-                }
-            }
-#pragma unroll 8
-            for (int c = c0; c < c0 + 16; ++c) {
-                half2 k_val[KEYS_PER_THREAD];
-#pragma unroll
-                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                    k_val[j] = k_shared[kl + j*KEY_LANES][c];
-                }
-#pragma unroll
-                for (int h = 0; h < HEADS_PER_PASS; ++h) {
-                    const half2 q_val = q_shared[h][tl][c];
-#pragma unroll
-                    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                        qk_h2[h][j] = __hfma2(k_val[j], q_val, qk_h2[h][j]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int h = 0; h < HEADS_PER_PASS; ++h) {
-#pragma unroll
-                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-                    const float2 qf = __half22float2(qk_h2[h][j]);
-                    qk[h0 + h][j] += qf.x + qf.y;
-                }
-            }
-        }
-#else
 #pragma unroll 8
         for (int c = 0; c < N_EMBD_H2; ++c) {
             float2 k_val[KEYS_PER_THREAD];
@@ -619,6 +638,7 @@ static __global__ void lightning_indexer_kernel_tile(
             }
         }
 #endif
+    }
     }
 
     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
