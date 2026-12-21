@@ -1981,6 +1981,157 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
 #endif
 }
 
+template <int BN, int ROWS, int WARPS, int SB_TILE, int MIN_B>
+__launch_bounds__(WARPS * 32, MIN_B)
+static __global__ void q6k_gemm_small_n_wide_hfma2_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const uint4   * __restrict__ Yh_ptr,
+        const float2  * __restrict__ Yds_ptr,
+        float         * __restrict__ D_ptr,
+        int M, int n_sb, int64_t s1) {
+#if NV130
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int row0    = (blockIdx.x * WARPS + warp_id) * ROWS;
+
+    const super_q6_K_x4 * W_exp = reinterpret_cast<const super_q6_K_x4 *>(W_ptr);
+    const int n_b16       = n_sb << 4;
+    const int64_t yh_str  = int64_t(n_b16) * 2;
+    const int64_t yds_str = int64_t(n_b16);
+
+    const int sb_in_warp  = lane_id >> 3;
+    const int t8          = lane_id & 7;
+    const int ip          = t8 >> 2;
+    const int b_pair      = (t8 >> 1) & 1;
+    const int half16      = t8 & 1;
+    const int ql_byte_off = t8 << 4;
+    const int qh_byte_off = (ip << 5) | (half16 << 4);
+    const int qh_shift    = b_pair << 1;
+    const int sc_u2_off   = ip << 3;
+    const int sc_byte     = (b_pair << 1) | half16;
+
+    constexpr int NTHR   = WARPS * 32;
+    constexpr int U4_TOT = SB_TILE * 32;
+    constexpr int F2_TOT = SB_TILE * 16;
+    __shared__ uint4  sYh[BN][U4_TOT];
+    __shared__ float2 sYds[BN][F2_TOT];
+
+    int row_blk0[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        row_blk0[r] = min(row0 + r, M - 1) * n_sb;
+    }
+
+    float acc[ROWS][BN] = {};
+    const int b16_loc0 = (sb_in_warp << 4) + (ip << 3) + (b_pair << 1) + half16;
+    const int b16_loc1 = b16_loc0 + 4;
+
+    for (int sb0 = 0; sb0 < n_sb; sb0 += SB_TILE) {
+        const int b16_base = sb0 << 4;
+        const int b16_rem  = min(F2_TOT, n_b16 - b16_base);
+        #pragma unroll
+        for (int c = 0; c < BN; ++c) {
+            #pragma unroll
+            for (int off = 0; off < U4_TOT; off += NTHR) {
+                if (tid + off < b16_rem * 2) {
+                    sYh[c][tid + off] = __ldg(&Yh_ptr[c * yh_str + b16_base * 2 + tid + off]);
+                }
+            }
+            #pragma unroll
+            for (int off = 0; off < F2_TOT; off += NTHR) {
+                if (tid + off < b16_rem) {
+                    sYds[c][tid + off] = __ldg(&Yds_ptr[c * yds_str + b16_base + tid + off]);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int sbi = 0; sbi < SB_TILE; sbi += 4) {
+            const int sb = sb0 + sbi + sb_in_warp;
+            if (sb < n_sb && row0 < M) {
+                const int l0 = b16_loc0 + (sbi << 4);
+                const int l1 = b16_loc1 + (sbi << 4);
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    const int g_blk = row_blk0[r] + sb;
+                    const super_q6_K_x4 * sup = W_exp + (g_blk >> 2);
+                    const int sub = g_blk & 3;
+                    const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
+                    const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
+                    const uint2 ql_a = __ldg(&ql2p[0]);
+                    const uint2 ql_b = __ldg(&ql2p[1]);
+                    const uint2 qh_a = __ldg(&qh2p[0]);
+                    const uint2 qh_b = __ldg(&qh2p[1]);
+                    const uint2 sc2  = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
+                    const float d    = __half2float(__ldg(&sup->d[sub]));
+                    const float sc0  = s2f_nocvt((int)(int8_t)(sc2.x >> (sc_byte << 3)));
+                    const float sc1  = s2f_nocvt((int)(int8_t)(sc2.y >> (sc_byte << 3)));
+
+                    half2 h0[BN], h1[BN];
+                    const uint32_t qls[4] = {ql_a.x, ql_a.y, ql_b.x, ql_b.y};
+                    const uint32_t qhs[4] = {qh_a.x, qh_a.y, qh_b.x, qh_b.y};
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t ql = qls[w];
+                        const uint32_t h  = qhs[w] >> qh_shift;
+                        const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
+                        const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
+                        const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
+                        const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                        const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
+                        const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
+                        const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
+                        const half2 w1_od = *reinterpret_cast<const half2 *>(&r1_od);
+                        #pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint2 * sy2 = reinterpret_cast<const uint2 *>(sYh[c]);
+                            const uint2 y0 = sy2[l0 * 4 + w];
+                            const uint2 y1 = sy2[l1 * 4 + w];
+                            const half2 y0_ev = *reinterpret_cast<const half2 *>(&y0.x);
+                            const half2 y0_od = *reinterpret_cast<const half2 *>(&y0.y);
+                            const half2 y1_ev = *reinterpret_cast<const half2 *>(&y1.x);
+                            const half2 y1_od = *reinterpret_cast<const half2 *>(&y1.y);
+                            if (w == 0) {
+                                h0[c] = __hfma2(w0_od, y0_od, __hmul2(w0_ev, y0_ev));
+                                h1[c] = __hfma2(w1_od, y1_od, __hmul2(w1_ev, y1_ev));
+                            } else {
+                                h0[c] = __hfma2(w0_od, y0_od, __hfma2(w0_ev, y0_ev, h0[c]));
+                                h1[c] = __hfma2(w1_od, y1_od, __hfma2(w1_ev, y1_ev, h1[c]));
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int c = 0; c < BN; ++c) {
+                        const float2 ds0 = sYds[c][l0];
+                        const float2 ds1 = sYds[c][l1];
+                        const float2 dd  = __half22float2(__hadd2(__lows2half2(h0[c], h1[c]), __highs2half2(h0[c], h1[c])));
+                        acc[r][c] += d * 32.0f * (sc0 * (ds0.x * dd.x - ds0.y) + sc1 * (ds1.x * dd.y - ds1.y));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (row0 >= M) return;
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        if (row0 + r < M) {
+            #pragma unroll
+            for (int c = 0; c < BN; ++c) {
+                const float v = warp_reduce_sum<32>(acc[r][c]);
+                if (lane_id == 0) {
+                    D_ptr[int64_t(c) * s1 + row0 + r] = v;
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, Yh_ptr, Yds_ptr, D_ptr, M, n_sb, s1);
+#endif
+}
+
 static bool q6k_try_gemm_small_n_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
@@ -2029,6 +2180,39 @@ static bool q6k_try_gemm_small_n_sm60(
     const uint4  * yh_ptr  = nullptr;
     const float2 * yds_ptr = nullptr;
     q_get_or_pack_y16_sm60(ctx, src1, bn, n_b16, bn, nb11, 0, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
+
+    // Wide SMEM-amortized tiles for large-M BN=2..4 (!HAS_GATE): halves sYh loads & barriers.
+    if (!has_gate && ne01 >= 1792 && (bn == 2 || bn == 3 || bn == 4)) {
+        const int64_t m_b16 = (ne01 + 15) / 16;
+        if (m_b16 <= 65535) {
+            const dim3 grid16((unsigned int) m_b16, 1, 1);
+            if (bn == 2) {
+                if ((n_sb & 7) == 0) {
+                    q6k_gemm_small_n_wide_hfma2_sm60<2, 4, 4, 8, 4><<<grid16, 128, 0, stream>>>(
+                        (const uint8_t *) w_ptr, yh_ptr, yds_ptr, (float *) dst->data, (int) ne01, n_sb, s1);
+                } else {
+                    q6k_gemm_small_n_wide_hfma2_sm60<2, 4, 4, 4, 4><<<grid16, 128, 0, stream>>>(
+                        (const uint8_t *) w_ptr, yh_ptr, yds_ptr, (float *) dst->data, (int) ne01, n_sb, s1);
+                }
+                return true;
+            }
+            if (bn == 3) {
+                if ((n_sb & 7) == 0) {
+                    q6k_gemm_small_n_wide_hfma2_sm60<3, 4, 4, 8, 4><<<grid16, 128, 0, stream>>>(
+                        (const uint8_t *) w_ptr, yh_ptr, yds_ptr, (float *) dst->data, (int) ne01, n_sb, s1);
+                } else {
+                    q6k_gemm_small_n_wide_hfma2_sm60<3, 4, 4, 4, 4><<<grid16, 128, 0, stream>>>(
+                        (const uint8_t *) w_ptr, yh_ptr, yds_ptr, (float *) dst->data, (int) ne01, n_sb, s1);
+                }
+                return true;
+            }
+            if (bn == 4 && (n_sb & 7) == 0) {
+                q6k_gemm_small_n_wide_hfma2_sm60<4, 2, 8, 8, 2><<<grid16, 256, 0, stream>>>(
+                    (const uint8_t *) w_ptr, yh_ptr, yds_ptr, (float *) dst->data, (int) ne01, n_sb, s1);
+                return true;
+            }
+        }
+    }
 
     const dim3 grid((unsigned int) m_blocks, 1, 1);
     auto launch = [&](auto bn_tag) {
@@ -5005,9 +5189,9 @@ static __global__ void q8_0_pack_y_h2_sm60(
 #endif
 }
 
-// Lean small-N (BN=2..4) Q8_0 subnormal HFMA2 GEMM (+ optional fused GLU) on NV130.
-template <int BN, bool X_PADDED, bool HAS_GATE>
-__launch_bounds__(128, (BN <= 3 && !HAS_GATE) ? 6 : 4)
+// Lean small-N (BN=1..4) Q8_0 subnormal HFMA2 GEMM (+ optional fused GLU) on NV130.
+template <int BN, bool X_PADDED, bool HAS_GATE, int RPW_OVR = 0, int WARPS = 4>
+__launch_bounds__(WARPS * 32, (WARPS == 2) ? ((BN <= 2 && !HAS_GATE) ? 12 : 8) : ((BN <= 3 && !HAS_GATE) ? 6 : 4))
 static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -5017,10 +5201,10 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         int M, int K, int nb01, int ldc,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    constexpr int RPW = HAS_GATE ? 1 : 2;
+    constexpr int RPW = (RPW_OVR > 0) ? RPW_OVR : (HAS_GATE ? 1 : 2);
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
-    const int row0    = (blockIdx.x * 4 + warp_id) * RPW;
+    const int row0    = (blockIdx.x * WARPS + warp_id) * RPW;
     if (row0 >= M) return;
 
     const int n_b32  = K >> 5;
@@ -5397,6 +5581,22 @@ static bool q8_0_try_gemm_small_n_sm60(
         if (x_padded) disp_sx(std::true_type{});
         else          disp_sx(std::false_type{});
         return true;
+    }
+
+    // Large-M padded Q8_0 (!HAS_GATE): amortize Yh/Yds loads over 4 rows/warp.
+    if (x_padded && !has_gate) {
+        if (N == 1 && M >= 6144) {
+            const int gx = (M + 15) / 16;
+            q8_0_gemm_hfma2_small_n_sm60<1, true, false, 4, 4><<<gx, 128, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            return true;
+        }
+        if (N == 2 && M >= 4096) {
+            const int gx = (M + 7) / 8;
+            q8_0_gemm_hfma2_small_n_sm60<2, true, false, 4, 2><<<gx, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            return true;
+        }
     }
 
     const int rows_per_cta = has_gate ? 4 : 8;
