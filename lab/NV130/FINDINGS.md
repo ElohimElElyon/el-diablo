@@ -1097,6 +1097,13 @@
     - `nsys` `t09_mtp_new.sqlite` vs `t08c_mtp_new.sqlite`: `GDN` small-N **`17.74 -> 17.32 us (-2.4%)`**.
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): **`tg128` `90.43 -> 91.76 t/s (+1.47%, +1.33 t/s, peak 91.82)`**, **`pp1` `87.35 -> 88.15 (+0.92%)`**, `pp2` `152.25 -> 152.42`, `pp3` `205.43 -> 205.10`, `pp4` `245.71 -> 245.71`.
 
+- **Task 10: Single-load `k_reg/q_reg` RMSNorm in `GDN PROLOGUE` (`114_67116be`, code `67116beaf`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +11/-4`, `ggml/src/ggml-cuda/gated_delta_net.cu`)**: replaced redundant `gdn_rms_norm_scale` `float4` loads in `gated_delta_net_small_n_f2_sm60<..., PROLOGUE=true>` with 16-lane sum-of-squares reductions over `k_reg`/`q_reg` (`REG:60/64 STACK:0 SHARED:0 LOCAL:0`).
+  - **Verification (`2x P100 150.00 W -sm tensor`, `sm_60`, `bins/113_e5072b8` vs `bins/114_67116be`)**:
+    - `nsys` `t10_mtp_new.sqlite` vs `t09_mtp_new.sqlite`: `GDN` **`17.32 -> 16.74 us (-3.3%, cumulative 17.74 -> 16.74 us -5.6%)`**, zero regressions.
+    - `Qwen4 PPL b=3` (`--no-backend-sampling`): `7.4146 -> 7.4052 (+/- 0.587)`.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `pp3` `206.22 -> 206.85 (+0.31%, peak 207.39)`, `pp4` `247.13 -> 247.06`, `pp2` `152.97 -> 152.87`, `pp1` `88.66 -> 88.36`, `tg128` `91.82 -> 91.70`.
+
 
 
 
