@@ -1006,6 +1006,17 @@
     - `768k` (`-c 786432 -b 1024 -ub 1024`, F16 pooled): **PASS** (`Meta() = 15581 = 11609.68 + 2679 + 1292.27 MiB`, **`625 MiB` free**, `92.0 t/s` prompt / `59.2 t/s` 8-tok gen).
     - Note: `test-backend-ops -o DSV4_HC` reports `no test case matches the filters`; `draft-mtp` + `split_fa` regression fixed cleanly in `2cb75cebe`.
 
+- **Reuse Intact Compact `kpool` VRAM Across `clear(false)` + `state_read` (`107_223f226`, code `223f2261a`, 2026-12-21, KEPT)**:
+  - **Root cause**: `llama-bench` (and slot-reset callers) invoke `llama_memory_clear(ctx, false)` right before `llama_state_seq_set_data`; `llama_memory_hybrid_idx::clear(false)` wiped `kpool_lay` via `kpool_slots_reset()` and forced `mem_idx_stale_set(-1, 0)` even though `kpool_pooled_bufs` and `kpool_raw_bufs` were untouched, forcing a `~65 ms` PCIe re-pool of all `49,152` pools on token 0 (`d=196608`).
+  - **Changes (`6 files, +130/-8`, host-side only, 0 CUDA edits, 0 format change)**:
+    1. `src/llama-io.h`, `src/llama-context.cpp`: added `read_tensor_skip_if_equal` using chunked `256 KiB` `ggml_backend_tensor_get` + `memcmp` (safe on `Meta()` host buffers where `tensor->data` is a virtual address; verified via `gdb` SIGSEGV fix).
+    2. `src/llama-kv-cache.{h,cpp}`: added optional `bool * k_unchanged` to `state_read_{sinfo,data}`.
+    3. `src/llama-memory-hybrid-idx.{h,cpp}`: saved single-use `kpool_lay_saved` + `mem_idx_stale_saved` on `clear(false)` (cleared on `clear(true)`, `state_drop`, `kpool_layout_update`, or after `state_read`); added `kpool_try_reuse_on_state_read` checking exact `(pos, cell)` prefix + byte-identical raw host keys; clamped `sq.n_slots_synced` on trim/reset.
+  - **Verification (`Qwen4 UD-Q4_K_XL`, `2x P100 150.00 W`, `-b 2048 -ub 2048 -p 2048 -n 64 -d 196608`, `r=2`)**:
+    - `pp2048 @ d196608`: `106 (K=1)` `1096.38 +/- 62.23` -> **`107 (K=1)` `1138.50 +/- 6.41 t/s` (`+3.84%`, beats `K=0` `1117.47 +/- 15.25`)**.
+    - `tg64 @ d196608`: `106 (K=1)` `65.39 +/- 1.10` -> **`107 (K=1)` `69.75 +/- 7.58 t/s` (`+6.67%`, beats `K=0` `69.57 +/- 1.10`)**.
+    - Also verified `d=2048` smoke (`rc=0`, no segfault).
+
 
 
 
