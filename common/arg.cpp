@@ -1435,6 +1435,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         params.sampling.penalty_last_n = -1;
     }
 
+    static const bool opt_auto_bs = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_AUTO_BS");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    params.sampling.backend_sampling = opt_auto_bs;
     params.use_color = tty_can_use_colors();
 
     common_params_context ctx_arg(params);
@@ -2335,11 +2344,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
+        "enable backend sampling (experimental) (default: enabled)",
         [](common_params & params) {
             params.sampling.backend_sampling = true;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
+    add_opt(common_arg(
+        {"--no-backend-sampling"},
+        "disable backend sampling",
+        [](common_params & params) {
+            params.sampling.backend_sampling = false;
+        }
+    ).set_sampling());
     add_opt(common_arg(
         {"--pooling"}, "{none,mean,cls,last,rank}",
         "pooling type for embeddings, use model default if unspecified",

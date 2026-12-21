@@ -3420,6 +3420,26 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     {
         uint32_t enabled_configs = common_get_enabled_speculative_configs(params.types);
 
+        static const bool opt_auto_ngram = []() {
+            const char * g = std::getenv("NV_OPT");
+            if (g != nullptr && std::strcmp(g, "0") == 0) {
+                return false;
+            }
+            const char * e = std::getenv("NV_OPT_AUTO_NGRAM");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+        constexpr uint32_t ngram_mask =
+                (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) |
+                (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)  |
+                (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)|
+                (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD)    |
+                (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        if (opt_auto_ngram && params.draft.ctx_dft != nullptr &&
+                (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) &&
+                (enabled_configs & ngram_mask) == 0) {
+            enabled_configs |= (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+        }
+
         // the DFlash family types share the draft context, so one run uses at most one of them
         const uint32_t dflash_configs = enabled_configs & (
                 (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |

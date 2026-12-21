@@ -78,6 +78,7 @@ struct llama_model_loader {
     size_t   n_bytes    = 0;
 
     bool use_mmap = false;
+    size_t uva_promoted_bytes = 0;
     bool use_direct_io = false;
     bool check_tensors;
     bool no_alloc;

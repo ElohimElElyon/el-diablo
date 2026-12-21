@@ -2057,8 +2057,13 @@ static void * ggml_cuda_host_malloc(size_t size) {
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
-        GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
+        if (size >= 64ull * 1024 * 1024) {
+            GGML_LOG_WARN("%s: failed to allocate %.2f MiB of pinned memory: %s (falling back to CPU)\n", __func__,
+                          size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        } else {
+            GGML_LOG_DEBUG("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        }
         return nullptr;
     }
 

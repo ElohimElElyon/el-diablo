@@ -13,6 +13,8 @@
 #include <cstring>
 #include <future>
 #include <regex>
+#include <cstdio>
+#include <cstdlib>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -1153,6 +1155,9 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     // create a temporary dummy buffer for the weight so that supports_op can check the buffer type
     GGML_ASSERT(w->buffer == nullptr);
     w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
+    if (w->buffer != nullptr) {
+        ggml_backend_buffer_set_usage(w->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
     bool op_supported = ggml_backend_dev_supports_op(dev, op_tensor);
     ggml_backend_buffer_free(w->buffer);
     w->buffer = nullptr;
@@ -1210,11 +1215,52 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+static bool nv_opt_uva_get_rows() {
+    static const bool v = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_UVA_GET_ROWS");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return v;
+}
+
+static size_t llama_mem_available_bytes() {
+    FILE * f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        return 0;
+    }
+    char line[256];
+    size_t avail_kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %zu kB", &avail_kb) == 1) {
+            break;
+        }
+    }
+    std::fclose(f);
+    return avail_kb * 1024;
+}
+
+static bool buft_list_has_dev_host(const buft_list_t * buft_list) {
+    if (!buft_list) {
+        return false;
+    }
+    for (const auto & cur : *buft_list) {
+        if (cur.first != nullptr && cur.second == ggml_backend_dev_host_buffer_type(cur.first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool can_uva_promote = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         const ctx_key key { buft, is_lazy };
@@ -1404,7 +1450,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
                         buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
+                        if (use_mmap && !can_uva_promote) {
                             static std::once_flag once;
                             std::call_once(once, [] {
                                 LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
@@ -1430,14 +1476,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // avoid using a host buffer when using mmap, unless auto-UVA keeps a GET_ROWS embedding table pinned
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) && !can_uva_promote) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
+        } else if (can_uva_promote && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+            uva_promoted_bytes += ggml_nbytes(t_meta);
+            LLAMA_LOG_INFO("%s: auto-UVA enabled for %s (%.2f MiB, %s)\n",
+                __func__, tn.str().c_str(), ggml_nbytes(t_meta) / (double) MiB, ggml_backend_buft_name(buft));
         }
 
         if (buft != buft_list->front().second) {
@@ -1507,9 +1557,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return NULL;
     }
 
+    const bool is_uva_tensor = nv_opt_uva_get_rows() &&
+        (tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD ||
+         (tn.tensor == LLM_TENSOR_TOKEN_EMBD && !(flags & TENSOR_DUPLICATED)));
+    if (is_uva_tensor && buft_list_has_dev_host(buft_list_cpu)) {
+        const size_t avail = llama_mem_available_bytes();
+        const size_t need  = ggml_nbytes(cur) + uva_promoted_bytes + 4 * GiB;
+        can_uva_promote = avail >= need;
+    }
+
     if (flags & TENSOR_READ_LAZY) {
         // the decision must not depend on the load mode, or the memory-fit pass (no_alloc, no mmap)
-        is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        if (!(can_uva_promote && lazy.mode != LLAMA_LAZY_MODE_ON)) {
+            is_lazy = lazy.add(tn.str(), cur, no_alloc ? nullptr : &require_weight(tn.str().c_str()));
+        }
     }
 
     ggml_tensor t_meta = *cur;
@@ -1889,7 +1950,10 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        const bool from_mapping = use_mmap || lazy.has(cur);
+        const ggml_backend_buffer_type_t cur_buft = cur->buffer ? ggml_backend_buffer_get_type(cur->buffer) : nullptr;
+        const ggml_backend_dev_t cur_dev = cur_buft ? ggml_backend_buft_get_device(cur_buft) : nullptr;
+        const bool is_dev_host_buf = cur_dev && cur_buft == ggml_backend_dev_host_buffer_type(cur_dev);
+        const bool from_mapping = (use_mmap && !is_dev_host_buf) || lazy.has(cur);
 
         if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
