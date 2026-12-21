@@ -983,6 +983,29 @@
     - Pure `tg64` (`p=0 -n 64`, `150W`, no `state_read` invalidation): `d=131072` `K=0 72.43` vs `K=1 F16 72.69 (+0.36%)`; `d=196608` `K=0 69.65` vs `K=1 F16 69.82 (+0.24%)` vs `K=1 FP8 69.44 (-0.30%)`.
     - Note on `llama-bench -p 2048 -n 64`: `pp2048` `d=0..196k`: `K=0 1770/1423/1247/1109` vs `K=1 F16 1821/1446/1261/1114` vs `K=1 FP8 1777/1425/1251/1114`; `tg64` after `pp2048` dipped `68.5 -> 64.2` because `llama-bench`'s `state_seq_set_data` calls `mem_idx_stale_set(seq_id, 0)`, forcing a one-shot re-pool of all `49,152` pools from `CUDA_Host` raw keys on token 0 (`~500 MiB` PCIe read). Note also `nsys` hangs inside `CUPTI` on `COMPACT=1 d=131k` (non-`nsys` runs finish cleanly).
 
+- **Tensor-Split Shared Experts (`0` Extra ARs) + Hybrid `q8_0` `DSV4_HC` Kernels + `split_fa` `draft-mtp` Fix (`106_92c7270`, code `2cb75cebe` + `92c7270f7`, 2026-12-21, KEPT)**:
+  - **Changes (`3 files, +351/-52`)**:
+    1. `ggml/src/ggml-backend-meta.cpp` (`2cb75cebe`): clamped `split_fa` `alloc_size` with `std::max(alloc_size, ggml_nbytes(tensor))`. Fixes `ggml-alloc.c:605: GGML_ASSERT(parent_size >= node_size)` introduced by `560c3a7ba` under `Qwen4 draft-mtp` (bisected: `103_6e83e79` PASS `90.5 t/s`, `104_3fbad0d` PASS `84.1 t/s`, `105_560c3a7` FAIL even with `NV_OPT_COMPACT_KPOOL=0`). Keeps `768k` compute scratch identical (`1292.27 MiB`).
+    2. `src/llama-model.cpp` (`92c7270f7`): added `LLM_ARCH_QWEN4EXP || LLM_ARCH_QWEN35MOE` to the `pattern_ffn_{up,gate,down}_shexp_weight` TP split block. Existing `ggml-backend-meta.cpp` `get_i_delayed_branch` (`absorb_muls` + `skip_unrelated`) + `get_i_delayed` already merges `(moe_out) + (ffn_shexp * shared_gate)` into one AllReduce: `nsys` verified **`ar_p2p` identical (`2800 == 2800`, 0 extra ARs)**. Also halves `q8_0_pack_y_h2_sm60` launches (`2860 -> 1460`, `-1,400` kernels, `-2.31 ms` per `p4+n32` slice) and frees **`-63.3 MiB/GPU`** (`11673 -> 11609.68 MiB` model buffer, **`625 MiB` free** at `-c 786432 -ub 1024`).
+    3. `ggml/src/ggml-cuda/nv130-norm-fp4.cu` (`92c7270f7`):
+       - `q8_0_hc_down_scale_silu_packed_sm60`: kept `128t` (4 warps/CTA) for `BN == 1`; switched `BN >= 2` to 1-warp/row (`32t`, `4 super4/warp`, zero SMEM, zero `__syncthreads()`, `yds.y * 2.0f` for 2 lanes/block).
+       - `q8_0_hc_up_pre_hfma2_u4_sm60`: added 16-lane/row variant (`8 lanes/super4` = exact 128B coalesced `qs` per quarter-warp, `REG:38..56`, `STACK:0`, `LOCAL:0`) for `(WQ8 || WH2) && BN >= 2` and `(!WQ8 && !WH2) && BN >= 3`.
+  - **Dead-ends rejected via `mb_hc_roofline`/`mb_hc_shootout`/`nsys`**:
+    - `hc_down` persistent exact-wave (`g56`/`g112`) and `2r_256t`: slower than `1r_32t` in ring buffer (`24-slot 54.3 MB >> 4 MB L2`; `roofline pure_read_bw 2.26 MB = 6.64 us / 340.6 GB/s`, `hc_down_memonly = 7.16 us`).
+    - `hc_down` `32t` 1-warp/row at `BN == 1`: beat `128t` in standalone ring buffer (`8.55 vs 9.62 us`), but regressed slightly in real `nsys` `BN=1` decode (`med=9.54 mean=9.62` vs `128t` `med=9.31 mean=9.43`), so reverted `BN == 1` to `128t` while keeping `32t` for `BN >= 2` (`BN=4` `nsys` `16.80 -> 16.07 us`, `-4.3%`).
+    - `hc_up` `1wpr` (`32 lanes/row`), `IH_PAR=2/4`: slower than `u4` `16 lanes/row` (`BN=3 Q8: 15.75 base -> 12.73 u4 -> 20.54 1wpr`).
+    - `hc_up` `u4` at `BN=1,2 !Q8`: slightly slower than `8 lanes/row` (`7.71 vs 8.24 us` at `BN=1`).
+    - `Part A` alone (`src/llama-model.cpp` only) gave `Qwen4`: `pp4 225.94->227.84 (+0.84%)`, `pp512 1594.93->1625.14 (+1.89%)`, `pp2048 1514.13->1542.21 (+1.85%)`, `tg64 84.66->85.53 (+1.03%)`.
+  - **Verification (`2x P100 150.00 W -sm tensor -fa 1 -ctk/-ctv nvfp4`, `bins/105_560c3a7` vs `bins/106_92c7270`)**:
+    - `cuobjdump` `STACK:0 LOCAL:0` across `sm_60/61/75` (`hc_down_packed` `sm_60` `REG:64/72/96/70`, `SHARED:0` for `BN>=2`; `hc_up_u4` `sm_60` `REG:38..56`).
+    - Greedy `--temp 0` (`def fib(n):`) identical on `Qwen4` raw and `Flash-Next` raw.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`r=3`): `pp4` `226.88 -> 233.72` (**`+3.02%`**), `pp512` `1594.43 -> 1626.17` (**`+1.99%`**), `pp2048` `1514.88 -> 1542.23` (**`+1.81%`**), `tg64` `84.47 -> 85.32` (**`+1.01%`**).
+    - `Flash-Next Q4_K_M` `llama-bench` ABBA (`r=2`): `pp4` `124.03 -> 126.96` (**`+2.36%`**), `pp512` `875.61 -> 885.19` (**`+1.09%`**), `pp2048` `843.88 -> 853.22` (**`+1.11%`**), `tg64` `50.74 -> 51.80` (**`+2.09%`**).
+    - `Qwen4` `draft-mtp n=2` coding (`n=256`, `--temp 0 --seed 42 --backend-sampling`, default `COMPACT_KPOOL=1`, vs `104_3fbad0d`): matched `mean len 2.42 vs 2.41` (`149` accepted): **`117.34 -> 124.13 t/s` (`+5.79%`, `8.52 -> 8.06 ms/tok`)** (`NEW_B1`: `123.82 t/s`, `mean len 2.45`).
+    - `nsys` (`p=4 -n 32`, `NV_OPT_COMPACT_KPOOL=0`, dev0): `ar_p2p 2800 == 2800`, `q8_0_hc_up_pre_hfma2_u4_sm60` `17.28 -> 15.33 us (-11.3% at BN=4)`, `q8_0_gemm_hfma2_small_n_sm60` `73.39 -> 70.56 ms`, `q8_0_pack_y_h2_sm60` `2860 -> 1460` (`6.38 -> 4.07 ms`), total dev0 GPU time `402.68 -> 399.66 ms` (`52,835 -> 51,435` kernels).
+    - `768k` (`-c 786432 -b 1024 -ub 1024`, F16 pooled): **PASS** (`Meta() = 15581 = 11609.68 + 2679 + 1292.27 MiB`, **`625 MiB` free**, `92.0 t/s` prompt / `59.2 t/s` 8-tok gen).
+    - Note: `test-backend-ops -o DSV4_HC` reports `no test case matches the filters`; `draft-mtp` + `split_fa` regression fixed cleanly in `2cb75cebe`.
+
 
 
 
