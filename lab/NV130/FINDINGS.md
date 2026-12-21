@@ -1104,6 +1104,13 @@
     - `Qwen4 PPL b=3` (`--no-backend-sampling`): `7.4146 -> 7.4052 (+/- 0.587)`.
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `pp3` `206.22 -> 206.85 (+0.31%, peak 207.39)`, `pp4` `247.13 -> 247.06`, `pp2` `152.97 -> 152.87`, `pp1` `88.66 -> 88.36`, `tg128` `91.82 -> 91.70`.
 
+- **Task 11: `half2 Q` + `chunk16` `HFMA2` in `lightning_indexer_kernel_tile` (`115_50bc9e2`, code `50bc9e280`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +48/-0`, `ggml/src/ggml-cuda/lightning-indexer.cu`)**: staged `q_shared` as `half2` instead of `float2` on `NV130` (`SMEM` `33,280 -> 24,960 B`, enabling 2 CTAs/SM) and accumulated dot products via `chunk16` `half2` `__hfma2` flushed to `float` every 32 elements (`REG:48 STACK:0 LOCAL:0`).
+  - **Verification (`2x P100 150.00 W -sm tensor -ctk/-ctv nvfp4`, `sm_60`, `bins/114_67116be` vs `bins/115_50bc9e2`)**:
+    - `test-backend-ops -o LIGHTNING_INDEXER`: **`264/264 PASS`** (note: pure full-length `half2` failed 3/264 tolerance checks; `chunk16` passed all 264).
+    - `nsys` `Qwen4 d=65536 pp2048` (`t11_d65k_old.sqlite` vs `t11_d65k_new.sqlite`): `lightning_indexer_kernel_tile` **`2676.56 -> 1567.05 ms` (`-1109.51 ms`, `1239.15 -> 725.49 us`, `-41.5%`)**, `dev0` `38207.62 -> 37516.63 ms`. Note: neighbors drifted slightly (`maxwell_hgemm_256x128_tn +147 ms`), likely thermal/power after sustained prefill.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 32`): **`pp2048 @ d65536` `1464.24 -> 1532.87 t/s (+4.69%, +68.6 t/s)`**, `tg32 @ d65536` flat (`70.01 -> 70.01 t/s`).
+
 
 
 

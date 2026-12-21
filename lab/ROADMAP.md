@@ -109,6 +109,7 @@
 - `[Done]` `112_322bcb5` `NV130` `q8_0 N=3 M=128..1023 !HAS_GATE` `1-warp RPW=1` (`g=32 b=128 -> g=256 b=32`, `REG:62 STACK:0`; `1 file, +6/-1`): `MUL_MAT q8_0 127/127`; `nsys` **`7.48->5.62 us (-24.9%)`**, 0 neighbor regressions; `ABBA pp3 204.59->205.03 (+0.22%)`, `tg128 90.16->90.24` (reverted `r4_w2 M>=2048/4096` after `nsys` caught `M=2048 +11.6%` / neighbor `+1.26 us`)
 - `[Done]` `113_e5072b8` `NV130` `PROLOGUE=true` in `gated_delta_net_small_n_f2_sm60` (`g=(16,1,8) b=128 r=108 -> g=(16,1,32) b=64 r=56/64 float2`, `STACK:0`; `1 file, +42/-2`): `GDN 94/94`, `PPL b=3 7.41`; `nsys` `17.74->17.32 us (-2.4%)`; `ABBA tg128` **`90.43->91.76 (+1.47%, peak 91.82)`**, `pp1` **`87.35->88.15 (+0.92%)`**
 - `[Done]` `114_67116be` `NV130` single-load `k_reg/q_reg` RMSNorm in `GDN PROLOGUE` (`REG:60/64 STACK:0`; `1 file, +11/-4`): `nsys` `17.32->16.74 us (-3.3%, -5.6% cum.)`, `PPL b=3 7.41->7.41`, `ABBA pp3 206.22->206.85 (+0.31%, peak 207.39)`, `tg128 91.82->91.70`
+- `[Done]` `115_50bc9e2` `NV130` `half2 Q` + `chunk16` `HFMA2` in `lightning_indexer_kernel_tile` (`SMEM 33.2KB->25.0KB`, `REG:48 STACK:0`; `1 file, +48`): `LIGHTNING_INDEXER 264/264`; `nsys d65k` **`2676.56->1567.05 ms (-41.5%)`**; `ABBA pp2048@d65536` **`1464.24->1532.87 (+4.69%)`**, `tg32 70.01->70.01`
 
 ## Queue
 - `NV130`: Unified `SHFL_X` (`N=1..4`) + `32x8` (`N=5..8`) with `grid_x * split_k >= 112` rule for `F8_E4M3 N=1/4`, `Q4_K/NVFP4 N=8`, `IQ* N=1..8` (replace upstream `mul_mat_vec_q` `dp4a` fallback)
