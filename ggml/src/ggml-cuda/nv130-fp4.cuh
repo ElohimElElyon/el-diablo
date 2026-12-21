@@ -38,6 +38,7 @@ static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
     if (N > 1024) {
         if (M < 2048) return CUBLAS_GEMM_ALGO5;
         if (M >= 16384) return CUBLAS_GEMM_ALGO6;
+        if (M <= 4608) return CUBLAS_GEMM_ALGO6;
         return CUBLAS_GEMM_ALGO3;
     }
     if (N > 512) {

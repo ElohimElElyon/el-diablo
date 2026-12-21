@@ -2716,7 +2716,7 @@ bool ggml_cuda_mul_mat_fp4(
         // Adaptive balanced M_chunk: with explicit sm_60 ALGO2/3/6, M=5120 hits 16.0 TF and
         // M=6144 hits 14.8 TF in a single chunk (96 MiB budget for N<=1024, 128 MiB for N>1024).
         const size_t bytes_per_m = ((size_t) K + (size_t) (has_gate ? 2 : 1) * nc_max) * sizeof(half);
-        const size_t chunk_budget = (nc_max <= 1024) ? (96ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
+        const size_t chunk_budget = (nc_max <= 1024) ? (96ULL * 1024 * 1024) : (160ULL * 1024 * 1024);
         int max_m_raw = std::max<int>(128, (int) (chunk_budget / std::max<size_t>(1, bytes_per_m)));
         const int max_m = std::max<int>(128, max_m_raw & ~127);
         const int n_mchunks = (M + max_m - 1) / max_m;
