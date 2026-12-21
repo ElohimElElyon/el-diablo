@@ -1111,6 +1111,16 @@
     - `nsys` `Qwen4 d=65536 pp2048` (`t11_d65k_old.sqlite` vs `t11_d65k_new.sqlite`): `lightning_indexer_kernel_tile` **`2676.56 -> 1567.05 ms` (`-1109.51 ms`, `1239.15 -> 725.49 us`, `-41.5%`)**, `dev0` `38207.62 -> 37516.63 ms`. Note: neighbors drifted slightly (`maxwell_hgemm_256x128_tn +147 ms`), likely thermal/power after sustained prefill.
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 32`): **`pp2048 @ d65536` `1464.24 -> 1532.87 t/s (+4.69%, +68.6 t/s)`**, `tg32 @ d65536` flat (`70.01 -> 70.01 t/s`).
 
+- **Task 12: `Reg-Q` `lightning_indexer_kernel_tile` & Parallel-Scan `top_k_radix_select` (`116_7cb8620`, code `8f7efcf06` + `7cb86205f`, 2026-12-21, KEPT)**:
+  - **Changes**:
+    1. `ggml/src/ggml-cuda/top-k.cu` (`8f7efcf06` + `7cb86205f`): replaced `tid==0` serial 256-bin loop in `top_k_radix_select<256,8>` with warp/block `__shfl_up_sync` scan + `__ldg` reads (`REG:72 -> 32`, `SMEM:1024 -> 32 B`, `STACK:0 LOCAL:0`). Reverted `float4` path in `top_k_radix_histogram` after `nsys` caught `+1.9%` regression (`373.42 -> 380.41 ms`).
+    2. `ggml/src/ggml-cuda/lightning-indexer.cu` (`7cb86205f`): eliminated `q_shared` on `NV130` (`KEY_LANES==32, N_EMBD==128, HEADS_PER_PASS==N_HEAD`) by preloading `half2 Q` into registers and broadcasting via `__shfl_sync`, dropping `SMEM` `24,960 -> 16,768 B` (`3` CTAs/SM, `REG:40 STACK:0 LOCAL:0`).
+  - **Verification (`2x P100 150.00 W -sm tensor -ctk/-ctv nvfp4`, `sm_60`, `bins/115_50bc9e2` vs `bins/116_7cb8620`)**:
+    - `test-backend-ops`: `LIGHTNING_INDEXER` **`264/264 PASS`**, `TOP_K` **`534/534 PASS`**.
+    - `nsys` `Qwen4 d=65536 pp2048` (`t13_d65k_new.sqlite` vs `t11_d65k_new.sqlite`): `lightning_indexer_kernel_tile` **`1567.05 -> 1263.17 ms` (`-303.88 ms`, `725.49 -> 584.80 us`, `-19.4%`; cumulative from `114`: `2676.56 -> 1263.17 ms, -52.8%`)**; `top_k_radix_select` **`211.63 -> 140.53 ms` (`-71.10 ms`, `24.49 -> 16.26 us`, `-33.6%`)**; `histogram` flat (`373.42 -> 373.48 ms`).
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 32`): **`pp2048 @ d65536` `1530.46 -> 1540.28 t/s (+0.64%, peak 1545.67; cumulative from `114`: `1464.24 -> 1540.28 t/s, +5.19%, +76.0 t/s`)`**, `tg32 @ d65536` flat (`69.94 -> 69.79 t/s`).
+  - **Dead-ends rejected (`mb_topk_t12.cu`, `mb_li_regq.cu`)**: `top_k_radix` `1cta_reg12` at `ncols=16k/32k` (`359.5/672.5 us` vs `231.4/431.0 us` 4-pass), `top_k_radix_histogram` `float4` (`373.42 -> 380.41 ms` in `nsys`), and streaming per-chunk `SHFL` Q (`1.506` vs `1.283 ms` preloaded).
+
 
 
 
