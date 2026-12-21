@@ -445,6 +445,9 @@ static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_t
             dst_local.src[1] = &k_local;
             dst_local.src[2] = &v_local;
             alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), &dst_local);
+            // Keep at least the full meta tensor byte size so ggml_gallocr_free_extra_space
+            // (parent_size >= node_size) cannot assert when a view/alias reuses this slot.
+            alloc_size = std::max(alloc_size, ggml_nbytes(tensor));
         } else {
             alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), tensor);
         }
