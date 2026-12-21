@@ -5356,7 +5356,7 @@ static __global__ void q8_0_pack_y_h2_sm60(
 
 // Lean small-N (BN=1..4) Q8_0 subnormal HFMA2 GEMM (+ optional fused GLU) on NV130.
 template <int BN, bool X_PADDED, bool HAS_GATE, int RPW_OVR = 0, int WARPS = 4>
-__launch_bounds__(WARPS * 32, (WARPS == 2) ? ((BN <= 2 && !HAS_GATE) ? 12 : 8) : ((BN <= 3 && !HAS_GATE) ? 6 : 4))
+__launch_bounds__(WARPS * 32, (WARPS == 1) ? 16 : ((WARPS == 2) ? ((BN <= 2 && !HAS_GATE) ? 12 : 8) : ((BN <= 3 && !HAS_GATE) ? 6 : 4)))
 static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -5782,6 +5782,11 @@ static bool q8_0_try_gemm_small_n_sm60(
         if (N == 2 && M >= 4096) {
             const int gx = (M + 7) / 8;
             q8_0_gemm_hfma2_small_n_sm60<2, true, false, 4, 2><<<gx, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            return true;
+        }
+        if (N == 3 && M >= 128 && M < 1024) {
+            q8_0_gemm_hfma2_small_n_sm60<3, true, false, 1, 1><<<M, 32, 0, stream>>>(
                 (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
             return true;
         }
