@@ -873,6 +873,27 @@
     - **`Qwen4 UD-Q4_K_XL`**: flat after cold `A1` (`A2 pp4=220.16` vs `B1=219.95, B2=219.51`).
     - Coding (`llama-cli -n 384`, `150W` cap): `none` `46.80 -> 46.90 (+0.21%, 21.30->21.24 ms/r)`, `mtp_n2` `67.05 -> 65.05` (`ver 29.93->29.98`, `ml 2.26->2.20`), `dflash2_n3` `71.55 -> 76.80` (`ver 34.12->34.32`, `ml 2.73->2.94`, greedy trajectory variance across `-sm tensor`).
 
+- **Zero-Flag Auto-UVA (`mmap`-Compatible), Auto-`ngram-simple` for MTP & Default `backend_sampling` (`bins/101_2f7c8cd`, 2026-12-21, KEPT)**:
+  - Root causes blocking zero-flag parity:
+    1. `lazy_read::add` (`src/llama-model-loader.cpp:1512`) forced `per_layer_token_embd.weight` (`>4 GiB`) into CPU lazy read; `src/llama-model-loader.cpp:1435` downgraded `CUDA_Host` back to `CPU` whenever `use_mmap == true`; and `weight_buft_supported` (`src/llama-model-loader.cpp:1157`) left the dummy weight buffer usage as `ANY` instead of `GGML_BACKEND_BUFFER_USAGE_WEIGHTS`, causing `ggml_backend_cuda_device_supports_op` to reject `CUDA_Host`.
+    2. `common_speculative_init` did not auto-prepend `ngram-simple` (`strong_only=true`) when only `--spec-type draft-mtp` was requested.
+    3. `backend_sampling` defaulted to `false` even though `2446f5e7f` made it lossless with `--reasoning-budget`.
+  - Fix (`src/llama-model-loader.{h,cpp}`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `common/speculative.cpp`, `common/arg.cpp`, `5 files, +113/-7 lines`):
+    - Auto-UVA (`NV_OPT_UVA_GET_ROWS` default ON): skip `lazy.add` (unless `-lzm on`) and skip `mmap` downgrade for `per_layer_token_embd` / non-duplicated `token_embd` when a device host buffer exists and `/proc/meminfo` `MemAvailable >= nbytes + promoted + 4 GiB`; mark dummy buffer in `weight_buft_supported` as `WEIGHTS`; read `CUDA_Host` tensors straight via `file->read_raw` (`from_mapping = false`); upgrade `ggml_cuda_host_malloc` failure log to `WARN` for `>=64 MiB`.
+    - Auto-`ngram-simple` (`NV_OPT_AUTO_NGRAM` default ON): prepend `COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE` (with existing `strong_only=true` gate) when `draft-mtp` is enabled without any `NGRAM_*` type.
+    - Auto-`backend_sampling` (`NV_OPT_AUTO_BS` default ON): enable `params.sampling.backend_sampling` in `common_params_parser_init` and add `--no-backend-sampling`.
+    - Dropped blind `n_ubatch=2048` auto-bump after live verification caught `Flash-Next` OOM (`757.04 MiB` compute buffer on 16 GiB P100s with `14713.67 MiB` weights/GPU).
+  - Verification (`build-exp`, `2x P100 150W -sm tensor`):
+    - `test-sampling OK`, `test-reasoning-budget 12/12 OK`, `test-backend-ops -o GET_ROWS 242/242 OK` (`3/3` backends), `cuobjdump ggml-cuda.cu.o` `STACK:0 LOCAL:0`.
+    - Zero-flag `llama-cli` (`-c 4096 --spec-type draft-mtp`, no `-lm/-lzm/-ot/--backend-sampling`): `Qwen4` (`CUDA_Host 11259.39 MiB`, load `26.4->8.1s`, `ngram-simple strong_match_gate=on`), `27B-QAD` (`CUDA_Host 2425.00 MiB`, `ngram-simple strong_match_gate=on`), `Flash-Next` (`rc=0`, `CUDA_Host 27788.02 MiB`, `n_ubatch=512`, `Prompt 6.9->75.4 t/s`, `Gen 1.1->46.8 t/s`, `ngram-simple` active).
+    - `llama-bench` (`150W`, `NV_OPT_UVA_GET_ROWS=0` vs `1`, `r=3`):
+      - `Qwen4` zero-flag (`b2048 ub2048`): `pp4 223.35->226.15 (+1.25%)`, **`pp512 1567.12->1592.27 (+1.60%)`**, **`pp2048 1826.70->1850.81 (+1.32%, manual UVA parity 1856.43)`**, `tg64 84.12->84.75 (+0.75%)`.
+      - `Qwen4` `-ot per_layer_token_embd=CPU`: `pp4 222.91->226.25 (+1.50%)`, **`pp512 1565.60->1592.58 (+1.72%)`**, **`pp2048 1821.08->1848.77 (+1.52%)`**, `tg64 84.24->84.50 (+0.31%)`.
+      - `Flash-Next` zero-flag (`b512 ub512`): `pp4 123.34->124.17 (+0.67%)`, **`pp512 769.63->876.80 (+13.92%)`**, **`pp2048 740.70->840.60 (+13.49%)`**, **`tg64 49.50->50.65 (+2.32%)`**.
+      - `Flash-Next` `-ot per_layer_token_embd=CPU`: **`pp4 130.32->133.42 (+2.38%)`**, **`pp512 804.71->873.61 (+8.56%)`**, **`pp2048 770.63->839.63 (+8.95%)`**, **`tg64 49.94->50.62 (+1.36%)`**.
+      - `27B-QAD` warmed ABBA (`r=5`): `pp4 128.98->128.43 (-0.43%)`, `pp512 421.49->421.58 (+0.02%)`, `pp2048 438.43->438.04 (-0.09%)`, `tg64 43.92->43.89 (-0.09%)` (flat, frees `2.37 GiB` VRAM).
+    - Zero-flag coding (`llama-cli -n 256 --temp 0 --reasoning-budget 0 --spec-type draft-mtp --spec-draft-n-max 2`, `AUTO_OFF` vs `AUTO_ON`, `150W`): `Qwen4` `Prompt 155.4->186.1`, `Gen 112.5->115.2 (+2.4%)`; `Flash-Next` `Prompt 127.8->142.7`, `Gen 73.4->76.1 (+3.7%)`.
+
 
 
 
