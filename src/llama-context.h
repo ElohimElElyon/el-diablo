@@ -463,13 +463,27 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give distinct verify/draft batch buckets distinct CUDA graph cache keys.
+    static constexpr int N_GRAPH_SLOTS = 4;
+    std::array<llm_graph_result_ptr, N_GRAPH_SLOTS> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
     ggml_backend_sched_ptr sched_no_out;
-    std::array<llm_graph_result *, 2> gf_res_prev_active = { nullptr, nullptr };
+    std::array<ggml_backend_sched_ptr, 2> sched_extra;
+    std::array<llm_graph_result *, N_GRAPH_SLOTS> gf_res_prev_active = {};
+    std::array<uint64_t, N_GRAPH_SLOTS> gf_res_prev_rebuild_at = {};
+    uint64_t gf_rebuild_counter = 0;
     int last_gf_sched_idx = -1;
+
+    ggml_backend_sched_t get_sched_slot(int idx) const {
+        if (idx == 0 && sched_no_out) {
+            return sched_no_out.get();
+        }
+        if (idx >= 2 && idx < N_GRAPH_SLOTS && sched_extra[idx - 2]) {
+            return sched_extra[idx - 2].get();
+        }
+        return sched.get();
+    }
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -2109,7 +2109,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return false;
             }
             const char * e = std::getenv("NV_OPT_MTP_FUSE_CATCHUP");
-            return e != nullptr && std::strcmp(e, "1") == 0;
+            return e == nullptr || std::strcmp(e, "0") != 0;
         }();
         opt_fuse_catchup = env_fuse_catchup && !is_mem_shared && !chain_heads && n_seq == 1;
         verify_toks.reserve((size_t) this->n_max + 2);
@@ -3531,6 +3531,35 @@ llama_context * common_speculative_init_result::context() {
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
     return std::make_unique<common_speculative_init_result>(params, model_tgt, ctx_tgt);
+}
+
+void common_speculative_apply_auto_ngram(common_params_speculative & spec) {
+    static const bool opt_auto_ngram = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_AUTO_NGRAM");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    static const uint16_t auto_ngram_m = []() {
+        const char * e = std::getenv("NV_OPT_AUTO_NGRAM_M");
+        return (uint16_t) (e ? std::max(1, std::min(48, std::atoi(e))) : 12);
+    }();
+    if (!opt_auto_ngram) {
+        return;
+    }
+    const uint32_t enabled = common_get_enabled_speculative_configs(spec.types);
+    constexpr uint32_t ngram_mask =
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)  |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)|
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD)    |
+            (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+    if ((enabled & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) && (enabled & ngram_mask) == 0) {
+        spec.types.insert(spec.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+        spec.ngram_simple.size_m = std::min<uint16_t>(spec.ngram_simple.size_m, auto_ngram_m);
+    }
 }
 
 common_speculative_output_limits common_speculative_get_output_limits(

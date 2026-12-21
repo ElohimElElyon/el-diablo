@@ -421,7 +421,7 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
+        bool has_draft = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE  ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
@@ -430,8 +430,14 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t n = has_draft ? (uint32_t) std::max(0, draft.n_max) : 0u;
+        bool has_ngram_simple = std::find(types.begin(), types.end(),
+                COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != types.end();
+        if (has_ngram_simple && has_draft) {
+            // Avoid D2H GDN state checkpoints on strong 12-gram bursts paired with draft-mtp.
+            n = std::max(n, (uint32_t) ngram_simple.size_m);
+        }
+        return n;
     }
 };
 

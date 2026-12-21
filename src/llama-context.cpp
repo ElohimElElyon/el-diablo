@@ -822,7 +822,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = { nullptr, nullptr };
+    gf_res_prev_active = {};
+    gf_res_prev_rebuild_at = {};
     last_gf_sched_idx  = -1;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -838,6 +839,9 @@ void llama_context::sched_reserve() {
         /*.op_offload =*/ cparams.op_offload,
     });
     sched_no_out.reset();
+    for (auto & se : sched_extra) {
+        se.reset();
+    }
     static const bool opt_verify_2bucket = []() {
         const char * g = std::getenv("NV_OPT");
         if (g != nullptr && std::strcmp(g, "0") == 0) {
@@ -847,11 +851,20 @@ void llama_context::sched_reserve() {
         return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (opt_verify_2bucket && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.ctx_other == nullptr)) {
-        sched_no_out.reset(ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-            max_nodes, cparams.pipeline_parallel, cparams.op_offload));
-        ggml_backend_sched_set_copy_callback(sched_no_out.get(), sched_copy_experts, this);
-        ggml_backend_sched_set_realloc_callback(sched_no_out.get(), sched_graph_realloc, this);
+        auto make_sched = [&]() {
+            ggml_backend_sched_ptr s(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+            ggml_backend_sched_set_copy_callback(s.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(s.get(), sched_graph_realloc, this);
+            return s;
+        };
+        sched_no_out = make_sched();
+        if (opt_verify_2bucket) {
+            for (auto & se : sched_extra) {
+                se = make_sched();
+            }
+        }
     }
 
     llama_memory_context_ptr mctx;
@@ -1137,7 +1150,8 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
-        gf_res_prev_active = { nullptr, nullptr };
+        gf_res_prev_active = {};
+        gf_res_prev_rebuild_at = {};
         last_gf_sched_idx  = -1;
 
         if (!mctx->apply()) {
@@ -1978,17 +1992,42 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return false;
         }
         const char * e = std::getenv("NV_OPT_MTP_FUSE_CATCHUP");
-        return e != nullptr && std::strcmp(e, "1") == 0;
+        return e == nullptr || std::strcmp(e, "0") != 0;
     }();
-    const bool use_mtp_2bucket = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && opt_verify_2bucket && opt_mtp_fuse && (sched_no_out != nullptr);
-    const int sched_idx = use_verify_2bucket
-        ? ((n_outputs > 0 && ubatch.n_tokens <= verify_small_n) ? 0 : 1)
-        : (use_mtp_2bucket
-            ? ((n_outputs == 0 || ubatch.n_tokens == 1) ? 0 : 1)
-            : ((n_outputs == 0 && sched_no_out) ? 0 : 1));
-    auto * res = use_verify_2bucket ? gf_res_prev[sched_idx].get() : get_gf_res_prev();
+    const bool use_mtp_4bucket = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && opt_verify_2bucket && opt_mtp_fuse && (sched_no_out != nullptr) && (sched_extra[0] != nullptr) && (sched_extra[1] != nullptr);
+    const bool use_tgt_4bucket = use_verify_2bucket && (sched_extra[0] != nullptr) && (sched_extra[1] != nullptr);
+    // Keep prefill / N>4 (incl. ngram burst verify) on slot 1 (main `sched`, already sized for n_ubatch).
+    int sched_idx = 1;
+    if (use_tgt_4bucket) {
+        if (n_outputs > 0 && ubatch.n_tokens <= verify_small_n) {
+            sched_idx = 0;
+        } else if (n_outputs > 0 && ubatch.n_tokens == 3) {
+            sched_idx = 2;
+        } else if (n_outputs > 0 && ubatch.n_tokens == 4) {
+            sched_idx = 3;
+        } else {
+            sched_idx = 1;
+        }
+    } else if (use_verify_2bucket) {
+        sched_idx = (n_outputs > 0 && ubatch.n_tokens <= verify_small_n) ? 0 : 1;
+    } else if (use_mtp_4bucket) {
+        if (ubatch.n_tokens <= 1) {
+            sched_idx = 0;
+        } else if (ubatch.n_tokens == 2) {
+            sched_idx = 1;
+        } else if (ubatch.n_tokens == 3) {
+            sched_idx = 2;
+        } else {
+            sched_idx = 3;
+        }
+    } else {
+        sched_idx = (n_outputs == 0 && sched_no_out) ? 0 : 1;
+    }
+    const bool use_bucket_res = use_verify_2bucket || use_mtp_4bucket;
+    auto * res = use_bucket_res ? gf_res_prev[sched_idx].get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
-    ggml_backend_sched_t active_sched = (sched_idx == 0) ? sched_no_out.get() : sched.get();
+    ggml_backend_sched_ptr & slot_sched_ref = (sched_idx == 0) ? sched_no_out : ((sched_idx >= 2) ? sched_extra[sched_idx - 2] : sched);
+    ggml_backend_sched_t active_sched = slot_sched_ref.get();
     const bool swap_sched = (active_sched != sched.get());
     struct sched_swap_guard {
         ggml_backend_sched_ptr & a;
@@ -2000,7 +2039,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ~sched_swap_guard() {
             if (active) std::swap(a, b);
         }
-    } swap_guard(sched, sched_no_out, swap_sched);
+    } swap_guard(sched, slot_sched_ref, swap_sched);
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2016,16 +2055,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }();
     const bool allow_xreuse = mtp_xreuse && sched_no_out != nullptr;
     const bool can_cross_reuse = (last_gf_sched_idx == sched_idx) || allow_xreuse || (ggml_backend_sched_get_n_splits(active_sched) == 1);
-    if (!graph_reuse_disable && gf_res_prev_active[sched_idx] == res && can_cross_reuse && res->can_reuse(gparams)) {
+    const bool stc_ring_live = (gf_rebuild_counter - gf_res_prev_rebuild_at[sched_idx]) < (uint64_t) N_GRAPH_SLOTS;
+    if (!graph_reuse_disable && gf_res_prev_active[sched_idx] == res && can_cross_reuse && stc_ring_live && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
     } else {
-        const bool both_live = allow_xreuse && gf_res_prev_active[0] != nullptr && gf_res_prev_active[1] != nullptr;
         gf_res_prev_active[sched_idx] = nullptr;
-        if (both_live) {
-            // Rebuilding one scheduler flips the 2-slot meta stc_compute ring; drop the peer slot so it safely rebuilds next.
-            gf_res_prev_active[sched_idx ^ 1] = nullptr;
+        if (!allow_xreuse) {
+            gf_res_prev_active = {};
         }
         res->reset();
 
@@ -2051,6 +2089,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active[sched_idx] = res;
+        gf_res_prev_rebuild_at[sched_idx] = ++gf_rebuild_counter;
     }
 
     // set the input data for the input tensors
@@ -2181,7 +2220,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
-    ggml_backend_sched_t last_sched = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+    ggml_backend_sched_t last_sched = get_sched_slot(last_gf_sched_idx);
 
     // extract logits
     if (logits.data && t_logits) {
@@ -2640,7 +2679,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        ggml_backend_sched_t last_sched = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+        ggml_backend_sched_t last_sched = get_sched_slot(last_gf_sched_idx);
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -3075,7 +3114,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         const size_t dst_offset = token_offset * row_floats;
         GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
 
-        ggml_backend_sched_t last_sched_l = (last_gf_sched_idx == 0 && sched_no_out) ? sched_no_out.get() : sched.get();
+        ggml_backend_sched_t last_sched_l = get_sched_slot(last_gf_sched_idx);
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(last_sched_l, t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
@@ -3282,7 +3321,8 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
-    gf_res_prev_active = { nullptr, nullptr };
+    gf_res_prev_active = {};
+    gf_res_prev_rebuild_at = {};
     last_gf_sched_idx  = -1;
 
     // store the n_outputs as it is, and restore it afterwards
@@ -4633,7 +4673,8 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = { nullptr, nullptr };
+            gf_res_prev_active = {};
+            gf_res_prev_rebuild_at = {};
             last_gf_sched_idx  = -1;
             res->reset();
 
