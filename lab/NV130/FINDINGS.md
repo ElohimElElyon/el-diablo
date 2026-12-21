@@ -894,6 +894,19 @@
       - `27B-QAD` warmed ABBA (`r=5`): `pp4 128.98->128.43 (-0.43%)`, `pp512 421.49->421.58 (+0.02%)`, `pp2048 438.43->438.04 (-0.09%)`, `tg64 43.92->43.89 (-0.09%)` (flat; moves `token_embd.weight` `2.37 GiB` from `CPU_Mapped` to `CUDA_Host` RAM, 0 VRAM change).
     - Zero-flag coding (`llama-cli -n 256 --temp 0 --reasoning-budget 0 --spec-type draft-mtp --spec-draft-n-max 2`, `AUTO_OFF` vs `AUTO_ON`, `150W`): `Qwen4` `Prompt 155.4->186.1`, `Gen 112.5->115.2 (+2.4%)`; `Flash-Next` `Prompt 127.8->142.7`, `Gen 73.4->76.1 (+3.7%)`.
 
+- **Auto-`ngram-simple` Output Clamp, `qwen35`/`qwen35moe` Masked `t_h_nextn` Fix & Opt-In Fused MTP Catch-Up (`bins/102_a6912b5`, 2026-12-21, FIXES KEPT / FUSE OPT-IN DEFAULT OFF)**:
+  - Two real bugs fixed (always ON):
+    1. Auto-prepended `ngram-simple` (`size_m=48`, from `bins/101_2f7c8cd`) caused `decode: backend sampling supports at most 3 outputs per sequence (seq_id 0 had 4)` (`Invalid input batch.`) on the first strong match (e.g. `Flash-Next` prose, `Qwen4` code) because `cparams.n_outputs_max_per_seq` was sized to `draft.n_max + 1` before auto-prepend. Fixed by keeping the full `size_m=48` strong-match gate and clamping `dp.result` to `draft.n_max` only when auto-prepended (`common/speculative.cpp`).
+    2. `src/models/qwen35.cpp:717` and `src/models/qwen35moe.cpp:696` assigned `res->t_h_nextn = cur` before `ggml_get_rows(ctx0, cur, inp_out_ids)`, causing `GGML_ASSERT(ggml_are_same_layout(src, dst))` whenever `ctx_dft` ran `n_tokens > 1, n_outputs == 1` with `embeddings_nextn_masked=true` (`qwen4exp.cpp:673` already had the fix). Fixed both to match `qwen4exp.cpp`.
+  - Opt-in `NV_OPT_MTP_FUSE_CATCHUP=1` (default **OFF**): skips redundant `MTP::process()` catch-up decode on single-seq pure-KV MTP rounds and folds accepted tokens `1..n_acc` + `id_last` into `draft()` step `0` (with `flush_pending()` for `ngram-simple` preemption, `h_out_row=0` for masked `dev_rows`, and `ctx_dft` 2-bucket `sched_no_out` routing for `N=1` vs `N>1`).
+  - `nsys` `27B-QAD` (`-n 128`, `150W`, `FUSE=0` vs `1`): **`143,106 -> 139,246` launches (`-3,860`)**, **`4303.00 -> 4228.37 ms` GPU kernel time (`-74.63 ms, -1.73%`)**, **`24,496 -> 23,960` AllReduces (`-536`)**, but `0.5-5 ms` host gaps rose **`151 -> 163`** (`+12` rebuilds from 2-slot `Meta stc_compute[2]`).
+  - Clean ANSI-stripped paired ABBA (`llama-cli -n 384 --temp 0 --reasoning-budget 0`, `150W`, `24/24` runs `0` errors, `ms/r = ml / tg * 1000`, `±0.1%` repeatability, with `ctx_dft` 2-bucket cache):
+    - **`Flash-Next Q4_K_M`**: prose `31.23 -> 30.86 ms/r` (**`-1.20%`**, `dft 3.77->3.68`), code `32.08 -> 31.71 ms/r` (**`-1.15%`**, `dft 3.76->3.81`).
+    - **`Qwen4 UD-Q4_K_XL`**: prose `20.26 -> 20.30 ms/r` (`+0.17%`, `dft 2.92->2.98`), code `20.04 -> 20.21 ms/r` (`+0.86%`, `dft 2.93->3.13`).
+    - **`Qwen3.8-27B NVFP4-QAD`**: prose `37.87 -> 38.22 ms/r` (`+0.92%`, `dft 5.69->6.02`), code `38.22 -> 38.56 ms/r` (`+0.87%`, `dft 5.68->6.11`).
+  - Gate verdict: left `NV_OPT_MTP_FUSE_CATCHUP` opt-in (`default OFF`) because `2-slot` `Meta stc_compute[2]` thrashing when `n_accepted` varies across `0..n_max` turns `-74.6 ms` GPU savings into `+0.86..+0.92%` wall-clock regression on `Qwen4 code` / `27B-QAD` (unblocks once a 4-slot graph cache or whole-pass CUDA Graph lands).
+  - Verified default-env repro of `Flash-Next` prose (`Invalid input batch.`): **PASS** (`rc=0`, `63.8 t/s`).
+
 
 
 
