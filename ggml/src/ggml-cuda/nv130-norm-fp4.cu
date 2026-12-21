@@ -3335,37 +3335,38 @@ static __global__ void q8_0_hc_up_pre_hfma2_sm60(
     }
 
     if constexpr (WRITE_H2) {
-        if (tid < BN * 32) {
-            const int t      = tid >> 5;
-            const int l      = tid & 31;
+        if (tid < BN * ROWS_PER_CTA) {
+            const int t      = tid / ROWS_PER_CTA;
+            const int l      = tid - t * ROWS_PER_CTA;
             const int half16 = l >> 4;
             const int l16    = l & 15;
             const float v    = s_mixed[t][l];
+            const unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
 
             float amax = fabsf(v);
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 8));
 
             float ysum = v;
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 1);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 2);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 4);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 8);
+            ysum += __shfl_xor_sync(hmask, ysum, 1);
+            ysum += __shfl_xor_sync(hmask, ysum, 2);
+            ysum += __shfl_xor_sync(hmask, ysum, 4);
+            ysum += __shfl_xor_sync(hmask, ysum, 8);
 
             const float inv_y = (amax > 0.0f) ? (2048.0f / amax) : 0.0f;
             const float vs    = v * inv_y;
-            const float vs_p2 = __shfl_down_sync(0xffffffffu, vs, 2);
-            const int64_t b32_g = int64_t(t) * (n_embd >> 5) + blockIdx.x;
-            const int64_t out_h2_base = b32_g * 16 + half16 * 8 + (l16 >> 2) * 2;
+            const float vs_p2 = __shfl_down_sync(hmask, vs, 2);
+            const int64_t b16_g = int64_t(t) * (n_embd >> 4) + int64_t(blockIdx.x) * (ROWS_PER_CTA >> 4) + half16;
+            const int64_t out_h2_base = b16_g * 8 + (l16 >> 2) * 2;
             if ((l16 & 3) == 0) {
                 yh_out[out_h2_base + 0] = __float22half2_rn(make_float2(vs, vs_p2));
             } else if ((l16 & 3) == 1) {
                 yh_out[out_h2_base + 1] = __float22half2_rn(make_float2(vs, vs_p2));
             }
             if (l16 == 0) {
-                yds_out[b32_g * 2 + half16] = make_float2(amax * 2048.0f, -128.0f * ysum);
+                yds_out[b16_g] = make_float2(amax * 2048.0f, -128.0f * ysum);
             }
         }
     }
@@ -3435,7 +3436,7 @@ static __global__ void q8_0_hc_up_pre_hfma2_sm60(
 // 16 lanes/row variant (8 lanes/super4 = exact 128B coalesced qs per quarter-warp)
 // for BN>=2 (Q8/H2) and BN>=3 (!Q8&&!H2), cutting register pressure and latency.
 template <int BN, bool WRITE_Q8, bool WRITE_FP4, bool WRITE_H2 = false>
-__launch_bounds__(((WRITE_Q8 || WRITE_H2) ? 32 : (WRITE_FP4 ? 16 : 8)) * 16, (WRITE_Q8 || WRITE_H2) ? 2 : (WRITE_FP4 ? 4 : 8))
+__launch_bounds__((WRITE_Q8 ? 32 : ((WRITE_H2 || WRITE_FP4) ? 16 : 8)) * 16, WRITE_Q8 ? 2 : ((WRITE_H2 || WRITE_FP4) ? 4 : 8))
 static __global__ void q8_0_hc_up_pre_hfma2_u4_sm60(
         const super_q8_0_x4 * __restrict__ W,
         const float         * __restrict__ lo_f32,
@@ -3449,7 +3450,7 @@ static __global__ void q8_0_hc_up_pre_hfma2_u4_sm60(
         const int                          n_embd,
         const float                        scale) {
 #if NV130
-    constexpr int ROWS_PER_CTA = (WRITE_Q8 || WRITE_H2) ? 32 : (WRITE_FP4 ? 16 : 8);
+    constexpr int ROWS_PER_CTA = WRITE_Q8 ? 32 : ((WRITE_H2 || WRITE_FP4) ? 16 : 8);
     constexpr int NTHREADS     = ROWS_PER_CTA * 16;
 
     const int tid      = threadIdx.x;
@@ -3556,37 +3557,38 @@ static __global__ void q8_0_hc_up_pre_hfma2_u4_sm60(
     }
 
     if constexpr (WRITE_H2) {
-        if (tid < BN * 32) {
-            const int t      = tid >> 5;
-            const int l      = tid & 31;
+        if (tid < BN * ROWS_PER_CTA) {
+            const int t      = tid / ROWS_PER_CTA;
+            const int l      = tid - t * ROWS_PER_CTA;
             const int half16 = l >> 4;
             const int l16    = l & 15;
             const float v    = s_mixed[t][l];
+            const unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
 
             float amax = fabsf(v);
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(hmask, amax, 8));
 
             float ysum = v;
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 1);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 2);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 4);
-            ysum += __shfl_xor_sync(0xffffffffu, ysum, 8);
+            ysum += __shfl_xor_sync(hmask, ysum, 1);
+            ysum += __shfl_xor_sync(hmask, ysum, 2);
+            ysum += __shfl_xor_sync(hmask, ysum, 4);
+            ysum += __shfl_xor_sync(hmask, ysum, 8);
 
             const float inv_y = (amax > 0.0f) ? (2048.0f / amax) : 0.0f;
             const float vs    = v * inv_y;
-            const float vs_p2 = __shfl_down_sync(0xffffffffu, vs, 2);
-            const int64_t b32_g = int64_t(t) * (n_embd >> 5) + blockIdx.x;
-            const int64_t out_h2_base = b32_g * 16 + half16 * 8 + (l16 >> 2) * 2;
+            const float vs_p2 = __shfl_down_sync(hmask, vs, 2);
+            const int64_t b16_g = int64_t(t) * (n_embd >> 4) + int64_t(blockIdx.x) * (ROWS_PER_CTA >> 4) + half16;
+            const int64_t out_h2_base = b16_g * 8 + (l16 >> 2) * 2;
             if ((l16 & 3) == 0) {
                 yh_out[out_h2_base + 0] = __float22half2_rn(make_float2(vs, vs_p2));
             } else if ((l16 & 3) == 1) {
                 yh_out[out_h2_base + 1] = __float22half2_rn(make_float2(vs, vs_p2));
             }
             if (l16 == 0) {
-                yds_out[b32_g * 2 + half16] = make_float2(amax * 2048.0f, -128.0f * ysum);
+                yds_out[b16_g] = make_float2(amax * 2048.0f, -128.0f * ysum);
             }
         }
     }
@@ -4392,6 +4394,7 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
     const ggml_tensor * ypack_consumer = nullptr;
     ggml_backend_cuda_context::y_pack_fmt ypack_fmt = ggml_backend_cuda_context::Y_PACK_FMT_NONE;
     bool need_fp4_pack = false;
+    bool consumer_needs_q8 = false;
     const int64_t total_elems = n_embd * nt;
     const size_t nbytes_q8_1 = (size_t) total_elems * sizeof(block_q8_1) / QK8_1;
     const bool can_q8  = nv_opt_q() && ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
@@ -4471,8 +4474,16 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
                         if (can_q8 && consumer_src1 == nullptr && !sm60_bypasses_q8 && batch <= nv_thresh::q_mmvq_max_batch) {
                             consumer_src1 = s1;
                         }
+                        if (can_q8 && !sm60_bypasses_q8 && batch <= nv_thresh::q_mmvq_max_batch) {
+                            const bool q8_h2_small_ok = is_q8 && nv_is_130(cc) && nv_opt_q() &&
+                                wt == GGML_TYPE_Q8_0 && cand->op == GGML_OP_MUL_MAT &&
+                                batch <= 4 && s1->ne[2] == 1 && s1->ne[3] == 1 && (s1->ne[0] % 32) == 0;
+                            if (!q8_h2_small_ok) {
+                                consumer_needs_q8 = true;
+                            }
+                        }
                     }
-                    if ((!can_q8 || consumer_src1 != nullptr) &&
+                    if ((!can_q8 || consumer_needs_q8) &&
                             (!(can_y16 || can_h2) || ypack_consumer != nullptr) &&
                             (!can_fp4 || need_fp4_pack)) {
                         break;
@@ -4492,6 +4503,10 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
 
     // Prefer direct y16 for f16_hc_up_pre_hfma2_sm60 when both are present (avoids dual write).
     if (is_f16 && ypack_fmt == ggml_backend_cuda_context::Y_PACK_FMT_Y16) {
+        consumer_src1 = nullptr;
+    }
+    // Small-M Q8_0 MUL_MAT (e.g. GDN ssm_beta_alpha_cat) reuses cached Q8_0_H2 directly on NV130.
+    if (is_q8 && ypack_fmt == ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2 && !consumer_needs_q8) {
         consumer_src1 = nullptr;
     }
 
@@ -4572,8 +4587,8 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
             constexpr bool WQ8  = decltype(wq8_tag)::value;
             constexpr bool WFP4 = decltype(wfp4_tag)::value;
             constexpr bool WH2  = decltype(wh2_tag)::value;
-            if constexpr (((WQ8 || WH2) && BN >= 2) || (!WQ8 && !WH2 && BN >= 3)) {
-                constexpr int RPC = (WQ8 || WH2) ? 32 : (WFP4 ? 16 : 8);
+            if constexpr ((WH2 && !WQ8) || ((WQ8 || WH2) && BN >= 2) || (!WQ8 && !WH2 && BN >= 3)) {
+                constexpr int RPC = WQ8 ? 32 : ((WH2 || WFP4) ? 16 : 8);
                 const dim3 grid_sm60((unsigned int) (n_embd / RPC), 1, 1);
                 q8_0_hc_up_pre_hfma2_u4_sm60<BN, WQ8, WFP4, WH2><<<grid_sm60, RPC * 16, 0, ctx.stream()>>>(
                     reinterpret_cast<const super_q8_0_x4 *>(w_ptr),

@@ -5494,7 +5494,8 @@ static bool q8_0_try_gemm_small_n_sm60(
     const bool use_shflx = nv_opt_q8_shflx() && !has_gate && (ne00 % 256) == 0 &&
                            ((ne11 >= 5 && ne11 <= 8 && ne01 >= 2048) ||
                             (ne11 == 4 && (ne01 >= 6144 || (ne01 >= 4096 && ne00 >= 8192))));
-    if (!use_shflx && (ne11 < 1 || ne11 > 4 || ne01 < min_m || (ne00 % 32) != 0)) {
+    const bool small_m_req = (!use_shflx && !has_gate && ne11 >= 1 && ne11 <= 4 && ne01 >= 1 && ne01 < min_m && (ne00 % 32) == 0);
+    if (!use_shflx && !small_m_req && (ne11 < 1 || ne11 > 4 || ne01 < min_m || (ne00 % 32) != 0)) {
         return false;
     }
     if (has_gate) {
@@ -5532,6 +5533,9 @@ static bool q8_0_try_gemm_small_n_sm60(
             K, N, N, nb11, 0, cached_yh, yds_ptr)) {
         yh_ptr = reinterpret_cast<const half2 *>(cached_yh);
     } else {
+        if (small_m_req) {
+            return false;
+        }
         const size_t yh_sz  = (size_t) N * (K >> 1) * sizeof(half2);
         const size_t yds_sz = (size_t) N * (K >> 4) * sizeof(float2);
         int slot_idx = -1;
@@ -5580,6 +5584,25 @@ static bool q8_0_try_gemm_small_n_sm60(
         };
         if (x_padded) disp_sx(std::true_type{});
         else          disp_sx(std::false_type{});
+        return true;
+    }
+
+    if (small_m_req) {
+        auto launch_sm = [&](auto bn_tag, auto pad_tag) {
+            constexpr int  BN  = decltype(bn_tag)::value;
+            constexpr bool PAD = decltype(pad_tag)::value;
+            q8_0_gemm_hfma2_small_n_sm60<BN, PAD, false, 1, 1><<<M, 32, 0, stream>>>(
+                PAD ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
+                nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+        };
+        auto disp_sm = [&](auto pad_tag) {
+            if      (N == 1) launch_sm(std::integral_constant<int, 1>{}, pad_tag);
+            else if (N == 2) launch_sm(std::integral_constant<int, 2>{}, pad_tag);
+            else if (N == 3) launch_sm(std::integral_constant<int, 3>{}, pad_tag);
+            else             launch_sm(std::integral_constant<int, 4>{}, pad_tag);
+        };
+        if (x_padded) disp_sm(std::true_type{});
+        else          disp_sm(std::false_type{});
         return true;
     }
 
