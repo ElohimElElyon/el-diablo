@@ -1131,6 +1131,16 @@
     - `27B-QAD` `llama-bench` ABBA (`-b 2048 -ub 2048, -p 1 -n 128, r=3`): **`pp1` `43.41 -> 44.25 t/s (+1.92%)`**, **`tg128` `44.82 -> 45.89 t/s (+2.38%, +1.07 t/s)`**.
   - **Note on next `27B-QAD` bottleneck**: `g=192` `attn_gate` (`8.85 MB`) runs at `28.27 us` (`313 GB/s`) vs `g=320` `ssm_out` (`8.85 MB`) at `22.7 us` (`390 GB/s`) — `mb_fp4_body2.cu` showed `2w x 4r` (`b=64, g=384`) hits `20.49 us` (`432 GB/s`). Also `mul_mat_scale_dense` runs `94x/tok` (`0.384 ms/tok`) after `fp8_mr4`.
 
+- **Task 14: Fold `F8_E4M3` Weight Scale into `mmvf` / `mul_mat_vec_f_mr4_sm60` (`118_868fbd0`, code `868fbd083`, 2026-12-21, KEPT)**:
+  - **Changes (`2 files, +20/-9`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/mmvf.cu`)**:
+    1. In `ggml_cuda_mul_mat`, pass `fusion` to `ggml_cuda_mul_mat_vec_f` and return `true` when `scale_fold && src0->type == GGML_TYPE_F8_E4M3 && dst->ne[1] == 1 && ggml_is_contiguous(ggml_get_src_scale(dst, 0))`.
+    2. Added dedicated `has_scale` template fast path to `mul_mat_vec_f_mr4_sm60<T, false, true>` (`REG:56`, `STACK:0 SHARED:0 LOCAL:0`) so scale-only `F8_E4M3` GEMVs avoid the heavy `has_fusion=true` (`REG:68`) path that regressed `mr4` by `+18.9 ms` (`+4.87 us` on `g=64`) in the first `nsys` check (`qad_tg64_t16.sqlite`).
+  - **Verification (`2x P100 150.00 W -sm tensor -ctk/-ctv nvfp4`, `sm_60`, `bins/117_22176cc` vs `bins/118_868fbd0`)**:
+    - `test-backend-ops` `MUL_MAT type_a=f8_e4m3`: **`132/132 PASS`**.
+    - `nsys` `27B-QAD tg64` (`qad_tg64_t15.sqlite` vs `qad_tg64_t18.sqlite`): `mul_mat_scale_dense` **`6,110 -> 0` (`24.94 -> 0.00 ms`, `-0.384 ms/tok`)**; `mul_mat_vec_f_mr4_sm60` `190.42 -> 193.46 ms`; `dev0` total **`1737.95 -> 1713.02 ms (-24.93 ms)`**; steady-state wall/tok **`22.787 -> 22.370 ms (-0.417 ms/tok)`**.
+    - `27B-QAD` `llama-bench` ABBA (`-b 2048 -ub 2048, -p 1 -n 128, r=3`): **`pp1` `44.30 -> 45.05 t/s (+1.68%)`**, **`tg128` `45.86 -> 46.67 t/s (+1.77%, +0.81 t/s)`** (cumulative from `116`: `44.82 -> 46.67 t/s`, `+4.13%`).
+  - **Dead-end checked & reverted**: `fp4_gemv_hfma2_sm60<true, false, true, 2, 12>` (`g=384, b=64`) on `attn_gate` (`3072x5120`) was flat in real `nsys` (`qad_tg64_t17.sqlite`: `28.27 -> 28.24 us` despite `19.82 us` in `mb_fp4_body2.cu`); reverted.
+
 
 
 
