@@ -468,7 +468,7 @@ static __global__ void fp4_gemv_hfma2_sm60(
 
 // Fused N=1 X_PADDED HAS_GATE NVFP4 GEMV + NVFP4 y_eo epilogue pack (16 rows/CTA = 1 sub-block).
 // Eliminates the standalone fp4_pack_y_eo_sm60 launch between ffn_gate+up and ffn_down on NV130.
-__launch_bounds__(256, 3)
+__launch_bounds__(256, 2)
 static __global__ void fp4_gemv_gate_pack_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -525,9 +525,9 @@ static __global__ void fp4_gemv_gate_pack_hfma2_sm60(
         for (int r = 0; r < 2; ++r) {
             const uint8_t * pA = w_sup0 + uint32_t(r) * u_nb01;
             const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(pA);
+            const super_nvfp4_x4 * gsup = reinterpret_cast<const super_nvfp4_x4 *>(pA + g_diff);
             const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
             const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
-            const super_nvfp4_x4 * gsup = reinterpret_cast<const super_nvfp4_x4 *>(pA + g_diff);
             const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(gsup->qs) + k_grp);
             const uint32_t gd_pair = __ldg(&gsup->d[k_grp >> 1]);
 
@@ -3049,14 +3049,6 @@ bool ggml_cuda_mul_mat_fp4(
         }
         const int rows_per_cta = (x_padded && has_gate) ? 8 : 16;
         const int grid_x = (int) ((ne01 + rows_per_cta - 1) / rows_per_cta);
-        if (x_padded && !has_gate && grid_x <= 224 && ne00 >= 5120 && (ne00 % 256) == 0) {
-            ggml_cuda_pool_alloc<float> partial_buf(ctx.pool(), (size_t) 2 * ne01);
-            unsigned int * flags = fp4_get_splitk_flags(ctx.device, grid_x * 4, stream);
-            fp4_gemv_splitk2_hfma2_sm60<<<dim3((unsigned int) grid_x, 2, 1), 128, 0, stream>>>(
-                (const uint8_t *) w_ptr, y_q_ptr, y_d_ptr, (float *) dst->data,
-                partial_buf.get(), flags, w_scale_ptr, (int) ne01, (int) ne00, (int) nb01);
-            return true;
-        }
         const dim3 grid((unsigned int) grid_x, 1, 1);
         auto launch_gemv = [&](auto pad_tag, auto gate_tag, auto h2_tag) {
             constexpr bool PAD = decltype(pad_tag)::value;
