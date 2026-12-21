@@ -670,6 +670,254 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+// NV130 (sm_60) Resident-K Paired-Key .H0_H0/.H1_H1 tile kernel for N_EMBD=128, N_HEAD=4, n_batch>=32.
+// 16x16 threads (256), 64 tokens x 64 keys per CTA (TPT=4, 4 keys/thread as 2 paired half2s).
+// Resident k_smem[128][32] half2 (16 KB) + q_smem[64][4] uint4 (4 KB) = 20 KB SMEM (3 CTAs/SM, REG:80, STACK:0).
+// Flushes half2 accumulators to FP32 every 32 dims (chunk32) to match FP32 test accuracy.
+template <ggml_type TYPE_K>
+static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t64_sm60(
+        const float * __restrict__ Q,
+        const char  * __restrict__ K,
+        const float * __restrict__ W,
+        const half  * __restrict__ M,
+        float       * __restrict__ dst,
+        const int64_t n_stream,
+        const int64_t n_batch,
+        const int64_t n_kv,
+        const size_t  nb1,  const size_t nb2,  const size_t nb3,
+        const size_t  nbq1, const size_t nbq2, const size_t nbq3,
+        const size_t  nbk1, const size_t nbk2, const size_t nbk3,
+        const size_t  nbw1, const size_t nbw2, const size_t nbw3,
+        const size_t  nbm1, const size_t nbm2, const size_t nbm3,
+        const int64_t nem3) {
+#if NV130
+    constexpr int KL_N    = 16;
+    constexpr int TL_N    = 16;
+    constexpr int THREADS = 256;
+    constexpr int TPT     = 4;
+    constexpr int TOKENS  = TL_N * TPT;   // 64
+    constexpr int K_PAIRS = 32;           // 64 keys as 32 pairs
+    constexpr int K_VECS  = K_PAIRS * 2;  // 64
+    constexpr int N_EMBD  = 128;
+    constexpr int N_HEAD  = 4;
+    constexpr int Q_CH_U4 = 4;            // 32 dims per Q chunk (4 x uint4 = 16 half2)
+
+    const int tid         = threadIdx.x;
+    const int start_kv    = blockIdx.x * K_VECS;
+    const int start_batch = blockIdx.y * TOKENS;
+    const int i_stream    = blockIdx.z;
+    const int kl          = tid & 15;
+    const int tl          = tid >> 4;
+
+    __shared__ alignas(16) half2 k_smem[N_EMBD][K_PAIRS];
+    __shared__ alignas(16) uint4 q_smem[TOKENS][Q_CH_U4];
+
+    // Stage FULL K tile ONCE into k_smem[128][32] with 2-row pairing (0 bank conflicts, 0 STS.16)
+#pragma unroll
+    for (int i = tid; i < K_PAIRS * 32; i += THREADS) {
+        const int p  = i >> 5;
+        const int d4 = i & 31;
+        const int r0 = 2 * p;
+        const int r1 = 2 * p + 1;
+
+        if constexpr (TYPE_K == GGML_TYPE_F16) {
+            half2 lo0 = __float2half2_rn(0.0f), hi0 = lo0;
+            half2 lo1 = lo0, hi1 = lo0;
+            if (start_kv + r0 < n_kv) {
+                const half2 * k0 = (const half2 *) (K + (start_kv + r0)*nbk2 + i_stream*nbk3);
+                lo0 = __ldg(k0 + 2*d4 + 0);
+                hi0 = __ldg(k0 + 2*d4 + 1);
+            }
+            if (start_kv + r1 < n_kv) {
+                const half2 * k1 = (const half2 *) (K + (start_kv + r1)*nbk2 + i_stream*nbk3);
+                lo1 = __ldg(k1 + 2*d4 + 0);
+                hi1 = __ldg(k1 + 2*d4 + 1);
+            }
+            k_smem[d4 * 4 + 0][p] = make_half2(__low2half(lo0),  __low2half(lo1));
+            k_smem[d4 * 4 + 1][p] = make_half2(__high2half(lo0), __high2half(lo1));
+            k_smem[d4 * 4 + 2][p] = make_half2(__low2half(hi0),  __low2half(hi1));
+            k_smem[d4 * 4 + 3][p] = make_half2(__high2half(hi0), __high2half(hi1));
+        } else {
+            float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 v1 = v0;
+            if (start_kv + r0 < n_kv) {
+                const char * k_row0 = K + (start_kv + r0)*nbk2 + i_stream*nbk3;
+                if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    v0 = __ldg(((const float4 *) k_row0) + d4);
+                } else {
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                    dequantize_k(k_row0, &v0, d4 * 4);
+                }
+            }
+            if (start_kv + r1 < n_kv) {
+                const char * k_row1 = K + (start_kv + r1)*nbk2 + i_stream*nbk3;
+                if constexpr (TYPE_K == GGML_TYPE_F32) {
+                    v1 = __ldg(((const float4 *) k_row1) + d4);
+                } else {
+                    constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                    dequantize_k(k_row1, &v1, d4 * 4);
+                }
+            }
+            k_smem[d4 * 4 + 0][p] = __float22half2_rn(make_float2(v0.x, v1.x));
+            k_smem[d4 * 4 + 1][p] = __float22half2_rn(make_float2(v0.y, v1.y));
+            k_smem[d4 * 4 + 2][p] = __float22half2_rn(make_float2(v0.z, v1.z));
+            k_smem[d4 * 4 + 3][p] = __float22half2_rn(make_float2(v0.w, v1.w));
+        }
+    }
+
+    float score[TPT][4];
+#pragma unroll
+    for (int t = 0; t < TPT; ++t) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            score[t][j] = 0.0f;
+        }
+    }
+
+#pragma unroll 1
+    for (int h = 0; h < N_HEAD; ++h) {
+        float qk[TPT][4];
+#pragma unroll
+        for (int t = 0; t < TPT; ++t) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                qk[t][j] = 0.0f;
+            }
+        }
+
+#pragma unroll 1
+        for (int qch = 0; qch < 4; ++qch) {
+            const int u0 = qch * Q_CH_U4;
+            if (h > 0 || qch > 0) {
+                __syncthreads();
+            }
+            // Stage 64 tokens x 32 dims of Q for head h (256 uint4s -> 1 per thread)
+            {
+                const int u = tid & 3;
+                const int t = tid >> 2;
+                uint4 val = make_uint4(0, 0, 0, 0);
+                if (start_batch + t < n_batch) {
+                    const float4 * qp = (const float4 *) ((const char *) Q + h*nbq1 + (start_batch + t)*nbq2 + i_stream*nbq3) + (u0 + u) * 2;
+                    const float4 f0 = __ldg(qp + 0);
+                    const float4 f1 = __ldg(qp + 1);
+                    const half2 h0 = __float22half2_rn(make_float2(f0.x, f0.y));
+                    const half2 h1 = __float22half2_rn(make_float2(f0.z, f0.w));
+                    const half2 h2 = __float22half2_rn(make_float2(f1.x, f1.y));
+                    const half2 h3 = __float22half2_rn(make_float2(f1.z, f1.w));
+                    val = make_uint4(*reinterpret_cast<const uint32_t *>(&h0),
+                                     *reinterpret_cast<const uint32_t *>(&h1),
+                                     *reinterpret_cast<const uint32_t *>(&h2),
+                                     *reinterpret_cast<const uint32_t *>(&h3));
+                }
+                q_smem[t][u] = val;
+            }
+            __syncthreads();
+
+            half2 acc[TPT][2];
+#pragma unroll
+            for (int t = 0; t < TPT; ++t) {
+                acc[t][0] = __float2half2_rn(0.0f);
+                acc[t][1] = __float2half2_rn(0.0f);
+            }
+
+#pragma unroll
+            for (int u = 0; u < Q_CH_U4; ++u) {
+                uint4 qu[TPT];
+#pragma unroll
+                for (int t = 0; t < TPT; ++t) {
+                    qu[t] = q_smem[tl + t*TL_N][u];
+                }
+#pragma unroll
+                for (int dp = 0; dp < 4; ++dp) {
+                    const int d0 = (u0 + u) * 8 + dp * 2;
+                    const uint2 ve = reinterpret_cast<const uint2 *>(k_smem[d0 + 0])[kl];
+                    const uint2 vo = reinterpret_cast<const uint2 *>(k_smem[d0 + 1])[kl];
+                    const half2 ke0 = *reinterpret_cast<const half2 *>(&ve.x);
+                    const half2 ke1 = *reinterpret_cast<const half2 *>(&ve.y);
+                    const half2 ko0 = *reinterpret_cast<const half2 *>(&vo.x);
+                    const half2 ko1 = *reinterpret_cast<const half2 *>(&vo.y);
+#pragma unroll
+                    for (int t = 0; t < TPT; ++t) {
+                        const half2 qh  = reinterpret_cast<const half2 *>(&qu[t])[dp];
+                        const half2 qlo = __low2half2(qh);
+                        const half2 qhi = __high2half2(qh);
+                        acc[t][0] = __hfma2(ke0, qlo, acc[t][0]);
+                        acc[t][1] = __hfma2(ke1, qlo, acc[t][1]);
+                        acc[t][0] = __hfma2(ko0, qhi, acc[t][0]);
+                        acc[t][1] = __hfma2(ko1, qhi, acc[t][1]);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int t = 0; t < TPT; ++t) {
+                const float2 f0 = __half22float2(acc[t][0]);
+                const float2 f1 = __half22float2(acc[t][1]);
+                qk[t][0] += f0.x;
+                qk[t][1] += f0.y;
+                qk[t][2] += f1.x;
+                qk[t][3] += f1.y;
+            }
+        }
+
+#pragma unroll
+        for (int t = 0; t < TPT; ++t) {
+            const int ib = start_batch + tl + t*TL_N;
+            const float wv = (ib < n_batch) ?
+                __ldg(&((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h]) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                score[t][j] += fmaxf(qk[t][j], 0.0f) * wv;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < TPT; ++t) {
+        const int ib = start_batch + tl + t*TL_N;
+        if (ib < n_batch) {
+            const half * m_base = (const half *) ((const char *) M + ib*nbm1 + (i_stream % nem3)*nbm3);
+            float * dst_base    = (float *) ((char *) dst + ib*nb1 + i_stream*nb3);
+            const int ik0 = start_kv + kl * 4;
+            if (ik0 + 3 < n_kv && (((uintptr_t) (dst_base + ik0) & 15) == 0) && (((uintptr_t) (m_base + ik0) & 7) == 0)) {
+                const uint2 m4 = __ldg(reinterpret_cast<const uint2 *>(m_base + ik0));
+                const float2 m01 = __half22float2(*reinterpret_cast<const half2 *>(&m4.x));
+                const float2 m23 = __half22float2(*reinterpret_cast<const half2 *>(&m4.y));
+                *reinterpret_cast<float4 *>(dst_base + ik0) = make_float4(
+                    score[t][0] + m01.x, score[t][1] + m01.y, score[t][2] + m23.x, score[t][3] + m23.y);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int ik = ik0 + j;
+                    if (ik < n_kv) {
+                        dst_base[ik] = score[t][j] + __half2float(m_base[ik]);
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K, W, M, dst, n_stream, n_batch, n_kv,
+                     nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3,
+                     nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+#endif
+}
+
+#define LIGHTNING_INDEXER_T64_CASE(K, type_K)                                  \
+    if (K->type == (type_K)) {                                                 \
+        lightning_indexer_kernel_tile_t64_sm60<type_K>                         \
+            <<<grid, 256, 0, ctx.stream()>>>(                                  \
+            q_d, k_d, w_d, m_d, dst_d,                                         \
+            n_stream, n_batch, n_kv,                                           \
+            nb1, nb2, nb3,                                                     \
+            nbq1, nbq2, nbq3,                                                  \
+            nbk1, nbk2, nbk3,                                                  \
+            nbw1, nbw2, nbw3,                                                  \
+            nbm1, nbm2, nbm3,                                                  \
+            nem3                                                               \
+        );                                                                     \
+    } else
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -851,6 +1099,25 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
         // too few heads for a wmma tile, the tile kernel shares the keys across the tokens
+        if (nv_is_130(cc) && n_batch >= 32) {
+            constexpr int K_VECS_PER_BLOCK = 64;
+            constexpr int TOKENS_PER_BLOCK = 64;
+            int num_kv_blocks    = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
+            int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
+            dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_F8_E4M3)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_BF16)
+            LIGHTNING_INDEXER_T64_CASE(k, GGML_TYPE_F32)
+            GGML_ABORT("fatal error");
+            return;
+        }
         constexpr int WARPS_PER_BLOCK = 8;
         constexpr int K_VECS_PER_BLOCK = 64;
 
