@@ -454,6 +454,9 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // returns a meta buffer type backed by each sub-device's host buffer type (or plain host buft for non-meta devs)
+    GGML_API ggml_backend_buffer_type_t ggml_backend_meta_host_buffer_type(ggml_backend_dev_t dev);
+
     //
     // Utils
     //

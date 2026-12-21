@@ -3,6 +3,7 @@
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "no_fp8.cuh"
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -328,10 +329,10 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 }
 
-// Fused GET_ROWS(F16 pooled K, pool_cells) + constant FILL(weights) + LIGHTNING_INDEXER(n_embd=128, n_head=4).
-// Reads F16 rows directly once (shared across n_batch tokens for MTP verify), avoiding the F16->F32
+// Fused GET_ROWS(F16 or F8_E4M3 pooled K, pool_cells) + constant FILL(weights) + LIGHTNING_INDEXER(n_embd=128, n_head=4).
+// Reads F16/FP8 rows directly once (shared across n_batch tokens for MTP verify), avoiding the F32
 // materialization buffer and cutting barriers from 8 to 2 per token.
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, bool IS_FP8>
 static __global__ void lightning_indexer_kernel_vec_f16_indexed(
         const char    * __restrict__ Q,
         const char    * __restrict__ K_src,
@@ -360,11 +361,21 @@ static __global__ void lightning_indexer_kernel_vec_f16_indexed(
         const int64_t i_kv = start_kv + k;
         if (i_kv < n_kv) {
             const int32_t row = __ldg(idxs + i_kv);
-            const uint2 * k_ptr = reinterpret_cast<const uint2 *>(K_src + int64_t(row) * nbk1);
-            const uint2 h4 = __ldg(k_ptr + i_lane);
-            const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&h4.x));
-            const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&h4.y));
-            k_reg_f[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+            if constexpr (IS_FP8) {
+                const uint32_t * k_ptr = reinterpret_cast<const uint32_t *>(K_src + int64_t(row) * nbk1);
+                const uint32_t u4 = __ldg(k_ptr + i_lane);
+                half2 hlo, hhi;
+                no_fp8_e4m3x4_to_half2x2_raw(u4, hlo, hhi);
+                const float2 lo = __half22float2(hlo);
+                const float2 hi = __half22float2(hhi);
+                k_reg_f[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                const uint2 * k_ptr = reinterpret_cast<const uint2 *>(K_src + int64_t(row) * nbk1);
+                const uint2 h4 = __ldg(k_ptr + i_lane);
+                const float2 lo = __half22float2(*reinterpret_cast<const half2 *>(&h4.x));
+                const float2 hi = __half22float2(*reinterpret_cast<const half2 *>(&h4.y));
+                k_reg_f[k] = make_float4(lo.x, lo.y, hi.x, hi.y);
+            }
         } else {
             k_reg_f[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
@@ -823,7 +834,8 @@ bool ggml_cuda_lightning_indexer_fused_f16(
         const ggml_tensor * mask,
         float w_val,
         ggml_tensor * dst) {
-    if (q->type != GGML_TYPE_F32 || k_src->type != GGML_TYPE_F16 ||
+    const bool is_fp8 = k_src->type == GGML_TYPE_F8_E4M3;
+    if (q->type != GGML_TYPE_F32 || (k_src->type != GGML_TYPE_F16 && !is_fp8) ||
             idxs->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32) {
         return false;
@@ -841,9 +853,11 @@ bool ggml_cuda_lightning_indexer_fused_f16(
             idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1) {
         return false;
     }
+    const size_t k_elem_sz  = is_fp8 ? 1 : sizeof(half);
+    const size_t k_align_sz = is_fp8 ? 4 : 8;
     if (q->nb[0] != sizeof(float) || (q->nb[1] % 16) != 0 || (q->nb[2] % 16) != 0 ||
             ((uintptr_t) q->data % 16) != 0 ||
-            k_src->nb[0] != sizeof(half) || (k_src->nb[1] % 8) != 0 || ((uintptr_t) k_src->data % 8) != 0 ||
+            k_src->nb[0] != k_elem_sz || (k_src->nb[1] % k_align_sz) != 0 || ((uintptr_t) k_src->data % k_align_sz) != 0 ||
             idxs->nb[0] != sizeof(int32_t) || mask->nb[0] != sizeof(half) ||
             dst->nb[0] != sizeof(float) || dst->nb[0] > dst->nb[1]) {
         return false;
@@ -856,18 +870,33 @@ bool ggml_cuda_lightning_indexer_fused_f16(
     constexpr int K_VECS_PER_BLOCK = 32;
     const dim3 block(32, WARPS_PER_BLOCK);
     const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK), 1, 1);
-    lightning_indexer_kernel_vec_f16_indexed<WARPS_PER_BLOCK, K_VECS_PER_BLOCK><<<grid, block, 0, ctx.stream()>>>(
-        (const char *) q->data,
-        (const char *) k_src->data,
-        (const int32_t *) idxs->data,
-        (const char *) mask->data,
-        (float *) dst->data,
-        w_val,
-        (int) n_batch, n_kv,
-        dst->nb[1],
-        q->nb[1], q->nb[2],
-        k_src->nb[1],
-        mask->nb[1]);
+    if (is_fp8) {
+        lightning_indexer_kernel_vec_f16_indexed<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, true><<<grid, block, 0, ctx.stream()>>>(
+            (const char *) q->data,
+            (const char *) k_src->data,
+            (const int32_t *) idxs->data,
+            (const char *) mask->data,
+            (float *) dst->data,
+            w_val * 256.0f, // compensate 2^-8 factor in no_fp8_e4m3x4_to_half2x2_raw
+            (int) n_batch, n_kv,
+            dst->nb[1],
+            q->nb[1], q->nb[2],
+            k_src->nb[1],
+            mask->nb[1]);
+    } else {
+        lightning_indexer_kernel_vec_f16_indexed<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, false><<<grid, block, 0, ctx.stream()>>>(
+            (const char *) q->data,
+            (const char *) k_src->data,
+            (const int32_t *) idxs->data,
+            (const char *) mask->data,
+            (float *) dst->data,
+            w_val,
+            (int) n_batch, n_kv,
+            dst->nb[1],
+            q->nb[1], q->nb[2],
+            k_src->nb[1],
+            mask->nb[1]);
+    }
     return true;
 }
 

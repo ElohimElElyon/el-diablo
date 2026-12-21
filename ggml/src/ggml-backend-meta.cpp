@@ -367,11 +367,87 @@ static size_t ggml_backend_meta_buffer_type_get_max_size(ggml_backend_buffer_typ
     return max_size;
 }
 
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
+
 static size_t ggml_backend_meta_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
     size_t max_alloc_size = 0;
+
+    // For split FLASH_ATTN_EXT, query each sub-device with its local Q/K/V head slice
+    // so backends do not over-reserve full-model F16 KV scratch on every GPU.
+    bool split_fa = false;
+    ggml_backend_meta_split_state ss_k = {}, ss_v = {};
+    if (tensor->op == GGML_OP_FLASH_ATTN_EXT && n_simple_bufts > 1) {
+        const ggml_tensor * Q = tensor->src[0];
+        const ggml_tensor * K = tensor->src[1];
+        const ggml_tensor * V = tensor->src[2];
+        auto find_root = [](const ggml_tensor * t) -> const ggml_tensor * {
+            while (t && t->view_src) {
+                t = t->view_src;
+            }
+            return t;
+        };
+        const ggml_tensor * kr = find_root(K);
+        const ggml_tensor * vr = find_root(V);
+        if (Q && K && V && kr && vr &&
+                kr->buffer && ggml_backend_buffer_is_meta(kr->buffer) &&
+                vr->buffer && ggml_backend_buffer_is_meta(vr->buffer) &&
+                K->ne[2] > 0 && V->ne[2] > 0) {
+            ss_k = ggml_backend_meta_get_split_state(kr, true);
+            ss_v = ggml_backend_meta_get_split_state(vr, true);
+            if (ss_k.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss_k.n_segments == 1 &&
+                    ss_v.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss_v.n_segments == 1 &&
+                    kr->ne[0] == K->ne[0] * K->ne[2] && vr->ne[0] == V->ne[0] * V->ne[2] &&
+                    K->ne[3] == 1 && V->ne[3] == 1) {
+                // Reshaped KV cache [n_head_kv * d, n_kv] -> permuted [d, n_kv, n_head_kv].
+                bool ok = true;
+                for (size_t i = 0; i < n_simple_bufts; ++i) {
+                    const int64_t wk = ss_k.ne[i] * ss_k.nr[0];
+                    const int64_t wv = ss_v.ne[i] * ss_v.nr[0];
+                    if (wk % K->ne[0] != 0 || wv % V->ne[0] != 0) {
+                        ok = false;
+                        break;
+                    }
+                    ss_k.ne[i] = wk / K->ne[0];
+                    ss_v.ne[i] = wv / V->ne[0];
+                }
+                if (ok) {
+                    ss_k.axis = GGML_BACKEND_SPLIT_AXIS_2;
+                    ss_v.axis = GGML_BACKEND_SPLIT_AXIS_2;
+                    ss_k.nr[0] = 1;
+                    ss_v.nr[0] = 1;
+                    split_fa = true;
+                }
+            } else if (ss_k.axis == GGML_BACKEND_SPLIT_AXIS_2 && ss_k.n_segments == 1 &&
+                    ss_v.axis == GGML_BACKEND_SPLIT_AXIS_2 && ss_v.n_segments == 1 &&
+                    K->ne[2] == kr->ne[2] && V->ne[2] == vr->ne[2]) {
+                split_fa = true;
+            }
+        }
+    }
+
     for (size_t i = 0; i < n_simple_bufts; i++) {
-        const size_t alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), tensor);
+        size_t alloc_size = 0;
+        if (split_fa &&
+                (tensor->src[0]->ne[2] * (ss_k.ne[i] * ss_k.nr[0])) % tensor->src[1]->ne[2] == 0) {
+            ggml_tensor q_local   = *tensor->src[0];
+            ggml_tensor k_local   = *tensor->src[1];
+            ggml_tensor v_local   = *tensor->src[2];
+            ggml_tensor dst_local = *tensor;
+            k_local.ne[2]   = ss_k.ne[i] * ss_k.nr[0];
+            v_local.ne[2]   = ss_v.ne[i] * ss_v.nr[0];
+            q_local.ne[2]   = (tensor->src[0]->ne[2] * k_local.ne[2]) / tensor->src[1]->ne[2];
+            dst_local.ne[1] = q_local.ne[2];
+            if (tensor->src[2]->view_src == tensor->src[1]) {
+                v_local.view_src = &k_local;
+            }
+            dst_local.src[0] = &q_local;
+            dst_local.src[1] = &k_local;
+            dst_local.src[2] = &v_local;
+            alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), &dst_local);
+        } else {
+            alloc_size = ggml_backend_buft_get_alloc_size(ggml_backend_meta_buft_simple_buft(buft, i), tensor);
+        }
         max_alloc_size = std::max(max_alloc_size, alloc_size);
     }
     return max_alloc_size;
@@ -448,6 +524,35 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
         }
     }
     return host_buft;
+}
+
+ggml_backend_buffer_type_t ggml_backend_meta_host_buffer_type(ggml_backend_dev_t dev) {
+    if (!ggml_backend_dev_is_meta(dev)) {
+        return ggml_backend_dev_host_buffer_type(dev);
+    }
+    static std::map<ggml_backend_dev_t, struct ggml_backend_buffer_type> meta_host_bufts;
+    auto it = meta_host_bufts.find(dev);
+    if (it != meta_host_bufts.end()) {
+        return &it->second;
+    }
+
+    const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
+    std::vector<ggml_backend_buffer_type_t> simple_bufts;
+    simple_bufts.reserve(n_devs);
+    for (size_t i = 0; i < n_devs; i++) {
+        ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(ggml_backend_meta_dev_simple_dev(dev, i));
+        if (hbuft == nullptr) {
+            return nullptr;
+        }
+        simple_bufts.push_back(hbuft);
+    }
+    auto * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
+    struct ggml_backend_buffer_type meta_buft = {
+        /*iface  =*/ ggml_backend_meta_buffer_type_iface,
+        /*device =*/ dev,
+        /*ctx    =*/ buft_ctx,
+    };
+    return &meta_host_bufts.emplace(dev, meta_buft).first->second;
 }
 
 //

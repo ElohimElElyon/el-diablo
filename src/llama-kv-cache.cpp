@@ -2563,9 +2563,9 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
-        auto * k = layer.k_stream[cr.strm];
+        ggml_tensor * k = state_k_ext ? state_k_ext->at((int32_t) il) : layer.k_stream[cr.strm];
+        const uint32_t n_embd_k_gqa = state_k_ext ? (uint32_t) k->ne[0] : hparams.n_embd_k_gqa(il);
+        const size_t base_off = state_k_ext ? (size_t) cr.strm * k->nb[2] : 0;
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2579,7 +2579,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & range : cr.data) {
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
+            io.write_tensor(k, base_off + range.first * k_size_row, buf_size);
         }
     }
 
@@ -2886,9 +2886,9 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
-        auto * k = layer.k_stream[strm];
+        ggml_tensor * k = state_k_ext ? state_k_ext->at((int32_t) il) : layer.k_stream[strm];
+        const uint32_t n_embd_k_gqa = state_k_ext ? (uint32_t) k->ne[0] : hparams.n_embd_k_gqa(il);
+        const size_t base_off = state_k_ext ? (size_t) strm * k->nb[2] : 0;
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -2909,7 +2909,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            io.read_tensor(k, base_off + (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
         }
     }
 
@@ -3025,6 +3025,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 }
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
+void llama_kv_cache::set_state_k_ext(const std::unordered_map<int32_t, ggml_tensor *> * k_ext) {
+    state_k_ext = k_ext;
+}
+
 void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
     if (seq_id == -1) {
         clear(true);

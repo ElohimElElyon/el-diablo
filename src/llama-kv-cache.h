@@ -188,6 +188,9 @@ public:
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
+    // optional per-layer K tensor override for state_write/state_read (compact kpool raw storage)
+    void set_state_k_ext(const std::unordered_map<int32_t, ggml_tensor *> * k_ext);
+
     //
     // graph_build API
     //
@@ -350,6 +353,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // optional per-layer K override for state serialization (compact kpool raw keys)
+    const std::unordered_map<int32_t, ggml_tensor *> * state_k_ext = nullptr;
 
     size_t total_size() const;
 

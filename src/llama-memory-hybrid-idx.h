@@ -85,6 +85,9 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // Whether the indexer splits raw keys (CUDA_Host UVA) and compact pooled keys (VRAM, n_ctx/kpool slots).
+    bool is_compact_kpool() const { return compact_kpool; }
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
@@ -110,6 +113,8 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    friend class llama_memory_hybrid_idx_context;
+
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
@@ -118,7 +123,21 @@ private:
     // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
+    bool compact_kpool = false;
+    bool compact_slots_dirty = false;
+    uint32_t n_pool_cap = 0;
+
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    std::vector<ggml_context_ptr>        kpool_ctxs;
+    std::vector<ggml_backend_buffer_ptr> kpool_pooled_bufs;
+    std::vector<ggml_backend_buffer_ptr> kpool_raw_bufs;
+    std::unordered_map<int32_t, ggml_tensor *> kpool_pooled_k;
+    std::unordered_map<int32_t, ggml_tensor *> kpool_raw_k;
+
+    void kpool_slots_reset();
+    void kpool_slots_prune();
+    int32_t kpool_slot_get_or_alloc(uint32_t rep, bool & allocated);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -136,6 +155,7 @@ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
     public:
+        ggml_tensor * scatter_raw(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
@@ -144,6 +164,7 @@ public:
         friend class llama_memory_hybrid_idx_context;
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -189,6 +210,9 @@ public:
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
+
+    // Whether pools use compact VRAM pooled slots + CUDA_Host raw keys.
+    bool is_compact_kpool() const { return mem != nullptr && mem->is_compact_kpool(); }
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.

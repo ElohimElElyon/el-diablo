@@ -4115,7 +4115,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // node's output on the host-visible buffer, which the compute path
                 // handles. Allow that here, mirroring the src-tensor check below.
                 assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
+                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)) ||
+                       (nv_opt_uva_get_rows() && node->op == GGML_OP_SET_ROWS &&
+                        ggml_backend_buft_is_cuda_host(node->buffer->buft)));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
@@ -4880,14 +4882,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return nullptr;
         };
         const ggml_backend_buffer_t op_buf = get_buf(op);
-        if (op_buf && ggml_backend_buft_is_cuda_host(op_buf->buft)) {
+        if (op_buf && ggml_backend_buft_is_cuda_host(op_buf->buft) &&
+                !(nv_opt_uva_get_rows() && op->op == GGML_OP_SET_ROWS &&
+                  (strncmp(op->name, "cache_idx_r_", 12) == 0 ||
+                   (op->view_src && strncmp(op->view_src->name, "cache_idx_r_", 12) == 0)))) {
             return false;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             const ggml_backend_buffer_t src_buf = get_buf(op->src[i]);
             if (src_buf && ggml_backend_buft_is_cuda_host(src_buf->buft) &&
                     !(nv_opt_uva_get_rows() && op->op == GGML_OP_GET_ROWS && i == 0 &&
-                      ggml_backend_buffer_get_usage(src_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS)) {
+                      (ggml_backend_buffer_get_usage(src_buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                       strncmp(op->src[i]->name, "cache_idx_r_", 12) == 0 ||
+                       (op->src[i]->view_src && strncmp(op->src[i]->view_src->name, "cache_idx_r_", 12) == 0)))) {
                 return false;
             }
         }

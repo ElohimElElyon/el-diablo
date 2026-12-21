@@ -456,6 +456,58 @@ static void dequantize_row_nvfp4_cuda(
     dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
 }
 
+static __global__ void dequantize_block_nvfp4_f16_rows(
+        const void * __restrict__ vx,
+        half * __restrict__ yy,
+        const int64_t ne00,
+        const int32_t * __restrict__ rows,
+        const int64_t n_rows) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+    const int64_t r_idx = (int64_t) blockIdx.x;
+    const int64_t nb_row = ne00 / QK_NVFP4;
+    const int64_t tid = (int64_t) blockIdx.y * blockDim.y + threadIdx.y;
+    if (tid >= nb_row || r_idx > n_rows) {
+        return;
+    }
+    const int32_t row = r_idx == 0 ? 0 : rows[r_idx - 1];
+    if (row < 0) {
+        return;
+    }
+
+    const int lane = threadIdx.x;
+    const int sub  = lane / (QK_NVFP4_SUB / 2);
+    const int j    = lane % (QK_NVFP4_SUB / 2);
+
+    const block_nvfp4 & xb = ((const block_nvfp4 *) vx)[int64_t(row) * nb_row + tid];
+    const float d = ggml_cuda_ue4m3_to_fp32(xb.d[sub]);
+    const uint8_t q = xb.qs[sub * (QK_NVFP4_SUB / 2) + j];
+
+    const int64_t y0 = (int64_t(row) * nb_row + tid) * QK_NVFP4 + sub * QK_NVFP4_SUB + j;
+    const int64_t y1 = y0 + QK_NVFP4_SUB / 2;
+
+    yy[y0] = __float2half(d * kvalues_mxfp4[q & 0x0F]);
+    yy[y1] = __float2half(d * kvalues_mxfp4[q >> 4]);
+#else
+    GGML_UNUSED_VARS(vx, yy, ne00, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static void dequantize_block_nvfp4_f16_rows_cuda(
+        const void * vx, half * y,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows,
+        cudaStream_t stream) {
+    if (ne00 % QK_NVFP4 != 0 || n_rows + 1 >= ne01 || n_rows + 1 > 65535) {
+        dequantize_row_nvfp4_cuda<half>(vx, y, ne00 * ne01, stream);
+        return;
+    }
+    const int64_t nb_row = ne00 / QK_NVFP4;
+    const dim3 grid(n_rows + 1, (nb_row + 7) / 8, 1);
+    const dim3 block(32, 8, 1);
+    dequantize_block_nvfp4_f16_rows<<<grid, block, 0, stream>>>(vx, y, ne00, rows, n_rows);
+}
+
 template <typename dst_t>
 static __global__ void dequantize_block_nvfp4_nc(
         const void * __restrict__ vx, dst_t * __restrict__ y,
@@ -761,6 +813,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    if (type == GGML_TYPE_NVFP4 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return dequantize_block_nvfp4_f16_rows_cuda;
     }
     return nullptr;
 }
