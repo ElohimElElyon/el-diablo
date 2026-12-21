@@ -928,6 +928,30 @@
     - `Flash-Next` (`scratch/nsys_fn_100_on.sqlite`, `bins/100`, `4,694` kernels): `3,593` non-AR gaps `<= 2 us` (`2.56 ms`), `404` non-AR gaps `2-50 us` (`1.90 ms`, **`0.68 ms/1680k`**); `ar_gap` `2.91 ms` (`1.04 ms/1680k`).
   - Kill-gate verdict: **STOP** without touching `ggml-backend-meta.cpp` or `allreduce.cu`. On `sm_60`, the hardware command processor itself incurs `~2.07 us/node` even inside a single 1,680-node CUDA Graph (`3.483 ms` for 1,680 empty nodes), and host launch overhead is already hidden behind compute; total saving is `0.615-0.866 ms` vs `eager_spin` (`< 1.0 ms` kill gate) and only `0.151-0.246 ms` vs the existing 2-kernel P2P event-AR baseline. The `>50 us` gaps on `27B-QAD` are `ctx_dft` rebuilds (`4-slot` graph cache territory), not kernel launch overhead.
 
+- **Enable `--moe-cache-mib` Under `-sm tensor` (`Meta` TP) + Fix `sched_no_out` `build_graph` Swap Bug (`lesscode-05`, `bins/103_6e83e79`, 2026-12-21, KEPT)**:
+  - Changes (`4 files, +46/-18 lines`, CPU/host-side only, 0 CUDA kernel edits):
+    1. `ggml/src/ggml-backend-meta.cpp`: allowed `offset != 0` in `ggml_backend_meta_set_tensor_async` (falling back to `ggml_backend_meta_buffer_set_tensor` if unaligned to `chunk_size_full`), and fixed per-shard `ggml_backend_tensor_set_2d_async` offset from full-tensor `offset` to `(size_t) i_start * chunk_size_j`.
+    2. `src/llama-model.cpp`: stripped `"moe_cache."` and optional `"<digits>."` group prefix in `llama_meta_device_get_split_state` so cached expert banks/views and scales inherit exact TP split axes/granularity.
+    3. `src/llama-moe-cache.cpp`: removed the `model.has_meta_device()` throw stub, accepted `GGML_BACKEND_DEVICE_TYPE_META` in device discovery, queried `"ggml_backend_register_host_buffer"` on `ggml_backend_meta_simple_backend(backend, 0)` for in-place `mmap` pinning, and kept Meta direct-I/O ranges expert-aligned (`offs/size % nb[2] == 0`, `size + skew0 <= slot_size`).
+    4. `src/llama-context.cpp`: fixed a silent pre-existing bug where `NV_OPT_VERIFY_2BUCKET` (`sched_idx == 0`) called `model.build_graph(gparams)` with `sched` BEFORE swapping `sched` and `sched_no_out`, causing `llama_moe_cache::build_lookup` to bind `slots` to the wrong scheduler and skip `moe_cache::copy()` on every `n_tokens <= 2` token (only `170+54=224` lookups instead of `~6,144` on 64-token `raw` decode, confirmed with `NV_OPT_VERIFY_2BUCKET=0`: `4,958+1,629` lookups). Fixed via RAII `sched_swap_guard` wrapping `graph_params`, `build_graph`, and `graph_compute`.
+  - Operational requirements discovered on Linux:
+    - `--no-repack` is needed for CPU-offloaded `Q4_K`/`Q5_K` layers so `llama_moe_cache_is_host_weight` accepts them (otherwise `CPU_REPACK` disables the cache).
+    - `GGML_CUDA_REGISTER_HOST=1` is critical on Linux (`ggml-cuda.cu:184` defaults to `0`): without it, `cudaMemcpy2DAsync` stages from pageable `mmap` RAM (`Q8_0` `PP 13.3 / TG 39.4 t/s` vs pinned **`PP 112.0 / TG 57.9 t/s`**!).
+    - Pre-existing bonus bug noticed (not fixed here): `llama-perplexity` hits `decode: backend sampling supports at most 1 outputs per sequence (seq_id 0 had 2)` under default `backend_sampling=true` (`bins/101`); pass `--no-backend-sampling` for `llama-perplexity`.
+  - Verification (`2x P100 150.00 W -sm tensor -fa 1 -ctk nvfp4 -ctv nvfp4 -b 512 -ub 512`):
+    - `Qwen4 UD-Q4_K_XL` `llama-perplexity` (`README.md` 2 chunks, `f16` KV, `--no-backend-sampling`): `base_gpu 3.4042 +/- 0.3353`, `ncmoe8_cpu_norepack 3.3639 +/- 0.3256`, `ncmoe8_cache4096 3.4319 +/- 0.3390`, `ncmoe8_cache1024 3.4183 +/- 0.3366`, `ncmoe8_cache1024_cpu025 3.4436 +/- 0.3423` (note: `ub=512` exercises `ubatch > 8` path; post-fix `raw` decode verified coherent on `q4_nc8_c4096_pin1_raw`: `rc=0`, `PP=70.5 TG=64.4`, `5,674 hits / 753 misses = 88.28%`, `pinned 3712 MiB` in `0.10s`).
+    - **`Qwen4-35B-A3B Q8_0` (`55.9 GB`, `-c 4096`, `code` prompt `n=256`, `150W`)**:
+      - `-ncmoe 12 --no-repack` OFF: `raw` `PP 18.5 / TG 43.0`, `mtp2` `PP 23.0 / TG 61.9` (`ml=2.77`).
+      - `-ncmoe 16 --no-repack` OFF: `raw` `PP 20.8 / TG 44.2`.
+      - `-ncmoe 16 --moe-cache-mib 6144` (`1,926 slots = 47.0%`, unpinned): `cs=0` `PP 13.3 / TG 39.4` (`93.14%` hit), `cs=0.5` `PP 14.0 / TG 41.2` (`91.74%`), `cs=1.0` `PP 13.4 / TG 39.7` (`84.48%`).
+      - **`-ncmoe 16 --moe-cache-mib 6144` + `GGML_CUDA_REGISTER_HOST=1`**: `raw` **`PP 112.0 (+438%) / TG 57.9 (+31.0%)`** (`92.91%` hit); `mtp2` **`PP 94.7 (+312% vs nc12 off) / TG 85.3 (+37.8% vs nc12 off)`** (`ml=2.73`, `90.11%` hit, `pinned 13,056 MiB`).
+      - Note: `-ncmoe 12 --moe-cache-mib 6144` OOM'd cleanly (`cudaMalloc 3071.16 MiB` on GPU 0).
+    - **`Flash-Next Q4_K_M` (`-c 32768`, `-ncmoe 6 --no-repack`, `code` prompt `n=256`, `150W`)**:
+      - OFF: `raw` `PP 44.4 / TG 39.1`, `mtp2` `PP 40.3 / TG 56.1` (`ml=2.41`, `2,373 MiB` free total).
+      - `cache 3072` (`100.0%` slots, unpinned, `raw`): `cs=0` `PP 44.6 / TG 40.9` (`92.43%`), `cs=0.5` `PP 16.1 / TG 39.7` (`92.53%`).
+      - `cache 3072` + `GGML_CUDA_REGISTER_HOST=1` (`raw`, `n=96`): **`PP 82.8 (+86%) / TG 43.0 (+10%)`** (`85.65%`, `pinned 2,825 MiB` in `1.1s`, coherent Python).
+      - **`cache 1536` + `GGML_CUDA_REGISTER_HOST=1` (`mtp2`, `54%` slots)**: **`PP 115.4 (+186%) / TG 64.3 (+14.6%)`** (`ml=2.34`, `87.55%` hit, `837 MiB` free total).
+
 
 
 
