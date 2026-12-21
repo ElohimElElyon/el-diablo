@@ -1017,6 +1017,33 @@
     - `tg64 @ d196608`: `106 (K=1)` `65.39 +/- 1.10` -> **`107 (K=1)` `69.75 +/- 7.58 t/s` (`+6.67%`, beats `K=0` `69.57 +/- 1.10`)**.
     - Also verified `d=2048` smoke (`rc=0`, no segfault).
 
+- **Task 04: Wide SMEM `Q6_K N=2..4` & `RPW=4` `Q8_0 N=1..2` Small-N (`108_52bbe21`, code `52bbe218f`, 2026-12-21, KEPT)**:
+  - **Changes (`1 file, +205/-5`: `ggml/src/ggml-cuda/nv130-q-hfma2.cu`, 0 extra VRAM, 0 extra launches, `#if NV130` inside `__global__`)**:
+    1. Added `q6k_gemm_small_n_wide_hfma2_sm60<BN, ROWS, WARPS, SB_TILE, MIN_B>` for `!HAS_GATE && M >= 1792 && BN in {2, 3, 4}`:
+       - `BN=2`: `ROWS=4, WARPS=4, SB_TILE=8` (`n_sb%8==0`, else `4`), `REG:105/115, SMEM:10240/5120`.
+       - `BN=3`: `ROWS=4, WARPS=4, SB_TILE=8` (`n_sb%8==0`, else `4`), `REG:127/128, SMEM:15360/7680` (halves `sYh` loads and barriers vs `base`).
+       - `BN=4`: `ROWS=2, WARPS=8, SB_TILE=8` (`n_sb%8==0`), `REG:107, SMEM:20480`.
+    2. Parameterized `q8_0_gemm_hfma2_small_n_sm60<BN, X_PADDED, HAS_GATE, RPW_OVR=0, WARPS=4>` and dispatched `RPW=4` on padded `!HAS_GATE`:
+       - `N=1 && M>=6144`: `<1, true, false, 4, 4>` (`REG:45, g=384 b=128`).
+       - `N=2 && M>=4096`: `<2, true, false, 4, 2>` (`REG:55, g=768 b=64`).
+  - **Dead-ends / reverted (measured, not kept)**:
+    - `q8_0_shflx_k8_sm60<BN=1..3>`: slower than `q8_0_gemm_hfma2_small_n_sm60` in microbench (`BN=1 M=6144: 30.83 vs 29.67 us`, `BN=3 M=4096: 31.39 vs 27.64 us`, `BN=3 M=2048: 21.90 vs 15.01 us`); `BN=3 R_ROWS=2` won `-2.5%` in microbench (`37.16 vs 38.12 us`) but regressed `pp3` in `llama-bench` (`197.05 vs 197.85`) and added `STACK:40` on `sm_61/75` via `NO_DEVICE_CODE` -> reverted.
+    - `q8_0_gemm_hfma2_small_n_sm60<3, true, false, 4, 2>` (`M=4096..6143, BN=3`): won microbench (`26.84 vs 29.65 us`) but ate the entire `Q6_K BN=3` `MTP n=2` win (`ver` delta `-0.02 ms` vs `-0.12 ms`) -> reverted.
+    - `q8_0` retire-counter `Split-K=2/4` (`M<=1024`): `M=1024` is `0x` post-Task 03, saved only `0.24-0.39 us` at `M=1024`/`M=256 GT=1 BN=2..3`, and lost at `M=256 GT=1 BN=1` (`6.17 vs 5.78 us`) -> not added.
+    - `q6k_nosmem_ldg` (drop SMEM on `Q6_K N=2..4`): `-26..-47%` slower than SMEM broadcast (`BN=3: 781.69 vs 533.53 us`).
+  - **Verification (`2x P100 150.00 W -sm tensor -fa 1 -ctk/-ctv nvfp4`, `bins/107_223f226` vs `bins/108_52bbe21`)**:
+    - `cuobjdump`: `STACK:0 LOCAL:0` on all 7 new instantiations across `sm_60`, `sm_61`, `sm_75`.
+    - `test-backend-ops`: `MUL_MAT type_a=q8_0` `127/127 PASS`, `type_a=q6_K` `71/71 PASS`.
+    - `nsys` `Qwen4 MTP n=2` (`43,421` kernels exact match, `NV_OPT_COMPACT_KPOOL=0`):
+      - `q6k_gemm_small_n` `lm_head` (`N=3`, `208.6 MB`, `17x`): `546.20 -> 446.16 us` (**`-100.04 us/rnd`, `-18.3%`, `381.9 -> 467.5 GB/s`**).
+      - `q8_0_small_n` `M=6144 BN=2` (`30x`): `37.69 -> 33.64 us` (**`-10.7%`, `354.7 -> 397.4 GB/s`**).
+      - `q8_0_small_n` `M=6144 BN=1` (`30x`): `29.64 -> 28.09 us` (**`-5.2%`, `451.0 -> 475.9 GB/s`**).
+      - `q8_0_small_n` `g=64` (`shexp_gu`, `680x`): `10.56 -> 9.98 us` (`7.18 -> 6.79 ms`).
+      - Total GPU time: `dev0 454.415 -> 450.368 ms (-4.05 ms, -0.89%)`, `dev1 454.156 -> 449.961 ms (-4.20 ms, -0.92%)`.
+    - `nsys` `pp3` (`p=3 -n 0 -r 3`): `dev0 74.242 -> 74.207 ms`, `dev1 73.962 -> 73.900 ms` (`0.00%` regression).
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `tg128` `86.34/86.12 -> 87.18/87.08` (**`+1.04%`**); `pp2` `147.66 -> 147.79` (`+0.09%`, prior ABBA `+0.58%/+0.28%`); `pp1/pp4/pp2048` flat. Note: `pp3` `llama-bench` wall-clock showed `199.18 -> 197.28` despite `nsys` confirming `0.00%` GPU diff (`74.24 vs 74.21 ms`).
+    - `Qwen4` coding ABBA (`bench_trio_tensor.py --n-tokens 384`): `mtp_n2` `ver` `16.55/16.61 -> 16.39 ms` (`ms/rnd 19.57/19.60 -> 19.41/19.12`); `dflash2_n3` `ver` `18.60/18.88 -> 18.56/18.69 ms` (`ms/rnd 22.79/23.05 -> 22.64/22.80`; prior run before dropping `q8_0<3,4,2>`: `18.82 -> 18.545 ms, -1.46%`).
+
 
 
 
