@@ -1,6 +1,7 @@
 #include "mmvq.cuh"
 #include "nv-pad.cuh"
 #include "nv130-norm-fp4.cuh"
+#include "nv130-q-hfma2.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1859,6 +1860,13 @@ void ggml_cuda_mul_mat_vec_q(
     if (x_padded && src0->type == GGML_TYPE_Q8_0 && ids == nullptr && fusion == nullptr &&
             ne11 == 1 && ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
             ggml_cuda_try_q8_0_row_mmvq_sm60(ctx, src0->data, src1_q8_1_ptr, (float *) dst->data, ne00, ne01, s01)) {
+        return;
+    }
+    if ((src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
+            ids == nullptr && fusion == nullptr &&
+            ne12 == 1 && ne13 == 1 && ne02 == 1 && ne03 == 1 &&
+            ggml_cuda_try_iq4_q8_smem_sm60(ctx, src0, src1_q8_1_ptr, dst_d,
+                ne00, ne01, ncols_dst, nb01, stride_col_y, stride_col_dst)) {
         return;
     }
     if (!x_padded && ggml_cuda_is_super4_type(src0->type)) {

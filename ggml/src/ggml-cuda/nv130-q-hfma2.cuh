@@ -48,3 +48,9 @@ bool ggml_cuda_mul_mat_f16_pair(
 bool ggml_cuda_mul_mat_f16_regy_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+bool ggml_cuda_try_iq4_q8_smem_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const void * vy_q8_1, float * dst,
+        int64_t ne00, int64_t ne01, int64_t ncols_dst,
+        int64_t nb01_bytes, int64_t y_stride_b32, int64_t d_stride_col);

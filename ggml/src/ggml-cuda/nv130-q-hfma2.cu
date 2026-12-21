@@ -8749,6 +8749,203 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     }
     return run_mmid_ch(best_ch, (float *) dst->data);
 }
+
+// ---------------------------------------------------------------------------
+// Dense small-N (N=1..8) IQ4_NL / IQ4_XS q8_1-SMEM GEMV on NV130 (sm_60).
+// Uses exact signed kvalues_iq4nl PRMT LUT + hoisted no_dp4a_gemm (3:1 pipe
+// balanced) + cooperative SMEM staging of already-quantized block_q8_1.
+// ---------------------------------------------------------------------------
+template <bool IS_XS, int BN, int LPR, int THR, int MAX_B32>
+__global__ void iq4_q8_smem_prmt_sm60(
+        const uint8_t * __restrict__ W_ptr,
+        const block_q8_1 * __restrict__ Y_ptr,
+        float * __restrict__ D_ptr,
+        int M, int n_b32, int64_t nb01, int64_t y_stride_b32, int64_t ldc) {
+#if NV130
+    static_assert(sizeof(block_q8_1) == 36, "unexpected block_q8_1 size");
+    constexpr int R_CTA = THR / LPR;
+    __shared__ alignas(16) int s_yq[BN][MAX_B32][8];
+    __shared__ float s_yd[BN][MAX_B32];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < BN * n_b32; i += THR) {
+        const int t = i / n_b32;
+        const int b = i - t * n_b32;
+        const block_q8_1 * yb = Y_ptr + int64_t(t) * y_stride_b32 + b;
+        const int * q = reinterpret_cast<const int *>(yb->qs);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            s_yq[t][b][k] = __ldg(&q[k]);
+        }
+        s_yd[t][b] = __low2float(__ldg(&yb->ds));
+    }
+    __syncthreads();
+
+    const int grp = tid / LPR;
+    const int sub = tid % LPR;
+    const int row = blockIdx.x * R_CTA + grp;
+    if (row >= M) {
+        return;
+    }
+
+    float acc[BN];
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    // Exact signed kvalues_iq4nl = {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113}
+    constexpr uint32_t T0 = 0xBFAD9881u;
+    constexpr uint32_t T1 = 0xF6EADDCFu;
+    constexpr uint32_t T2 = 0x26190D01u;
+    constexpr uint32_t T3 = 0x71594535u;
+
+    const uint8_t * rp = W_ptr + int64_t(row) * nb01;
+    for (int b32 = sub; b32 < n_b32; b32 += LPR) {
+        float dl;
+        uint32_t qw[4];
+        if constexpr (IS_XS) {
+            const int sb = b32 >> 3;
+            const int ib = b32 & 7;
+            const block_iq4_xs * blk = reinterpret_cast<const block_iq4_xs *>(rp) + sb;
+            const uint2 hdr = __ldg(reinterpret_cast<const uint2 *>(blk));
+            const uint16_t d_bits = (uint16_t) (hdr.x & 0xFFFFu);
+            const uint32_t sh     = hdr.x >> 16;
+            const uint32_t sl_b   = (hdr.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int sc = (((sl_b >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3) << 4)) - 32;
+            dl = __half2float(*reinterpret_cast<const half *>(&d_bits)) * (float) sc;
+            const uint2 * qp = reinterpret_cast<const uint2 *>(blk->qs + 16 * ib);
+            const uint2 qa = __ldg(&qp[0]);
+            const uint2 qb = __ldg(&qp[1]);
+            qw[0] = qa.x; qw[1] = qa.y; qw[2] = qb.x; qw[3] = qb.y;
+        } else {
+            const block_iq4_nl * blk = reinterpret_cast<const block_iq4_nl *>(rp) + b32;
+            dl = __half2float(__ldg(&blk->d));
+            qw[0] = q_hfma2_load_u32_b2(blk->qs +  0);
+            qw[1] = q_hfma2_load_u32_b2(blk->qs +  4);
+            qw[2] = q_hfma2_load_u32_b2(blk->qs +  8);
+            qw[3] = q_hfma2_load_u32_b2(blk->qs + 12);
+        }
+
+        no_dp4a_even w0e[2], w1e[2];
+        no_dp4a_odd  w0o[2], w1o[2];
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const uint32_t q_a = qw[2 * k];
+            const uint32_t s_a = 0x32103210u | ((q_a & 0x88888888u) >> 1);
+            const uint32_t ta0 = __byte_perm(__byte_perm(T0, T1, q_a),       __byte_perm(T2, T3, q_a),       s_a);
+            const uint32_t ta1 = __byte_perm(__byte_perm(T0, T1, q_a >> 16), __byte_perm(T2, T3, q_a >> 16), s_a >> 16);
+            w0e[k] = no_dp4a_unpack_even((int) __byte_perm(ta0, ta1, 0x6420u));
+            w1e[k] = no_dp4a_unpack_even((int) __byte_perm(ta0, ta1, 0x7531u));
+
+            const uint32_t q_b = qw[2 * k + 1];
+            const uint32_t s_b = 0x32103210u | ((q_b & 0x88888888u) >> 1);
+            const uint32_t tb0 = __byte_perm(__byte_perm(T0, T1, q_b),       __byte_perm(T2, T3, q_b),       s_b);
+            const uint32_t tb1 = __byte_perm(__byte_perm(T0, T1, q_b >> 16), __byte_perm(T2, T3, q_b >> 16), s_b >> 16);
+            w0o[k] = no_dp4a_unpack_odd((int) __byte_perm(tb0, tb1, 0x6420u));
+            w1o[k] = no_dp4a_unpack_odd((int) __byte_perm(tb0, tb1, 0x7531u));
+        }
+
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            const int4 y0 = *reinterpret_cast<const int4 *>(&s_yq[t][b32][0]);
+            const int4 y1 = *reinterpret_cast<const int4 *>(&s_yq[t][b32][4]);
+            int s = 0;
+            s = no_dp4a_gemm(w0e[0], no_dp4a_unpack_even(y0.x), w0o[0], no_dp4a_unpack_odd(y0.y), s);
+            s = no_dp4a_gemm(w0e[1], no_dp4a_unpack_even(y0.z), w0o[1], no_dp4a_unpack_odd(y0.w), s);
+            s = no_dp4a_gemm(w1e[0], no_dp4a_unpack_even(y1.x), w1o[0], no_dp4a_unpack_odd(y1.y), s);
+            s = no_dp4a_gemm(w1e[1], no_dp4a_unpack_even(y1.z), w1o[1], no_dp4a_unpack_odd(y1.w), s);
+            acc[t] += (dl * s_yd[t][b32]) * (float) s;
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = LPR >> 1; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+        }
+        if (sub == 0) {
+            D_ptr[int64_t(t) * ldc + row] = v;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W_ptr, Y_ptr, D_ptr, M, n_b32, nb01, y_stride_b32, ldc);
+#endif
+}
+
+bool ggml_cuda_try_iq4_q8_smem_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const void * vy_q8_1, float * dst,
+        int64_t ne00, int64_t ne01, int64_t ncols_dst,
+        int64_t nb01_bytes, int64_t y_stride_b32, int64_t d_stride_col) {
+    static const bool enabled = nv_env_enabled("NV_OPT_IQ4_SMALL_N");
+    if (!enabled) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!nv_is_130(cc)) {
+        return false;
+    }
+    if (ncols_dst < 1 || ncols_dst > 8 || ne01 < 64 || ne00 <= 0 || (ne00 % 32) != 0) {
+        return false;
+    }
+    const int n_b32 = (int) (ne00 / 32);
+    if (n_b32 > 80 || y_stride_b32 < n_b32) {
+        return false;
+    }
+    const bool is_xs = (src0->type == GGML_TYPE_IQ4_XS);
+    if (!is_xs && src0->type != GGML_TYPE_IQ4_NL) {
+        return false;
+    }
+    if (is_xs) {
+        if ((ne00 % 256) != 0 || ne01 < 1024) {
+            return false;
+        }
+        if (((uintptr_t) src0->data & 7) != 0 || (nb01_bytes & 7) != 0) {
+            return false;
+        }
+    } else {
+        if (((uintptr_t) src0->data & 1) != 0 || (nb01_bytes & 1) != 0) {
+            return false;
+        }
+    }
+
+    const uint8_t * W = reinterpret_cast<const uint8_t *>(src0->data);
+    const block_q8_1 * Y = reinterpret_cast<const block_q8_1 *>(vy_q8_1);
+    const int M = (int) ne01;
+    cudaStream_t stream = ctx.stream();
+
+    auto launch_bn = [&](auto bn_tag) {
+        constexpr int BN = decltype(bn_tag)::value;
+        if (!is_xs && n_b32 <= 20) {
+            constexpr int LPR = 8, THR = 128, R_CTA = THR / LPR;
+            iq4_q8_smem_prmt_sm60<false, BN, LPR, THR, 20><<<(M + R_CTA - 1) / R_CTA, THR, 0, stream>>>(
+                W, Y, dst, M, n_b32, nb01_bytes, y_stride_b32, d_stride_col);
+        } else if (!is_xs) {
+            constexpr int LPR = 16, THR = 256, R_CTA = THR / LPR;
+            iq4_q8_smem_prmt_sm60<false, BN, LPR, THR, 80><<<(M + R_CTA - 1) / R_CTA, THR, 0, stream>>>(
+                W, Y, dst, M, n_b32, nb01_bytes, y_stride_b32, d_stride_col);
+        } else {
+            constexpr int LPR = 16, THR = 256, R_CTA = THR / LPR;
+            iq4_q8_smem_prmt_sm60<true, BN, LPR, THR, 80><<<(M + R_CTA - 1) / R_CTA, THR, 0, stream>>>(
+                W, Y, dst, M, n_b32, nb01_bytes, y_stride_b32, d_stride_col);
+        }
+    };
+
+    switch ((int) ncols_dst) {
+        case 1: launch_bn(std::integral_constant<int, 1>{}); return true;
+        case 2: launch_bn(std::integral_constant<int, 2>{}); return true;
+        case 3: launch_bn(std::integral_constant<int, 3>{}); return true;
+        case 4: launch_bn(std::integral_constant<int, 4>{}); return true;
+        case 5: launch_bn(std::integral_constant<int, 5>{}); return true;
+        case 6: launch_bn(std::integral_constant<int, 6>{}); return true;
+        case 7: launch_bn(std::integral_constant<int, 7>{}); return true;
+        case 8: launch_bn(std::integral_constant<int, 8>{}); return true;
+        default: return false;
+    }
+}
 #else
 
 bool ggml_cuda_mul_mat_f16_pair(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *) { return false; }
@@ -8775,6 +8972,15 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, gate, glu_op, glu_limit);
+    return false;
+}
+
+bool ggml_cuda_try_iq4_q8_smem_sm60(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const void * vy_q8_1, float * dst,
+        int64_t ne00, int64_t ne01, int64_t ncols_dst,
+        int64_t nb01_bytes, int64_t y_stride_b32, int64_t d_stride_col) {
+    GGML_UNUSED_VARS(ctx, src0, vy_q8_1, dst, ne00, ne01, ncols_dst, nb01_bytes, y_stride_b32, d_stride_col);
     return false;
 }
 
