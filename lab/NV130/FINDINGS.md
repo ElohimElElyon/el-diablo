@@ -1044,6 +1044,19 @@
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `tg128` `86.34/86.12 -> 87.18/87.08` (**`+1.04%`**); `pp2` `147.66 -> 147.79` (`+0.09%`, prior ABBA `+0.58%/+0.28%`); `pp1/pp4/pp2048` flat. Note: `pp3` `llama-bench` wall-clock showed `199.18 -> 197.28` despite `nsys` confirming `0.00%` GPU diff (`74.24 vs 74.21 ms`).
     - `Qwen4` coding ABBA (`bench_trio_tensor.py --n-tokens 384`): `mtp_n2` `ver` `16.55/16.61 -> 16.39 ms` (`ms/rnd 19.57/19.60 -> 19.41/19.12`); `dflash2_n3` `ver` `18.60/18.88 -> 18.56/18.69 ms` (`ms/rnd 22.79/23.05 -> 22.64/22.80`; prior run before dropping `q8_0<3,4,2>`: `18.82 -> 18.545 ms, -1.46%`).
 
+- **Task 05: 4-Slot Graph Cache, Default `FUSE_CATCHUP`, `auto-ngram 12`, & Batched `Meta` D2H (`109_7411767`, code `741176763`, 2026-12-21, KEPT)**:
+  - **Changes (`7 files, +212/-55`, host-only C++, 0 CUDA edits)**:
+    1. `ggml/src/ggml-backend-meta.cpp`: bumped `N_COMPUTE_SLOTS` and `N_GRAPH_SLOTS` `2 -> 4`, converted `stc_compute` to `std::array`, searched all `N_COMPUTE_SLOTS` starting from `stc_compute_index` in `simple_tensor` and `graph_compute`.
+    2. `src/llama-context.{h,cpp}`: bumped `N_GRAPH_SLOTS` `2 -> 4` with `sched_extra[2]` and monotonic `gf_rebuild_counter` eviction guard; routed `ctx_dft` `n_tokens` `{1,2,3,>=4}` to slots `{0,1,2,3}` and `ctx_tgt` `{<=2, 3, 4, >4/pp}` to `{0, 2, 3, 1}` (reusing main `sched` buffer for `N>4` burst verify at 0 extra VRAM); flipped `NV_OPT_MTP_FUSE_CATCHUP` default ON.
+    3. `common/arg.cpp`, `common/common.h`, `common/speculative.{h,cpp}`: added `common_speculative_apply_auto_ngram` called after `params.lr.init()` (prepends `ngram-simple` capped to `NV_OPT_AUTO_NGRAM_M=12` before `draft-mtp` so `server_output_limits` sizes `per_seq=13` and `need_n_rs_seq()` sizes `n_rs_seq=12`); flipped `NV_OPT_MTP_FUSE_CATCHUP` default ON.
+    4. `ggml/src/ggml-backend-meta.cpp`: batched multi-segment/multi-replica `SPLIT_AXIS_0` D2H reads (`n_segments > 1 || nr[0] > 1`, `<= 4 MiB/GPU`) into one `ggml_backend_tensor_get` per GPU + CPU scatter. Root cause caught via `nsys`: `n_rs_seq=12` (`nr[0]=13` on `spk/spv/spgb`) caused `12,360` `4 KiB` + `6,240` `32 B` D2H copies and `+12,918` `cudaStreamSynchronize` (`-15..-22%` prompt speed).
+  - **Verification (`2x P100 150.00 W -sm tensor -fa 1 -ctk/-ctv nvfp4`, `bins/108_52bbe21` vs `bins/109_7411767`)**:
+    - `nsys` `TokenBucket` (`auto-ngram 12`, `9/9` drafts, `99/108` tok, `gr=48`): `512 KiB` GDN checkpoints unchanged (`240 == 240`, `19.10 ms`); `4096 B` D2H **`12,360 -> 0`**, `32 B` D2H **`6,240 -> 0`**, `cudaMemcpyAsync` **`29,331 -> 12,561 (-57.2%, 718.16 -> 341.40 ms)`**, `cudaStreamSynchronize` **`23,422 -> 5,282 (-77.4%)`**, `pp` **`258.7 -> 287.8 t/s`** under `nsys`.
+    - `Qwen4 UD-Q4_K_XL` (`MTP n=2`, `ABBA`): `prose` `tg 102.9 -> 105.3` (`pp 159.9 -> 149.4`, recovered from `121.4`; `dft 3.03 -> 2.65 ms -12.5%`); `coding` `dft 3.03 -> 2.70 ms (-10.6%)`; **`repoedit`** `pp 496.5 -> 480.9` (recovered from `424.4`), **`tg 173.5 -> 188.5 t/s (+8.6%, ml 2.98 -> 9.71, ng 12.35)`**.
+    - `Flash-Next Q4_K_M` (`MTP n=2`): `prose` `pp 117.3 -> 116.3` (recovered from `93.9`), `tg 61.0 -> 64.1` (`dft 3.75 -> 3.25 ms -13.3%`). Note: `Flash-Next repoedit` aborted (`rc=-6`) identically on both `OLD` and `NEW` (pre-existing).
+    - `27B-QAD NVFP4` (`MTP n=3`): `prose` `pp 114.0 -> 116.2`; `coding` graph reuse **`gr 30 -> 117 (4x)`**; **`repoedit`** **`pp 273.0 -> 275.8 (+1.0%)`**, **`tg 116.1 -> 125.8 t/s (+8.4%, ml 3.97 -> 9.57, ng 12.33)`**.
+    - `768k` raw (`-c 786432 -b 1024 -ub 1024`): **PASS** (`87.4 / 58.9 t/s`). Note: `768k + MTP` OOMs (`+216 MiB` draft KV even with `-ctkd/-ctvd nvfp4`) under F16 pooled.
+
 
 
 
