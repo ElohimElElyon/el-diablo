@@ -3778,7 +3778,7 @@ static __global__ void iq_gemv_glu_indep_hfma2_sm60(
 #endif
 }
 
-#if NV130
+#if !defined(__CUDA_ARCH__) || NV130
 // Pre-shifted FP16 subnormal uint2 codebooks (grid * 2^-20 in bits [9..4]) for IQ2_S/IQ3_XXS/IQ3_S.
 static __device__ const __align__(16) uint2 iq2s_p0_sm60[1024] = {
     {0x00800080u,0x00800080u}, {0x008002b0u,0x00800080u}, {0x00800190u,0x00800190u}, {0x00800080u,0x008002b0u}, {0x008002b0u,0x008002b0u}, {0x01900190u,0x00800080u}, {0x01900080u,0x00800190u}, {0x019002b0u,0x00800190u},
