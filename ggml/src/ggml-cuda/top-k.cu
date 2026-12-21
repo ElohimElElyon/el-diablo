@@ -126,12 +126,44 @@ static __global__ void top_k_radix_histogram(
     __syncthreads();
 
     const top_k_radix_state state = states[row];
+#if NV130
+    const bool first = (state.prefix_mask == 0u);
+    int64_t col = col_begin + tid;
+    if ((((uintptr_t) (row_src + col_begin)) & 15) == 0) {
+        col = col_begin + (int64_t) tid * 4;
+        for (; col + 3 < col_end; col += BLOCK_SIZE * 4) {
+            const float4 v = __ldg(reinterpret_cast<const float4 *>(row_src + col));
+            const uint32_t k0 = top_k_float_to_ordered(v.x);
+            const uint32_t k1 = top_k_float_to_ordered(v.y);
+            const uint32_t k2 = top_k_float_to_ordered(v.z);
+            const uint32_t k3 = top_k_float_to_ordered(v.w);
+            if (first || (k0 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k0 >> shift) & (NBINS - 1)], 1);
+            if (first || (k1 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k1 >> shift) & (NBINS - 1)], 1);
+            if (first || (k2 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k2 >> shift) & (NBINS - 1)], 1);
+            if (first || (k3 & state.prefix_mask) == state.prefix) atomicAdd(&histogram[(k3 >> shift) & (NBINS - 1)], 1);
+        }
+        for (; col < col_end; ++col) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if (first || (key & state.prefix_mask) == state.prefix) {
+                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+    } else {
+        for (; col < col_end; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if (first || (key & state.prefix_mask) == state.prefix) {
+                atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+    }
+#else
     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
         const uint32_t key = top_k_float_to_ordered(row_src[col]);
         if ((key & state.prefix_mask) == state.prefix) {
             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
         }
     }
+#endif
     __syncthreads();
 
     const size_t histogram_offset =
@@ -149,6 +181,54 @@ static __global__ void top_k_radix_select(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
+#if NV130
+    static_assert(BLOCK_SIZE == 256 && NBINS == 256, "parallel scan expects 256 bins/threads");
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int b = NBINS - 1 - tid;
+    const size_t base = (size_t) row * blocks_per_row * NBINS + b;
+
+    int count = 0;
+    for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+        count += __ldg(&block_histograms[base + (size_t) row_block * NBINS]);
+    }
+
+    int inc = count;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) {
+            inc += n;
+        }
+    }
+    __shared__ int s_warp[8];
+    if (lane == 31) {
+        s_warp[warp] = inc;
+    }
+    __syncthreads();
+    if (warp == 0 && lane < 8) {
+        int v = s_warp[lane];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int n = __shfl_up_sync(0xffu, v, off);
+            if (lane >= off) {
+                v += n;
+            }
+        }
+        s_warp[lane] = v;
+    }
+    __syncthreads();
+
+    const int tot_inc  = inc + (warp > 0 ? s_warp[warp - 1] : 0);
+    const int tot_prev = tot_inc - count;
+    top_k_radix_state state = states[row];
+    if (tot_prev < state.rank && (tot_inc >= state.rank || b == 0)) {
+        state.rank -= tot_prev;
+        state.prefix |= (uint32_t) b << shift;
+        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row] = state;
+    }
+#else
     __shared__ int histogram[NBINS];
 
     int count = 0;
@@ -169,6 +249,7 @@ static __global__ void top_k_radix_select(
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
         states[row] = state;
     }
+#endif
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
