@@ -968,6 +968,21 @@
     - `d=196608`: `pp2048 1096.71 -> 1118.32 (+1.97%)`, `tg64 66.94 -> 68.70 (+2.63%)`.
     - Max ctx VRAM: `c=262144` (`-ub 2048`) `QSA=0` OOM (`2596.07 MiB` fail) vs `QSA=1` PASS (`Meta() compute = 1054.65 MiB`); `c=327680` PASS (`KV 900 MiB`, `mem_idx 1600 MiB`, `compute 1247.59 MiB`).
 
+- **Compact `mem_idx` (`pooled` VRAM + `raw` `CUDA_Host` UVA) + `split_fa` `meta` alloc fix + `FP8` fused indexer (`105_560c3a7`, `NV_OPT_COMPACT_KPOOL`, default ON; `NV_OPT_KPOOL_FP8`, default OFF, KEPT)**:
+  - **Changes (`11 files, +580/-59`)**:
+    1. `ggml/include/ggml-backend.h`, `ggml/src/ggml-backend-meta.cpp`: added `ggml_backend_meta_host_buffer_type(dev)` (per-sub-device `CUDA_Host` meta buft) and `split_fa` root-walk in `ggml_backend_meta_buffer_type_get_alloc_size` so split `FLASH_ATTN_EXT` reserves local Q/K/V head slice instead of full-model KV (`-768 MiB/GPU` at `768k`).
+    2. `ggml/src/ggml-cuda/ggml-cuda.cu`: allowed `CUDA_Host` strictly for `cache_idx_r_*` in `SET_ROWS` (dst) and `GET_ROWS` (`src[0]`).
+    3. `src/llama-memory-hybrid-idx.{h,cpp}`, `src/llama-kv-cache.{h,cpp}`, `src/llama-model.cpp`, `src/models/qwen4exp.cpp`: split `mem_idx` into compact VRAM `pooled [128, kv_size/4 + pad]` (`cache_idx_k_lN`, `F16` default or `F8_E4M3` via `NV_OPT_KPOOL_FP8=1`) and `CUDA_Host` UVA `raw [128, kv_size]` (`cache_idx_r_lN`, `F16`); added O(1) dirty-gated `kpool_slots_prune()` / `n_slots_synced` slot allocator; wired `set_state_k_ext(&kpool_raw_k)` for lossless `state_write`/`state_read`; capped `init_full()` `n_new_res` at `1024`.
+    4. `ggml/src/ggml-cuda/convert.cu`: added `dequantize_block_nvfp4_f16_rows` (`REG:15/15/14 STACK:0 LOCAL:0` across `sm_60/61/75`).
+    5. `ggml/src/ggml-cuda/lightning-indexer.cu`: templated `lightning_indexer_kernel_vec_f16_indexed<8, 32, IS_FP8>` to decode `F8_E4M3` pooled keys directly with `no_fp8_e4m3x4_to_half2x2_raw` (fixed `FP8` decode drop `49.42 -> 63.99 / 69.44 t/s`).
+  - **Gates**: `cuobjdump` `STACK:0 LOCAL:0` (`sm_60/61/75`) on `convert.cu.o` (`nvfp4_f16_rows` `REG:15/15/14`) and `lightning-indexer.cu.o` (`vec_f16_indexed<0/1>` `REG:48/48/63`); `test-backend-ops` `GET_ROWS 242/242`, `SET_ROWS 225/225`, `FLASH_ATTN_EXT 4496/4496`, `LIGHTNING_INDEXER 264/264` PASS; greedy `--temp 0` (`def fib(n):`) identical across `0:0`, `1:0`, `1:1`; `llama-perplexity` (`README.md`, 2 chunks, `n_ctx=2048`, `nvfp4` KV, `--no-backend-sampling`): `0:0 1.8070 +/- 0.05849`, `1:0 1.8037 +/- 0.05797`, `1:1 1.8003 +/- 0.05760`.
+  - **768k (`-c 786432`) VRAM on `2x 16GB P100` (`Qwen4 UD-Q4_K_XL`, `150W`, `-sm tensor -fa 1 -ctk/-ctv nvfp4`)**:
+    - `mem_idx` VRAM: `3840.00 MiB/GPU` -> **`485.00 MiB/GPU` (`F16`, `-3355 MiB`, `7.92x`)** / **`242.50 MiB/GPU` (`FP8`, `15.84x`)** (+ `1920 MiB` `CUDA_Host` RAM).
+    - `-ub 1024` (no MTP): `F16` **PASS** (`Meta() = 15645 MiB`, `497 MiB` free, `77.7 t/s`); `FP8` **PASS** (`Meta() = 15402 MiB`, **`981 MiB` free**, `77.1 t/s`).
+    - `-ub 256` with `draft-mtp n=2 -ctkd/-ctvd nvfp4`: OOM at `ctx_dft` `sched_reserve` (`896.09 MiB` second compute buffer).
+    - Pure `tg64` (`p=0 -n 64`, `150W`, no `state_read` invalidation): `d=131072` `K=0 72.43` vs `K=1 F16 72.69 (+0.36%)`; `d=196608` `K=0 69.65` vs `K=1 F16 69.82 (+0.24%)` vs `K=1 FP8 69.44 (-0.30%)`.
+    - Note on `llama-bench -p 2048 -n 64`: `pp2048` `d=0..196k`: `K=0 1770/1423/1247/1109` vs `K=1 F16 1821/1446/1261/1114` vs `K=1 FP8 1777/1425/1251/1114`; `tg64` after `pp2048` dipped `68.5 -> 64.2` because `llama-bench`'s `state_seq_set_data` calls `mem_idx_stale_set(seq_id, 0)`, forcing a one-shot re-pool of all `49,152` pools from `CUDA_Host` raw keys on token 0 (`~500 MiB` PCIe read). Note also `nsys` hangs inside `CUPTI` on `COMPACT=1 d=131k` (non-`nsys` runs finish cleanly).
+
 
 
 
