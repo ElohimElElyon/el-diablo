@@ -1070,6 +1070,17 @@
     - `Qwen4` coding (`bench_trio_tensor.py --n-tokens 384`): pure `ver_ms` `none` **`11.75 -> 11.54 ms (-1.8%, 84.9 -> 86.4 t/s)`**, `mtp_n2` **`16.11 -> 15.76 ms (-2.2%, ms/rnd 18.78 -> 18.46, 122.1 -> 134.7 t/s with ml 2.29 -> 2.49)`**, `dflash2_n3` **`19.24 -> 18.62 ms (-3.2%, ms/rnd 23.36 -> 22.71, 94.2 -> 117.9 t/s with ml 2.20 -> 2.68)`**.
   - **Dead-ends rejected (`mb_hc_t06.cu`, `mb_hc_t06b.cu`)**: `hc_down` `PF=1` (`15.90 vs 14.29 us`), `hc_up` `PF=1` (`12.59 vs 11.96 us`), `hc_down` `2w/4w/sk2/sk4` (all slower than `1w_32t_lb8_ldg` `14.29 us`), and TP-splitting `hc_up` (`+5.2 us` P2P AR > `2.36 us` saved).
 
+- **Task 07: `q6k_gemv_sb1_r2_hfma2_sm60` MoE Down & `sm_60`-only Build Fix (`111_bf54a10`, code `bf54a10e2` + `80cc0e47a`, 2026-12-21, KEPT)**:
+  - **Changes**:
+    1. `ggml/src/ggml-cuda/nv130-q-hfma2.cu` (`80cc0e47a`): fixed `sm_60`-only host stub build by guarding `iq*_sm60` tables with `#if !defined(__CUDA_ARCH__) || NV130`; reconfigured `build-exp` to `CMAKE_CUDA_ARCHITECTURES=60` (`libggml-cuda.so` `169M -> 101M`).
+    2. `ggml/src/ggml-cuda/nv130-q-hfma2.cu` (`bf54a10e2`, `+165`): added `q6k_gemv_sb1_r2_hfma2_sm60` (`n_sb==1, !HAS_GATE, ne01>=16, g=(M/16,8,3), b=64`) loading both rows of the shared `super_q6_K_x4` struct before computing (`ILP=2`), halving CTAs and redundant in-CTA SMEM Y-packs.
+  - **Verification (`2x P100 150.00 W -sm tensor`, `sm_60`, `bins/110_a20d1d2` vs `bins/111_bf54a10`)**:
+    - `cuobjdump`: `REG:56 STACK:0 SHARED:640 LOCAL:0`; `MUL_MAT_ID type_a=q6_K`: **`5/5 PASS`**.
+    - `nsys` `Qwen4 MTP n=2` (`t06_mtp_new.sqlite` vs `t07_mtp_new.sqlite`, `NV_OPT_COMPACT_KPOOL=0`): `g=(*,8,3)` **`33.70 -> 27.08 us (-19.6%)`**, `g=(*,8,4)` **`43.91 -> 35.27 us (-19.7%)`**, `g=(*,8,2)` **`24.11 -> 22.12 us (-8.3%)`**, `g=(*,8,1)` **`17.70 -> 12.87 us (-27.3%)`**.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): **`pp4` `240.19 -> 243.65 (+1.44%)`**, **`pp3` `202.41 -> 205.29 (+1.42%)`**, **`pp2` `149.58 -> 151.02 (+0.96%)`**, `tg128` `89.75 -> 89.94 (+0.21%)`, `pp2048` flat (`1861.54 -> 1860.06`).
+    - `Qwen4` coding (`bench_trio_tensor.py --n-tokens 384`): `none` `11.54 -> 11.55 ms`, **`mtp_n2` `ver 16.28 -> 15.85 ms (-2.64%, ms/rnd 18.94 -> 18.57, 148.4 t/s at ml=2.76)`**, `dflash2_n3` `ver 18.25 -> 18.27 ms` (`ms/rnd 22.66 -> 22.37`).
+  - **Dead-ends rejected (`mb_moe_q56_t07.cu`, `mb_moe_q56_t07b.cu`)**: global prepacked `Yh/Yds` for `q6k_sb1` (`34.61 vs 27.35 us`), `q6k_sb1` `r4`/`r8` (`32.95/35.77 us`), `q4k/q5k gate+up` `SB_PF` (`39.98/58.62 vs 32.68/43.75 us`, `REG:119/156`), and serial/1-row/4-warp `q4k/q5k gate+up` variants.
+
 
 
 
