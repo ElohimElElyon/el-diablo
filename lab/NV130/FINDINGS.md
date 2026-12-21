@@ -862,6 +862,17 @@
     - **`Flash-Next Q4_K_M`**: `none` `48.2 -> 48.1 (+0.04 ms/r)`, `mtp_n2` **`74.0 -> 75.0 t/s (+1.35%, 32.57 -> 32.40 ms/r, -0.17 ms/r)`**, `dflash2_n3` **`37.72 -> 37.16 ms/r (-0.57 ms/r, -1.50%)`**.
     - **`Qwen3.8-27B NVFP4-QAD`**: `none` **`43.0 -> 43.5 t/s (+1.16%, 23.26 -> 22.99 ms/r, -0.27 ms/r)`**, `mtp_n3` **`87.8 -> 90.8 t/s (+3.42%, 38.15 -> 37.78 ms/r, -0.38 ms/r)`**, `dflash2_n3` **`38.32 -> 37.89 ms/r (-0.43 ms/r, -1.12%)`**.
 
+- **Dense `IQ4_NL` / `IQ4_XS` `q8_1` SMEM `PRMT` GEMV (`bins/100_347bc31`, 2026-12-21, KEPT)**:
+  - Root cause (`nsys` `Flash-Next pp4`): dense `IQ4_NL` (`M=2560, K=640`, `282x`, `20.18 us`, `5.69 ms`, `45.6 GB/s`) and dense `IQ4_XS` (`M=640/3072/5120/6144, K=2560`, `252x`, `18.0/43.1/67.1/71.0 us`, `7.21 ms`) were the last layers falling back to upstream `mul_mat_vec_q` (`blk=(32,4)`, `smem=3072`, unhoisted `no_dp4a` unpack).
+  - Fix (`ggml/src/ggml-cuda/nv130-q-hfma2.{cu,cuh}`, `ggml/src/ggml-cuda/mmvq.cu`, `NV_OPT_IQ4_SMALL_N` default ON): `iq4_q8_smem_prmt_sm60` cooperatively stages already-quantized `block_q8_1` into SMEM (`s_yq[BN][MAX_B32][8]` + `s_yd`, stride-aware via `y_stride_b32`), decodes exact signed `kvalues_iq4nl` via 4-`PRMT` LUT (outperformed `256`-entry SMEM LUT due to zero bank conflicts), and hoists `no_dp4a_gemm` (3:1 pipe-balanced) outside the `BN=1..8` loop. `IQ4_NL` uses `LPR=8, THR=128` for `n_b32<=20` (`LPR=16, THR=256` up to `n_b32<=80`); `IQ4_XS` gates `ne01>=1024` with `LPR=16, THR=256` (`M=640` kept on `mul_mat_vec_q` pending separate micro-tune).
+  - Rejected variants during microbench (`150W` P100): `half2` subnormal `HFMA2` (`s_yh` is 2x larger than `q8_1` and hit `111-135` regs / tail waves), `256`-entry SMEM LUT (random bank conflicts, slower than `PRMT` on every shape), and FP32 FMA (`-26..-85%`).
+  - Verification: `cuobjdump -arch sm_60` `24/24` kernels **`STACK:0 LOCAL:0`** (`REG:32..52`, `SHARED:720..23040`); `rel_l2=1.198e-07` vs `mmvq_4warp`; `test-backend-ops -o MUL_MAT -p "type_a=iq4_(nl|xs)"` **`149/149 OK`**, `2/2` backends OK.
+  - Live `nsys` `Flash-Next pp4` (`150W` cap, `scratch/nsys_fn_100_on.sqlite`): `IQ4_NL 2560x640` **`20.18 -> 12.18 us (+65.7%)`**, `IQ4_XS 3072` **`43.08 -> 29.37 us (+46.7%)`**, `5120` **`67.09 -> 42.74 us (+57.0%)`**, `6144` **`71.00 -> 47.79 us (+48.6%)`**.
+  - Paired ABBA `llama-bench` (`150W` cap, `-sm tensor`, `NV_OPT_IQ4_SMALL_N=0` vs `1`, `r=5`):
+    - **`Flash-Next Q4_K_M`** (`A1`/`A2` within `0.2%`): `pp1` `50.18 -> 50.27 (+0.17%)`, **`pp2 87.38 -> 88.33 (+1.09%)`**, **`pp3 112.84 -> 113.69 (+0.75%)`**, **`pp4 131.12 -> 132.84 (+1.31%)`**, **`pp5 129.66 -> 131.43 (+1.36%)`**, **`pp6 137.50 -> 139.71 (+1.61%)`**, **`pp8 139.46 -> 141.44 (+1.42%)`**, `tg64 52.42 -> 52.40 (-0.04%)`.
+    - **`Qwen4 UD-Q4_K_XL`**: flat after cold `A1` (`A2 pp4=220.16` vs `B1=219.95, B2=219.51`).
+    - Coding (`llama-cli -n 384`, `150W` cap): `none` `46.80 -> 46.90 (+0.21%, 21.30->21.24 ms/r)`, `mtp_n2` `67.05 -> 65.05` (`ver 29.93->29.98`, `ml 2.26->2.20`), `dflash2_n3` `71.55 -> 76.80` (`ver 34.12->34.32`, `ml 2.73->2.94`, greedy trajectory variance across `-sm tensor`).
+
 
 
 
