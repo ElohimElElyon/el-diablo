@@ -934,7 +934,14 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
     }
 
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const bool i32_sel = (mask == nullptr && KV_max != nullptr && ne31 > 0);
+    const int64_t sel_stride = i32_sel ? int64_t(s31) : 0;
+    const int64_t sel_list   = i32_sel ? (int64_t(sequence % ne33)*ne01.z + col_Q_0) : 0;
+    const int32_t * sel_rows = i32_sel ? (KV_max + sel_list*sel_stride) : nullptr;
+    const int k_VKQ_max = i32_sel ? KV_max[int64_t(ne01.z)*ne33*sel_stride + sel_list]
+                                  : (KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11);
+    const char * K_base = K;
+    const char * V_base = V;
     const uint32_t nb11_u32 = uint32_t(nb11);
     const uint32_t nb21_u32 = uint32_t(nb21);
     const char * K_thr = K + (blockIdx.y*nthreads + threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1)))) * nb11;
@@ -951,10 +958,12 @@ static __global__ void flash_attn_ext_vec_hfma2(
         // Sparse-mask fast skip: build a warp-wide active bitmask of rows whose mask is not FP16 -inf (0xFC00).
         // Skips entire 32-row tiles when all masked out, plus dead K loads and dead V rows inside mixed tiles.
         uint32_t warp_active = 0xffffffffu;
-        if (mask) {
+        if (mask || i32_sel) {
             const int m_idx = threadIdx.y*WARP_SIZE + threadIdx.x;
             bool row_alive = false;
-            if (k_VKQ_0 + m_idx < ne11) {
+            if (i32_sel) {
+                row_alive = (k_VKQ_0 + m_idx < k_VKQ_max);
+            } else if (k_VKQ_0 + m_idx < ne11) {
                 if constexpr (ncols2 > 1 && ncols1 == 1) {
                     row_alive = (__half_as_ushort(__ldg(&maskh[m_idx])) != 0xFC00u);
                 } else {
@@ -984,23 +993,24 @@ static __global__ void flash_attn_ext_vec_hfma2(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0, K_cur += nb11_u32) {
             const int i_KQ_in_warp = (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const int i_KQ = threadIdx.y*WARP_SIZE + i_KQ_in_warp;
-            const bool kq_alive = !mask || ((warp_active >> i_KQ_in_warp) & 1u) != 0u;
+            const bool kq_alive = (!mask && !i32_sel) || ((warp_active >> i_KQ_in_warp) & 1u) != 0u;
+            const char * K_row = (i32_sel && kq_alive) ? (K_base + int64_t(sel_rows[k_VKQ_0 + i_KQ])*nb11) : K_cur;
 
             if constexpr (fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) {
                 float sums[ncols];
                 if (kq_alive) {
                     if constexpr (fp16_vec_acc) {
                         if constexpr (fast_f8_k) {
-                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_hfma2<D, nthreads_KQ, ncols>(K_row, Q_reg, sums);
                         } else {
-                            vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                            vec_dot_fattn_vec_KQ_nvfp4_multi_hfma2<D, nthreads_KQ, ncols>(K_row, Q_reg, sums);
                         }
                     } else {
 #if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                         if constexpr (fast_f8_k) {
-                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                            vec_dot_fattn_vec_KQ_f8_e4m3_multi_f32<D, nthreads_KQ, ncols>(K_row, Q_reg, sums);
                         } else {
-                            vec_dot_fattn_vec_KQ_nvfp4_multi_f32<D, nthreads_KQ, ncols>(K_cur, Q_reg, sums);
+                            vec_dot_fattn_vec_KQ_nvfp4_multi_f32<D, nthreads_KQ, ncols>(K_row, Q_reg, sums);
                         }
 #endif
                     }
@@ -1032,7 +1042,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
             } else if constexpr (type_K == GGML_TYPE_Q8_0 && ncols > 1) {
                 float sums[ncols];
                 if (kq_alive) {
-                    vec_dot_fattn_vec_KQ_q8_0_multi<D, nthreads_KQ, ncols>(K_cur, Q_i32, Q_ds, sums);
+                    vec_dot_fattn_vec_KQ_q8_0_multi<D, nthreads_KQ, ncols>(K_row, Q_i32, Q_ds, sums);
                 } else {
 #pragma unroll
                     for (int j = 0; j < ncols; ++j) {
@@ -1061,7 +1071,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
             } else {
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
-                    float sum = kq_alive ? vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]) : 0.0f;
+                    float sum = kq_alive ? vec_dot_KQ(i32_sel ? K_row : (K + i_KQ*nb11), Q_reg[j], Q_i32[j], Q_ds[j]) : 0.0f;
                     sum = warp_reduce_sum<nthreads_KQ>(sum);
                     if (!kq_alive) {
                         sum = -INFINITY;
@@ -1171,10 +1181,12 @@ static __global__ void flash_attn_ext_vec_hfma2(
                     KQ_k_reg_f32[j] = ggml_cuda_shfl(KQ_p_f32[j], k_in_warp, WARP_SIZE);
                 }
             }
-            if (mask && ((warp_active >> k_in_warp) & 1u) == 0u) {
+            if ((mask || i32_sel) && ((warp_active >> k_in_warp) & 1u) == 0u) {
                 continue;
             }
             const int k = threadIdx.y*WARP_SIZE + k_in_warp;
+            const char * V_row_raw = i32_sel ? (V_base + int64_t(sel_rows[k_VKQ_0 + k])*nb21) : (V + k*nb21);
+            const char * V_row     = i32_sel ? (V_row_raw + (fast_f8_kv ? (threadIdx.x % nthreads_V)*16 : 0)) : V_cur;
 
             if constexpr (fp16_vec_acc) {
                 half2 KQ_k[ncols];
@@ -1190,7 +1202,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
 #pragma unroll
                     for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*8) {
                         uint4 u4;
-                        ggml_cuda_memcpy_1<sizeof(uint4)>(&u4, V_cur + 2*i_VKQ_0);
+                        ggml_cuda_memcpy_1<sizeof(uint4)>(&u4, V_row + 2*i_VKQ_0);
                         half2 tmp[8];
                         no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.x, tmp[0], tmp[1]);
                         no_fp8_e4m3x4_to_half2x2_eo_raw_finite(u4.y, tmp[2], tmp[3]);
@@ -1210,7 +1222,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         const int i_V = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*16;
                         const int ib  = i_V / QK_NVFP4;
                         const int sub = (i_V / QK_NVFP4_SUB) & 3;
-                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_cur + ib;
+                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_row + ib;
                         uint2 u2;
                         ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, V_blk->qs + sub*(QK_NVFP4_SUB / 2));
                         const half2 d2 = __float2half2_rn(no_fp4_ue4m3_to_float(V_blk->d[sub]));
@@ -1232,14 +1244,14 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         half2 tmp[V_rows_per_thread/2];
                         if constexpr (type_V == GGML_TYPE_BF16) {
                             float2 tmp_f[V_rows_per_thread/2];
-                            dequantize_V(V + k*nb21, tmp_f,
+                            dequantize_V(V_row_raw, tmp_f,
                                 2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                             for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
                                 tmp[i_VKQ_1] = __float22half2_rn(tmp_f[i_VKQ_1]);
                             }
                         } else {
-                            dequantize_V(V + k*nb21, tmp,
+                            dequantize_V(V_row_raw, tmp,
                                 2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
                         }
 #pragma unroll
@@ -1267,7 +1279,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         const int i_V = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*16;
                         const int ib  = i_V / QK_NVFP4;
                         const int sub = (i_V / QK_NVFP4_SUB) & 3;
-                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_cur + ib;
+                        const block_nvfp4 * V_blk = (const block_nvfp4 *) V_row + ib;
                         uint2 u2;
                         ggml_cuda_memcpy_1<sizeof(uint2), 4>(&u2, V_blk->qs + sub*(QK_NVFP4_SUB / 2));
                         const float d_scaled = no_fp4_ue4m3_to_float(V_blk->d[sub]) * 16384.0f;
@@ -1293,7 +1305,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
 #pragma unroll
                     for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                         float2 tmp[V_rows_per_thread/2];
-                        dequantize_V(V + k*nb21, tmp,
+                        dequantize_V(V_row_raw, tmp,
                             2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                         for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
@@ -1512,8 +1524,10 @@ void ggml_cuda_flash_attn_ext_vec_case_impl_hfma2(ggml_backend_cuda_context & ct
         : flash_attn_ext_vec_hfma2<D, cols_per_block, type_K, type_V, use_logit_softcap, ncols2, false>;
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
+    const bool i32_sel = dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
+    const int nbatch_fa = i32_sel ? nthreads : D;
     constexpr size_t nbytes_shared = 0;
-    launch_fattn<D, cols_per_block, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
+    launch_fattn<D, cols_per_block, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, i32_sel);
 }
 
 template <int D, ggml_type type_K, ggml_type type_V>

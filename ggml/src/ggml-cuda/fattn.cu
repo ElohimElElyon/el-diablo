@@ -965,6 +965,26 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
+    if (mask && mask->type == GGML_TYPE_I32) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        if (nv_opt_fa() && nv_env_enabled("NV_OPT_FA_QSA") && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
+                !kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[4] == nullptr &&
+                mask->ne[2] == 1 && Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
+                max_bias == 0.0f && logit_softcap == 0.0f &&
+                Q->ne[0] == 256 && V->ne[0] == 256 &&
+                mask->ne[0] > 1 && mask->ne[1] >= Q->ne[1] && Q->ne[3] % mask->ne[3] == 0 &&
+                ggml_is_contiguous(mask)) {
+            if (Q->ne[1] == 1 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr &&
+                    (K->type == GGML_TYPE_NVFP4 || K->type == GGML_TYPE_F8_E4M3 || K->type == GGML_TYPE_F16) &&
+                    (V->type == GGML_TYPE_NVFP4 || V->type == GGML_TYPE_F8_E4M3 || V->type == GGML_TYPE_F16)) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));

@@ -5414,7 +5414,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_LIGHTNING_INDEXER:
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
-            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 ||
+                (op->type == GGML_TYPE_I32 && op->src[3] != nullptr);
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:

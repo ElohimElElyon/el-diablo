@@ -312,8 +312,38 @@ llama_context::llama_context(
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
-    cparams.fused_top_k_mask = true;
-    cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+    cparams.fused_top_k_mask  = true;
+    cparams.auto_ftkm         = hparams.indexer_top_k > 0;
+    cparams.fused_qsa_indexed = false;
+    if (model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_top_k > 0) {
+        // Probe device support with a minimal I32-mask FLASH_ATTN_EXT node (zero VRAM / graph reserve).
+        uint8_t probe_buf[16384];
+        ggml_init_params p = { sizeof(probe_buf), probe_buf, true };
+        ggml_context * pctx = ggml_init(p);
+        const int64_t hd = hparams.n_embd_head_k();
+        const int64_t nh = hparams.n_head();
+        const int64_t nkv = hparams.n_head_kv();
+        ggml_tensor * pq = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd, 1, nh, 1);
+        ggml_tensor * pk = ggml_new_tensor_4d(pctx, params.type_k, hd, 16, nkv, 1);
+        ggml_tensor * pv = ggml_new_tensor_4d(pctx, params.type_v, hd, 16, nkv, 1);
+        ggml_tensor * pm = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, 16, 1, 1, 1);
+        ggml_tensor * po = ggml_flash_attn_ext(pctx, pq, pk, pv, pm, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
+        bool all_ok = true;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.dsv4_compress_ratios[il] > 0) {
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                if (!dev || !ggml_backend_dev_supports_op(dev, po)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        ggml_free(pctx);
+        cparams.fused_qsa_indexed = all_ok;
+        if (all_ok) {
+            LLAMA_LOG_INFO("%s: QSA indexed sparse flash attention enabled\n", __func__);
+        }
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -695,6 +725,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fa) {
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
+    }
+    if (!cparams.flash_attn) {
+        cparams.fused_qsa_indexed = false;
+    } else if (cparams.fused_qsa_indexed) {
+        cparams.auto_ftkm = false;
     }
 
     // the fallback attends to the whole unified cache with a dense mask

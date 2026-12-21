@@ -1866,7 +1866,10 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
+
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || i32_sel);
+    GGML_ASSERT(!i32_sel || (use_sparse && ncols1 == 1 && !kv_rows));
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1896,21 +1899,26 @@ void launch_fattn(
     size_t  n_lists  = 0;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
-        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
-        GGML_ASSERT(n_kv_max_query > 0);
-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        if (i32_sel) {
+            n_kv_max = int32_t(mask->ne[0] - 1);
+            n_lists  = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+        } else {
+            const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+            GGML_ASSERT(n_kv_max_query > 0);
+            n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
 
-        n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+            n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        const size_t n_extra = (Q->ne[1] == 1 && ncols1 == 1 && mask->ne[0] >= 16384) ? size_t(32) * mask->ne[3] : 0;
+            const size_t n_extra = (Q->ne[1] == 1 && ncols1 == 1 && mask->ne[0] >= 16384) ? size_t(32) * mask->ne[3] : 0;
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_extra);
-        int32_t * scratch = n_extra > 0 ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr;
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream, cc, scratch);
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_extra);
+            int32_t * scratch = n_extra > 0 ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr;
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream, cc, scratch);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : i32_sel ? (const int32_t *) mask->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
@@ -2152,9 +2160,9 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        (mask && !i32_sel) ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        i32_sel ? (const int *) mask->data : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -2164,9 +2172,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        i32_sel ? int32_t(mask->ne[0] - 1) : (mask ? int32_t(mask->nb[1] / sizeof(half)) : 0),
+        i32_sel ? 0 : (mask ? int64_t(mask->nb[2] / sizeof(half)) : 0),
+        i32_sel ? int64_t((mask->ne[0] - 1) * mask->ne[1]) : (mask ? int64_t(mask->nb[3] / sizeof(half)) : 0),
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,

@@ -265,6 +265,103 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+// I32 mode: compact valid selected KV row indices in KV_max layout:
+//   rows at dst[list * n_sel .. list * n_sel + cnt - 1] (padded with 0 for to_fp16_rows safety),
+//   count at dst[nrows * n_sel + list].
+static __global__ void top_k_sel_idx_kernel(
+        const int32_t * __restrict__ top_k,
+        const float   * __restrict__ score,
+        const int32_t * __restrict__ blocks,
+        const int32_t * __restrict__ extra,
+        int32_t       * __restrict__ dst,
+        const int32_t n_kv, const int64_t n_sel, const int64_t nrows,
+        const int64_t ne1, const int64_t ne2,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    int32_t       * dst_row   = dst   + ir*n_sel;
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+
+    __shared__ int cnt;
+    if (threadIdx.x == 0) {
+        cnt = 0;
+    }
+    __syncthreads();
+
+    for (int64_t i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
+        if (i >= n_top) {
+            const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
+            if (c >= 0 && c < n_kv) {
+                const int pos = atomicAdd(&cnt, 1);
+                if (pos < n_sel) {
+                    dst_row[pos] = c;
+                }
+            }
+            continue;
+        }
+        const int32_t p = top_k_row[i*sk0];
+        if (p < 0 || p >= n_pick) {
+            continue;
+        }
+        if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
+            continue;
+        }
+        if (!blocks) {
+            if (p < n_kv) {
+                const int pos = atomicAdd(&cnt, 1);
+                if (pos < n_sel) {
+                    dst_row[pos] = p;
+                }
+            }
+            continue;
+        }
+        if (n_blk <= 8) {
+            int vn = 0;
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = blocks[k*sb0 + p*sb1];
+                vn += (c >= 0 && c < n_kv);
+            }
+            if (vn > 0) {
+                int pos = atomicAdd(&cnt, vn);
+                for (int64_t k = 0; k < n_blk; ++k) {
+                    const int32_t c = blocks[k*sb0 + p*sb1];
+                    if (c >= 0 && c < n_kv) {
+                        if (pos < n_sel) {
+                            dst_row[pos] = c;
+                        }
+                        ++pos;
+                    }
+                }
+            }
+        } else {
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = blocks[k*sb0 + p*sb1];
+                if (c >= 0 && c < n_kv) {
+                    const int pos = atomicAdd(&cnt, 1);
+                    if (pos < n_sel) {
+                        dst_row[pos] = c;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const int final_cnt = cnt < n_sel ? cnt : (int) n_sel;
+    for (int64_t j = final_cnt + threadIdx.x; j < n_sel; j += blockDim.x) {
+        dst_row[j] = 0;
+    }
+    if (threadIdx.x == 0) {
+        dst[nrows*n_sel + ir] = final_cnt;
+    }
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F16:
@@ -273,6 +370,31 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         case GGML_TYPE_F32:
             top_k_mask_cuda<float>(ctx, dst);
             break;
+        case GGML_TYPE_I32: {
+            const ggml_tensor * top_k  = dst->src[1];
+            const ggml_tensor * score  = dst->src[2];
+            const ggml_tensor * blocks = dst->src[3];
+            const ggml_tensor * extra  = dst->src[4];
+            const int32_t n_kv  = ggml_get_op_params_i32(dst, 0);
+            const int64_t n_sel = dst->ne[0] - 1;
+            const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+            const size_t si = sizeof(int32_t);
+            const size_t sf = sizeof(float);
+            GGML_ASSERT(n_sel >= 0 && dst->nb[0] == si && ggml_is_contiguous(dst));
+            const int64_t nrows = ggml_nrows(dst);
+            top_k_sel_idx_kernel<<<dim3(nrows, 1, 1), dim3(128, 1, 1), 0, ctx.stream()>>>(
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (int32_t *) dst->data,
+                n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        } break;
         default:
             GGML_ABORT("unsupported type");
     }

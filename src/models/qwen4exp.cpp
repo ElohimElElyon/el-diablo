@@ -769,6 +769,9 @@ public:
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
+    std::vector<ggml_tensor *> pool_mask_chunks; // shared views across QSA layers (avoid 10x H2D uploads)
+    std::vector<ggml_tensor *> tail_idxs_chunks;
+    int64_t       qsa_q_chunk   = 0;
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
@@ -805,6 +808,20 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
+
+    if (cparams.flash_attn && cparams.fused_qsa_indexed) {
+        constexpr int64_t q_chunk = 256;
+        if (n_tokens > q_chunk && (int64_t) n_pool * n_tokens > 8LL * 1024LL * 1024LL) {
+            inp->qsa_q_chunk = q_chunk;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += q_chunk) {
+                const int64_t nt_c = std::min<int64_t>(q_chunk, n_tokens - t0);
+                inp->pool_mask_chunks.push_back(ggml_view_2d(ctx0, inp->pool_mask, n_pool, nt_c,
+                        inp->pool_mask->nb[1], (size_t) t0 * inp->pool_mask->nb[1]));
+                inp->tail_idxs_chunks.push_back(ggml_view_2d(ctx0, inp->tail_idxs, kpool - 1, nt_c,
+                        inp->tail_idxs->nb[1], (size_t) t0 * inp->tail_idxs->nb[1]));
+            }
+        }
+    }
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
@@ -887,10 +904,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    const int64_t n_kv = inp_kpool->n_kv;
+
+    // Indexed QSA: emit I32 sel_idx [n_sel, n_tokens] with -1 for dead/sentinel slots (0 B dense mask).
+    // Chunk along n_tokens when n_pool * n_tokens > 8M so score scratch stays <= 192 MiB at 768k ctx.
+    if (cparams.flash_attn && cparams.fused_qsa_indexed) {
+        constexpr int64_t q_chunk = 256;
+        const bool chunked = (n_tokens > q_chunk) && (n_pool * n_tokens > 8LL * 1024LL * 1024LL);
+        ggml_tensor * keep_i32 = ggml_cast(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, inp_kpool->n_sel + 1), 0.0f), GGML_TYPE_I32);
+
+        auto build_sel_idx_chunk = [&](ggml_tensor * q_c, ggml_tensor * w_c, ggml_tensor * mask_c, ggml_tensor * tail_c) -> ggml_tensor * {
+            ggml_tensor * score_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, mask_c); // [n_pool, nt_c]
+            if (!chunked) {
+                cb(score_c, "indexer_score", il);
+            }
+            ggml_tensor * top_k_c = ggml_top_k(ctx0, score_c, n_top_pool); // [n_top_pool, nt_c]
+            if (!chunked) {
+                cb(top_k_c, "indexer_top_k", il);
+            }
+            ggml_tensor * sel_c = ggml_top_k_mask(ctx0, keep_i32, top_k_c, score_c, inp_kpool->pool_idxs, tail_c);
+            sel_c->op_params[0] = (int32_t) n_kv;
+            return sel_c; // [n_sel + 1, nt_c] I32: valid rows [0..cnt-1], cnt at [n_sel]
+        };
+
+        ggml_tensor * sel = nullptr;
+        if (!chunked) {
+            sel = build_sel_idx_chunk(q, weights, inp_kpool->pool_mask, inp_kpool->tail_idxs);
+        } else {
+            GGML_ASSERT(inp_kpool->qsa_q_chunk == q_chunk);
+            const int64_t n_s = inp_kpool->n_sel;
+            ggml_tensor * all_rows   = nullptr;
+            ggml_tensor * all_counts = nullptr;
+            size_t ci = 0;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += q_chunk, ++ci) {
+                const int64_t nt_c = std::min<int64_t>(q_chunk, n_tokens - t0);
+                ggml_tensor * q_c    = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nt_c, q->nb[1], q->nb[2], (size_t) t0*q->nb[2]);
+                ggml_tensor * w_c    = ggml_view_2d(ctx0, weights, n_idx_h, nt_c, weights->nb[1], (size_t) t0*weights->nb[1]);
+                ggml_tensor * mask_c = inp_kpool->pool_mask_chunks[ci];
+                ggml_tensor * tail_c = inp_kpool->tail_idxs_chunks[ci];
+                ggml_tensor * sel_c  = build_sel_idx_chunk(q_c, w_c, mask_c, tail_c);
+                // Reassemble chunks into flat KV_max layout: [rows (n_tokens*n_s) | counts (n_tokens)].
+                ggml_tensor * rc = ggml_view_1d(ctx0, sel_c, nt_c*n_s, 0);
+                ggml_tensor * cc = ggml_view_1d(ctx0, sel_c, nt_c,     (size_t) nt_c*n_s*sizeof(int32_t));
+                all_rows   = all_rows   ? ggml_concat(ctx0, all_rows,   rc, 0) : rc;
+                all_counts = all_counts ? ggml_concat(ctx0, all_counts, cc, 0) : cc;
+            }
+            sel = ggml_reshape_2d(ctx0, ggml_concat(ctx0, all_rows, all_counts, 0), n_s + 1, n_tokens);
+        }
+        cb(sel, "indexer_sel_idx", il);
+        return sel;
+    }
+
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
-    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
 
@@ -924,8 +992,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // scatter zeros for the selected cells into an all -inf row, each dead slot into its own dump row n_kv + slot
     // seeding from sel_idx ties the scatter storage lifetime to this layer
-    const int64_t n_kv = inp_kpool->n_kv;
-
     ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
     mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
     mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
@@ -1017,7 +1083,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    GGML_ASSERT((sel->type == GGML_TYPE_I32 ? sel->ne[0] == n_sel + 1 : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 

@@ -1667,7 +1667,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
             }
             if (!oob_check || i_KQ < k_VKQ_sup) {
                 const int k = use_sparse ? rows[i_KQ] : (k_VKQ_0 + i_KQ);
-                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += (ncols2 > 1 || mask_rows[jc0]) ?
+                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += mask_rows[jc0] ?
                     slope*__half2float(mask_rows[jc0][k]) : 0.0f;
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
             }
@@ -2018,9 +2018,12 @@ static __global__ void flash_attn_tile_hfma2(
     static_assert(!use_sparse || ncols1 == 1, "bad sparse configuration");
 
     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
-    const int32_t * rows = use_sparse ? KV_max + list*ne11 : nullptr;
-    const int k_VKQ_max = use_sparse ? KV_max[int64_t(gridDim.x)*ne33*ne11 + list] :
-                          KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const bool i32_sel = use_sparse && maskh == nullptr;
+    const int64_t row_stride = i32_sel ? (int64_t) stride_mask : (int64_t) ne11;
+    const int32_t * rows = use_sparse ? KV_max + list*row_stride : nullptr;
+    const int k_VKQ_max = use_sparse
+        ? KV_max[int64_t(gridDim.x)*ne33*row_stride + list]
+        : (KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11);
     if constexpr (use_sparse) {
         // Single oob_check=true loop halves inlined code size and eliminates register spills on sparse tile kernels.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
@@ -2249,7 +2252,9 @@ static void launch_fattn_tile_switch_ncols1_hfma2(ggml_backend_cuda_context & ct
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
-        if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+        const ggml_tensor * mask = dst->src[3];
+        const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
+        if (i32_sel || ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols2, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc);
             fattn_kernel_t fattn_kernel = native_f8
@@ -2373,9 +2378,10 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const int  cc     = ggml_cuda_info().devices[id].cc;
     const bool has_tc = ggml_cuda_info().devices[id].has_tensor_cores;
     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(cc);
+    const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
     const bool sparse_eligible =
 #if !defined(GGML_USE_MUSA)
-        !use_logit_softcap && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV);
+        !use_logit_softcap && (i32_sel || ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV));
 #else
         false;
 #endif
@@ -2388,7 +2394,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
         (nv_has_fast_fp16(cc) || (nv_is_134(cc) && ggml_cuda_fattn_tile_use_native_f8(cc, has_tc, dst)));
     if (use_custom_tile) {
         const int gqa_limit_hfma2 = (gqa_ratio <= 4 && DV <= 256) ? 16 : ((nv_has_fast_fp16(cc) && gqa_ratio == 6 && DV <= 256) ? 8 : INT_MAX);
-        const bool use_gqa_opt_hfma2 = mask && mask->ne[2] == 1 && max_bias == 0.0f && (Q->ne[1] <= gqa_limit_hfma2 || sparse_eligible) && K->ne[1] % FATTN_KQ_STRIDE == 0;
+        const bool use_gqa_opt_hfma2 = mask && mask->ne[2] == 1 && max_bias == 0.0f && (Q->ne[1] <= gqa_limit_hfma2 || sparse_eligible) && (i32_sel || K->ne[1] % FATTN_KQ_STRIDE == 0);
         if constexpr (DKQ == 64 || DKQ == 128 || DKQ == 256) {
             if (nv_has_fast_fp16(cc) && use_gqa_opt_hfma2 && gqa_ratio % 6 == 0) {
                 launch_fattn_tile_switch_ncols1_hfma2<DKQ, DV, 6, use_logit_softcap>(ctx, dst);
