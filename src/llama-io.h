@@ -28,6 +28,12 @@ public:
     virtual void read(void * dst, size_t size) = 0;
     virtual void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
+    // return true and skip queuing the write if dst already equals src byte-for-byte
+    virtual bool read_tensor_skip_if_equal(ggml_tensor * tensor, size_t offset, size_t size) {
+        read_tensor(tensor, offset, size);
+        return false;
+    }
+
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
 

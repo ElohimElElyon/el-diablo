@@ -138,9 +138,12 @@ private:
     void kpool_slots_reset();
     void kpool_slots_prune();
     int32_t kpool_slot_get_or_alloc(uint32_t rep, bool & allocated);
+    bool kpool_try_reuse_on_state_read(llama_seq_id seq_id, bool k_unchanged);
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+    std::unique_ptr<kpool_layout> kpool_lay_saved;
+    stale_pos_t mem_idx_stale_saved = stale_pos_clean();
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);

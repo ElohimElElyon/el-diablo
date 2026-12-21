@@ -2445,7 +2445,8 @@ void llama_kv_cache::state_read_sinfo(
            llama_seq_id   seq_id,
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
-const slot_info_vec_t *   sinfos_in) {
+const slot_info_vec_t *   sinfos_in,
+                 bool *   k_unchanged) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2470,6 +2471,10 @@ const slot_info_vec_t *   sinfos_in) {
     io.read(&n_stream_cur, sizeof(n_stream_cur));
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
+    }
+
+    if (k_unchanged) {
+        *k_unchanged = (state_k_ext != nullptr && seq_id >= 0);
     }
 
     // a whole-context restore replaces every stream, so the cache is emptied once here
@@ -2498,7 +2503,7 @@ const slot_info_vec_t *   sinfos_in) {
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
 
         try {
-            res = res && state_read_data(io, strm, cell_count, sinfo);
+            res = res && state_read_data(io, strm, cell_count, sinfo, k_unchanged);
         } catch (...) {
             res = false;
         }
@@ -2826,7 +2831,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, bool * k_unchanged) {
     auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
@@ -2909,7 +2914,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, base_off + (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            const size_t off = base_off + (size_t) r.from * k_size_row;
+            const size_t len = (size_t) (r.to - r.from) * k_size_row;
+            if (state_k_ext && k_unchanged) {
+                if (!io.read_tensor_skip_if_equal(k, off, len)) {
+                    *k_unchanged = false;
+                }
+            } else {
+                io.read_tensor(k, off, len);
+            }
         }
     }
 

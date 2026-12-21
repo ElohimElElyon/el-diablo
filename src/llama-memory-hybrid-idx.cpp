@@ -282,12 +282,18 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx->clear(data);
         if (compact_kpool) {
             if (data) {
+                kpool_lay_saved.reset();
                 for (auto & buf : kpool_pooled_bufs) {
                     ggml_backend_buffer_clear(buf.get(), 0);
                 }
                 for (auto & buf : kpool_raw_bufs) {
                     ggml_backend_buffer_clear(buf.get(), 0);
                 }
+            } else if (kpool_lay) {
+                // Keep layout metadata across clear(false) so an immediate state_read of
+                // unchanged raw host keys can reuse the intact VRAM pooled cache.
+                kpool_lay_saved = std::make_unique<kpool_layout>(*kpool_lay);
+                mem_idx_stale_saved = mem_idx_stale;
             }
             kpool_slots_reset();
         }
@@ -428,10 +434,16 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            bool k_unchanged = false;
+            const bool check_reuse = compact_kpool && seq_id >= 0 && (kpool_lay || kpool_lay_saved);
+            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn, check_reuse ? &k_unchanged : nullptr);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
-                mem_idx_stale_set(seq_id, 0);
+                if (!kpool_try_reuse_on_state_read(seq_id, k_unchanged)) {
+                    mem_idx_stale_set(seq_id, 0);
+                }
+            } else {
+                kpool_lay_saved.reset();
             }
         }
 
@@ -457,6 +469,7 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 
     if (mem_idx) {
         mem_idx->state_clear(seq_id);
+        kpool_lay_saved.reset();
         mem_idx_stale_set(seq_id, 0);
     }
 }
@@ -621,10 +634,63 @@ int32_t llama_memory_hybrid_idx::kpool_slot_get_or_alloc(uint32_t rep, bool & al
     return (int32_t) slot;
 }
 
+bool llama_memory_hybrid_idx::kpool_try_reuse_on_state_read(llama_seq_id seq_id, bool k_unchanged) {
+    std::unique_ptr<kpool_layout> saved = std::move(kpool_lay_saved);
+    if (!compact_kpool || seq_id < 0 || !k_unchanged || !mem_idx) {
+        return false;
+    }
+    const bool from_saved = (saved != nullptr);
+    const kpool_layout * snap = from_saved ? saved.get() : kpool_lay.get();
+    const stale_pos_t & stale_snap = from_saved ? mem_idx_stale_saved : mem_idx_stale;
+    if (!snap || stale_snap[seq_id] != POS_CLEAN) {
+        return false;
+    }
+
+    const auto & prev_cells = snap->seqs[seq_id].cells;
+    if (prev_cells.empty()) {
+        return false;
+    }
+
+    const uint32_t strm = mem_idx->get_n_stream() == 1 ? 0 : mem_idx->get_stream(seq_id);
+    const auto & sp = mem_idx->get_cells(strm).seq_pos_get(seq_id);
+    if (sp.empty() || sp.size() > prev_cells.size()) {
+        return false;
+    }
+
+    size_t i = 0;
+    for (const auto & pc : sp) {
+        if (pc != prev_cells[i++]) {
+            return false;
+        }
+    }
+
+    if (from_saved) {
+        bool has_other_pools = false;
+        kpool_lay = std::move(saved);
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (s != seq_id && !kpool_lay->seqs[s].pools.empty()) {
+                has_other_pools = true;
+                kpool_lay->seqs[s] = kpool_layout::seq();
+            }
+        }
+        compact_slots_dirty = has_other_pools;
+    } else {
+        compact_slots_dirty = false;
+    }
+
+    mem_idx_stale[seq_id] = POS_CLEAN;
+    if (sp.size() < prev_cells.size()) {
+        mem_idx_stale_set(seq_id, prev_cells[sp.size()].first);
+    }
+    return true;
+}
+
 // Pools are fixed by the positions relative to the sequence's first one, so the layout survives a plain
 // append. A sequence edit can regroup them, and mem_idx_stale tells us it happened.
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_update() {
     GGML_ASSERT(mem_idx != nullptr);
+
+    kpool_lay_saved.reset();
 
     if (!kpool_lay) {
         kpool_lay = std::make_unique<kpool_layout>();
@@ -663,6 +729,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
                     sq.pools.pop_back();
                 }
+                sq.n_slots_synced = std::min(sq.n_slots_synced, sq.pools.size());
                 sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
             }
             auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
@@ -676,6 +743,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         if (!keep) {
             sq.cells.assign(sp.begin(), sp.end());
             sq.pools.clear();
+            sq.n_slots_synced = 0;
             sq.j_next  = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
         }

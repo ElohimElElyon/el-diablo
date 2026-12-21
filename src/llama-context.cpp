@@ -3701,6 +3701,36 @@ public:
         buf_size -= size;
     }
 
+    bool read_tensor_skip_if_equal(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+
+        bool same = false;
+        if (tensor && tensor->buffer && ggml_backend_buffer_is_host(tensor->buffer)) {
+            // Read via backend API in L2-resident chunks so Meta host buffers never deref virtual tensor->data.
+            constexpr size_t k_chunk = 256 * 1024;
+            cmp_buf.resize(std::min(size, k_chunk));
+            same = true;
+            for (size_t pos = 0; pos < size; pos += k_chunk) {
+                const size_t n = std::min(k_chunk, size - pos);
+                ggml_backend_tensor_get(tensor, cmp_buf.data(), offset + pos, n);
+                if (memcmp(cmp_buf.data(), ptr + pos, n) != 0) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (!same) {
+            rinfos.push_back({tensor, (size_t) (ptr - base_ptr), size, offset});
+        }
+
+        ptr += size;
+        size_read += size;
+        buf_size -= size;
+        return same;
+    }
+
     void discard() override {
         rinfos.clear();
     }
@@ -3722,6 +3752,7 @@ private:
         size_t offset;
     };
     std::vector<read_info> rinfos;
+    std::vector<uint8_t> cmp_buf;
 };
 
 class llama_io_write_file : public llama_io_write_i {
