@@ -1057,6 +1057,19 @@
     - `27B-QAD NVFP4` (`MTP n=3`): `prose` `pp 114.0 -> 116.2`; `coding` graph reuse **`gr 30 -> 117 (4x)`**; **`repoedit`** **`pp 273.0 -> 275.8 (+1.0%)`**, **`tg 116.1 -> 125.8 t/s (+8.4%, ml 3.97 -> 9.57, ng 12.33)`**.
     - `768k` raw (`-c 786432 -b 1024 -ub 1024`): **PASS** (`87.4 / 58.9 t/s`). Note: `768k + MTP` OOMs (`+216 MiB` draft KV even with `-ctkd/-ctvd nvfp4`) under F16 pooled.
 
+- **Task 06: `RPC=16` `hc_up_u4` & Small-M `Q8_0_H2` Reuse (`110_a20d1d2`, code `a20d1d219`, 2026-12-21, KEPT)**:
+  - **Changes (`2 files, +74/-36`)**:
+    1. `ggml/src/ggml-cuda/nv130-norm-fp4.cu`: ran `q8_0_hc_up_pre_hfma2_u4_sm60` at `RPC=16` (`128` CTAs, `256` threads, `MIN_B=4`) for `WH2 && !WQ8` (including `BN=1`), using 16-lane aligned `hmask` (`0x0000ffffu` / `0xffff0000u`) reductions to eliminate the 64-CTA 1.14-wave tail on 56 SMs. Updated `hc_up` lookahead to drop `WRITE_Q8` when all non-bypassed `Q8_0` consumers are `batch<=4, ne[2]==1, ne[3]==1, K%32==0`.
+    2. `ggml/src/ggml-cuda/nv130-q-hfma2.cu`: allowed `q8_0_try_gemm_small_n_sm60` to serve small-M (`< min_m`) `!has_gate` `Q8_0 MUL_MAT` (e.g. GDN `ssm_beta_alpha_cat`, `M=32`) via `RPW=1, WARPS=1` (`grid=M, block=32`) strictly on `y_pack_cache_find` hit (returns `false` on miss).
+  - **Verification (`2x P100 150.00 W -sm tensor`, `bins/109_7411767` vs `bins/110_a20d1d2`)**:
+    - `cuobjdump`: `STACK:0 LOCAL:0` across `sm_60/61/75` (`72` hits, `0` bad); `hc_up_u4<1..4,0,0,1>` `REG:34/48/48/55`.
+    - `test-backend-ops` `MUL_MAT type_a=q8_0`: **`127/127 PASS`**.
+    - `Qwen4 UD-Q4_K_XL` PPL (`--no-backend-sampling`, `-c 256 -fa on`): `b=1` (`2` chunks) `5.3409 -> 5.2109 (+/- 0.80)`, `b=3` (`8` chunks) `7.4177 -> 7.3994 (+/- 0.59)`.
+    - `nsys` `Qwen4 MTP n=2` (`t04_mtp_new.sqlite` vs `t06_mtp_new.sqlite`, `NV_OPT_COMPACT_KPOOL=0`): `hc_up_u4<3, WQ8=1>` **`493 -> 0` calls**, `mul_mat_vec_q<Q8_0>` **`510 -> 0` calls**; `hc_up_u4<3>` **`12.46 / 13.36 -> 10.96 us (-12.0% / -18.0%)`**, `hc_up_u4<4>` **`15.06 / 15.75 -> 12.67 us (-15.9% / -19.6%)`**, `hc_up_u4<2>` **`11.09 / 11.47 -> 10.08 us (-9.1% / -12.1%)`**; `ssm_beta_alpha_cat` `BN=4` `6.57 -> 5.78 us`, `BN=2` `5.30 -> 5.25 us`, `BN=3` `5.00 -> 5.14 us`.
+    - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, r=3`): `pp2048` `1862.89 -> 1860.85` (`-0.11%`), **`pp4` `235.14 -> 240.65 (+2.34%)`**, **`pp3` `196.83 -> 203.27 (+3.27%)`**, `pp2` `149.34 -> 149.85 (+0.34%)`, **`pp1` `85.01 -> 86.57 (+1.84%)`**, **`tg128` `88.62 -> 89.87 (+1.41%)`**.
+    - `Qwen4` coding (`bench_trio_tensor.py --n-tokens 384`): pure `ver_ms` `none` **`11.75 -> 11.54 ms (-1.8%, 84.9 -> 86.4 t/s)`**, `mtp_n2` **`16.11 -> 15.76 ms (-2.2%, ms/rnd 18.78 -> 18.46, 122.1 -> 134.7 t/s with ml 2.29 -> 2.49)`**, `dflash2_n3` **`19.24 -> 18.62 ms (-3.2%, ms/rnd 23.36 -> 22.71, 94.2 -> 117.9 t/s with ml 2.20 -> 2.68)`**.
+  - **Dead-ends rejected (`mb_hc_t06.cu`, `mb_hc_t06b.cu`)**: `hc_down` `PF=1` (`15.90 vs 14.29 us`), `hc_up` `PF=1` (`12.59 vs 11.96 us`), `hc_down` `2w/4w/sk2/sk4` (all slower than `1w_32t_lb8_ldg` `14.29 us`), and TP-splitting `hc_up` (`+5.2 us` P2P AR > `2.36 us` saved).
+
 
 
 
