@@ -711,10 +711,17 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
             beta_val = __ldg(beta + gb_off);
         }
         if constexpr (PROLOGUE) {
-            const float scale_k = gdn_rms_norm_scale(k + qk_off, lane, rep.eps);
-            const float scale_q = gdn_rms_norm_scale(q + qk_off, lane, rep.eps);
-            const float sk = scale_k * rep.qk_scale;
-            const float sq = scale_q * rep.qk_scale;
+            float k_ss = 0.0f;
+            float q_ss = 0.0f;
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                k_ss = fmaf(k_reg[r].x, k_reg[r].x, fmaf(k_reg[r].y, k_reg[r].y, k_ss));
+                q_ss = fmaf(q_reg[r].x, q_reg[r].x, fmaf(q_reg[r].y, q_reg[r].y, q_ss));
+            }
+            k_ss = warp_reduce_sum<lanes_per_col>(k_ss);
+            q_ss = warp_reduce_sum<lanes_per_col>(q_ss);
+            const float sk = rsqrtf(k_ss * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
+            const float sq = rsqrtf(q_ss * (1.0f / 128.0f) + rep.eps) * rep.qk_scale;
 #pragma unroll
             for (int r = 0; r < pairs_per_lane; ++r) {
                 k_reg[r].x *= sk; k_reg[r].y *= sk;
