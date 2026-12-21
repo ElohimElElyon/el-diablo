@@ -574,7 +574,7 @@ static bool gdn_small_n_f2_ptrs_ok(
 // supporting optional rs_replay and inline alpha/beta gate fusion.
 // Keeps state s_shard[4] in registers across replay + all n_tokens (1 load/store).
 // ---------------------------------------------------------------------------
-template <bool FUSE_GATES, bool REPLAY, int NUM_WARPS>
+template <bool FUSE_GATES, bool REPLAY, int NUM_WARPS, bool PROLOGUE = false>
 #if NV130 || NV134
 __launch_bounds__(32 * NUM_WARPS, NUM_WARPS == 2 ? 16 : 8)
 #else
@@ -687,9 +687,13 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
         const float  * __restrict__ v_t = v + int64_t(sequence) * sv3 + int64_t(t) * sv2 + int64_t(h_idx) * sv1;
 
         float2 k_reg[pairs_per_lane];
+        float2 q_reg[pairs_per_lane];
 #pragma unroll
         for (int r = 0; r < pairs_per_lane; ++r) {
             k_reg[r] = __ldg(k2 + r * lanes_per_col + lane_in_col);
+            if constexpr (PROLOGUE) {
+                q_reg[r] = __ldg(q2 + r * lanes_per_col + lane_in_col);
+            }
         }
 
         float g_raw;
@@ -705,6 +709,20 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
             const int64_t gb_off = int64_t(sequence) * sb3 + int64_t(t) * sb2 + int64_t(h_idx) * sb1;
             g_raw    = __ldg(g + gb_off);
             beta_val = __ldg(beta + gb_off);
+        }
+        if constexpr (PROLOGUE) {
+            const float scale_k = gdn_rms_norm_scale(k + qk_off, lane, rep.eps);
+            const float scale_q = gdn_rms_norm_scale(q + qk_off, lane, rep.eps);
+            const float sk = scale_k * rep.qk_scale;
+            const float sq = scale_q * rep.qk_scale;
+#pragma unroll
+            for (int r = 0; r < pairs_per_lane; ++r) {
+                k_reg[r].x *= sk; k_reg[r].y *= sk;
+                q_reg[r].x *= sq; q_reg[r].y *= sq;
+            }
+            beta_val = 1.0f / (1.0f + expf(-beta_val));
+            const float alpha = g_raw + __ldg(rep.dt + h_idx);
+            g_raw = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * __ldg(rep.a + h_idx);
         }
         const float g_val = expf(g_raw);
         const float v_col = __ldg(v_t + col);
@@ -745,7 +763,7 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
             const int idx = r * lanes_per_col + lane_in_col;
             s_shard[r].x = fmaf(g_val, s_shard[r].x, k_reg[r].x * delta_col);
             s_shard[r].y = fmaf(g_val, s_shard[r].y, k_reg[r].y * delta_col);
-            const float2 qv = __ldg(q2 + idx);
+            const float2 qv = PROLOGUE ? q_reg[r] : __ldg(q2 + idx);
             attn_partial = fmaf(s_shard[r].x, qv.x, attn_partial);
             attn_partial = fmaf(s_shard[r].y, qv.y, attn_partial);
         }
@@ -1384,6 +1402,28 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
+        const int cc_pro = ggml_cuda_info().devices[ctx.device].cc;
+        if (nv_opt_gdn() && nv_is_130(cc_pro) && S_v == 128 && n_tokens >= 1 && n_tokens <= 8 &&
+                gdn_small_n_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq2, sq3, src_pend ? &rep : nullptr) &&
+                (((uintptr_t) q_d | (uintptr_t) k_d) & 15) == 0 && (sq1 & 3) == 0 && (sq2 & 3) == 0 && (sq3 & 3) == 0) {
+            const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+            const uint3 rq3_magic   = init_fastdiv_values(rq3);
+            const ggml_cuda_gdn_gate_fusion gf = {};
+            const dim3 grid_dims(H, n_seqs, 128 / (2 * 2));
+            const dim3 block_dims(32, 2, 1);
+            if (src_pend) {
+                gated_delta_net_small_n_f2_sm60<false, true, 2, true><<<grid_dims, block_dims, 0, stream>>>(
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                    neqk1_magic, rq3_magic, scale, rep, gf);
+            } else {
+                gated_delta_net_small_n_f2_sm60<false, false, 2, true><<<grid_dims, block_dims, 0, stream>>>(
+                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                    H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                    neqk1_magic, rq3_magic, scale, rep, gf);
+            }
+            return;
+        }
         if (src_pend) {
             launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
