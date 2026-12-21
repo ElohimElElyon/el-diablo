@@ -458,7 +458,20 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata) {
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
-    const std::string tensor_name = tensor->name;
+    std::string tensor_name = tensor->name;
+    // Strip "moe_cache." (and optional bank group index "<digits>.") so cached expert banks/views
+    // and their scales inherit the exact split state of the underlying model tensors.
+    if (tensor_name.compare(0, 10, "moe_cache.") == 0) {
+        size_t pos = 10;
+        size_t digit_end = pos;
+        while (digit_end < tensor_name.size() && tensor_name[digit_end] >= '0' && tensor_name[digit_end] <= '9') {
+            digit_end++;
+        }
+        if (digit_end > pos && digit_end < tensor_name.size() && tensor_name[digit_end] == '.') {
+            pos = digit_end + 1;
+        }
+        tensor_name.erase(0, pos);
+    }
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;

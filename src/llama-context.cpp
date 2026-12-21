@@ -1954,6 +1954,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = use_verify_2bucket ? gf_res_prev[sched_idx].get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
     ggml_backend_sched_t active_sched = (sched_idx == 0) ? sched_no_out.get() : sched.get();
+    const bool swap_sched = (active_sched != sched.get());
+    struct sched_swap_guard {
+        ggml_backend_sched_ptr & a;
+        ggml_backend_sched_ptr & b;
+        bool active;
+        sched_swap_guard(ggml_backend_sched_ptr & a, ggml_backend_sched_ptr & b, bool active) : a(a), b(b), active(active) {
+            if (active) std::swap(a, b);
+        }
+        ~sched_swap_guard() {
+            if (active) std::swap(a, b);
+        }
+    } swap_guard(sched, sched_no_out, swap_sched);
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -2017,14 +2029,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     last_gf_sched_idx = sched_idx;
-    const bool swap_sched = (active_sched != sched.get());
-    if (swap_sched) {
-        std::swap(sched, sched_no_out);
-    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (swap_sched) {
-        std::swap(sched, sched_no_out);
-    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

@@ -8,6 +8,9 @@
 
 #include "ggml-cpp.h"
 
+extern "C" bool           ggml_backend_is_meta            (ggml_backend_t backend);
+extern "C" ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -679,10 +682,13 @@ struct moe_cache_reader {
         stage & st = it->second;
 
         // the workers are idle between uploads
+        const bool is_meta = ggml_backend_is_meta(backend);
         pieces.clear();
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
-            if (f == nullptr) {
+            const size_t skew0 = f ? (size_t) (r.src - f->addr) & (f->align - 1) : 0;
+            // On Meta TP, keep each uploaded range expert-aligned (do not slice mid-row across direct I/O slots).
+            if (f == nullptr || (is_meta && (r.size + skew0 > slot_size || r.offs % r.dst->nb[2] != 0 || r.size % r.dst->nb[2] != 0))) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
@@ -998,7 +1004,7 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
-            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU || dev_type == GGML_BACKEND_DEVICE_TYPE_META) {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
@@ -1006,9 +1012,6 @@ struct llama_moe_cache::impl {
         }
         if (devices.empty()) {
             throw std::runtime_error("MoE cache requires a GPU backend");
-        }
-        if (model.has_meta_device()) {
-            throw std::runtime_error("MoE cache does not support tensor parallelism");
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
@@ -1320,7 +1323,11 @@ struct llama_moe_cache::impl {
                 if (g.n_slots == 0) {
                     continue;
                 }
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                ggml_backend_t reg_backend = devices[g.id].backend;
+                if (ggml_backend_is_meta(reg_backend)) {
+                    reg_backend = ggml_backend_meta_simple_backend(reg_backend, 0);
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(reg_backend));
                 auto & experts = reg_experts[reg];
                 for (int32_t il : g.layers) {
                     experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
