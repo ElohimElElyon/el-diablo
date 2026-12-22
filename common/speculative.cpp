@@ -2205,7 +2205,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (opt_fuse_catchup && did_draft_prev &&
                     n_tokens >= 1 && n_tokens <= this->n_max + 1 &&
                     i_batch_beg[0] == 0 && i_batch_end[0] == n_tokens - 1 &&
-                    batch_in.tokens[0].id == draft_tok0 && batch_in.tokens[0].pos[0] == draft_pos0) {
+                    batch_in.tokens[0].id == draft_tok0 && batch_in.tokens[0].pos[0] == draft_pos0 &&
+                    llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0) >= draft_pos0) {
                 bool all_ids_seq0 = true;
                 for (int k = 0; k < n_tokens; ++k) {
                     if (batch_in.tokens[k].id == LLAMA_TOKEN_NULL || batch_in.tokens[k].seq_id != 0) {
@@ -2344,6 +2345,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (n_acc <= 0) {
             return;
         }
+        // Guard against stale pending verify tokens when ctx_dft was cleared,
+        // rolled back, or restored to another position between requests.
+        if (verify_toks.empty() || llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0) != verify_toks[0].pos) {
+            verify_toks.clear();
+            accepted_n = 0;
+            return;
+        }
         batch.clear();
         for (int32_t k = 1; k <= n_acc; ++k) {
             const int32_t idx = batch.add(verify_toks[k].id, verify_toks[k].pos, 0, false);
@@ -2398,7 +2406,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (seq_id == 0 && fused_pending) {
                 const int32_t n_acc = std::min<int32_t>(accepted_n, std::max<int32_t>(0, (int32_t) verify_toks.size() - 1));
-                if (dp.pos0 == draft_pos0 + n_acc + 1) {
+                if (dp.pos0 == draft_pos0 + n_acc + 1 &&
+                        llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0) == draft_pos0) {
                     for (int32_t k = 1; k <= n_acc; ++k) {
                         const int32_t fidx = batch.add(verify_toks[k].id, verify_toks[k].pos, 0, false);
                         if (dev_rows) {
