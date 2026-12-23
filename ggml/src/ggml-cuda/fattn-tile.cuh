@@ -500,7 +500,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         const int k_VKQ_max,
         const int col_Q_0,
         const fattn_bias_indexed bias,
-        const int32_t * const __restrict__ rows) {
+        const int32_t * const __restrict__ rows,
+        const int64_t cm_seq_off = 0) {
     constexpr int cpy_nb = 16;
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -561,7 +562,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             }
 
             if (!oob_check || i_KQ < k_VKQ_sup) {
-                if (bias_indexed || ncols2 > 1 || mask) {
+                if (bias.cmask.enabled()) {
+                    const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
+                    __builtin_assume(k >= 0);
+                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope * bias.cmask.value(j, k, cm_seq_off);
+                } else if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
                     const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
@@ -814,7 +819,10 @@ static __global__ void flash_attn_tile(
     const T_K   * K_h2 = K + s13*sequence + s12*(head0 / gqa_ratio);
     const T_V   * V_h2 = V + s23*sequence + s22*(head0 / gqa_ratio); // K and V have same shape
 
-    const half * maskh = bias_indexed || mask ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
+    const bool is_cmask = bias.cmask.enabled();
+    const int64_t cm_seq_off = is_cmask ? (int64_t(sequence % ne33) * s33) : 0;
+
+    const half * maskh = bias_indexed || (!is_cmask && mask) ? mask + s33*(sequence % ne33) + s32*(head0 % ne32) : nullptr;
 
     const int stride_K2   = s11;
     const int stride_V2   = s21;
@@ -916,14 +924,14 @@ static __global__ void flash_attn_tile(
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows, cm_seq_off);
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
             constexpr bool oob_check = true;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows, cm_seq_off);
         }
     } else {
         // Branch without out-of-bounds checks.
@@ -931,7 +939,7 @@ static __global__ void flash_attn_tile(
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
-                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows);
+                stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows, cm_seq_off);
         }
     }
 
@@ -1613,7 +1621,11 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
         T_acc * const VKQ,
         const int k_VKQ_0,
         const int k_VKQ_max,
-        const int32_t * const GGML_CUDA_RESTRICT rows = nullptr) {
+        const int32_t * const GGML_CUDA_RESTRICT rows,
+        const bool is_cmask,
+        const int64_t cm_seq_off,
+        const fattn_cmask & cm,
+        const int (&q_rows)[(ncols1*ncols2) > nwarps ? (ncols1*ncols2)/nwarps : 1]) {
     constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     constexpr int ncols  = ncols1*ncols2;
@@ -1667,8 +1679,14 @@ static __device__ __forceinline__ void flash_attn_tile_iter_hfma2(
             }
             if (!oob_check || i_KQ < k_VKQ_sup) {
                 const int k = use_sparse ? rows[i_KQ] : (k_VKQ_0 + i_KQ);
-                KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += mask_rows[jc0] ?
-                    slope*__half2float(mask_rows[jc0][k]) : 0.0f;
+                if (is_cmask) {
+                    if (!cm.is_visible(q_rows[jc0], k, cm_seq_off)) {
+                        KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = -INFINITY;
+                    }
+                } else {
+                    KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += mask_rows[jc0] ?
+                        slope*__half2float(mask_rows[jc0][k]) : 0.0f;
+                }
                 KQ_max_new[jc0] = fmaxf(KQ_max_new[jc0], KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] + FATTN_KQ_MAX_OFFSET);
             }
         }
@@ -1910,7 +1928,9 @@ static __global__ void flash_attn_tile_hfma2(
     const float * Q_f   = (const float *) (Q + nb03*sequence + nb02*head0);
     const half2 * K_h2  = (const half2 *) (K + nb13*sequence + nb12*(head0 / gqa_ratio));
     const half2 * V_h2  = (const half2 *) (V + nb23*sequence + nb22*(head0 / gqa_ratio));
-    const half  * maskh = mask ? (const half *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32)) : nullptr;
+    const bool is_cmask = bias.cmask.enabled();
+    const int64_t cm_seq_off = is_cmask ? (int64_t(sequence % ne33) * s33) : 0;
+    const half  * maskh = (mask && !is_cmask) ? (const half *) (mask + nb33*(sequence % ne33) + nb32*(head0 % ne32)) : nullptr;
 
     const int stride_K2   = kv_f8 ? nb11 : (nb11 / sizeof(half2));
     const int stride_V2   = kv_f8 ? nb21 : (nb21 / sizeof(half2));
@@ -2000,25 +2020,28 @@ static __global__ void flash_attn_tile_hfma2(
     __syncthreads();
 
     const half * mask_rows[cpw];
+    int q_rows[cpw];
     if constexpr (ncols1 == 1) {
         const int j = fastmodulo(col_Q_0, ne01);
         const half * mask_row = maskh ? (maskh + int64_t(j)*stride_mask) : nullptr;
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             mask_rows[jc0] = mask_row;
+            q_rows[jc0]    = j;
         }
     } else {
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             const int j = fastmodulo(col_Q_0 + (jc0 + (threadIdx.y / np)*cpw)/ncols2, ne01);
             mask_rows[jc0] = maskh ? (maskh + int64_t(j)*stride_mask) : nullptr;
+            q_rows[jc0]    = j;
         }
     }
 
     static_assert(!use_sparse || ncols1 == 1, "bad sparse configuration");
 
     const int64_t list = use_sparse ? int64_t(sequence % ne33)*gridDim.x + blockIdx.x : 0;
-    const bool i32_sel = use_sparse && maskh == nullptr;
+    const bool i32_sel = use_sparse && maskh == nullptr && !is_cmask;
     const int64_t row_stride = i32_sel ? (int64_t) stride_mask : (int64_t) ne11;
     const int32_t * rows = use_sparse ? KV_max + list*row_stride : nullptr;
     const int k_VKQ_max = use_sparse
@@ -2030,7 +2053,7 @@ static __global__ void flash_attn_tile_hfma2(
             constexpr bool oob_check = true;
             flash_attn_tile_iter_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8, true>
                 (Q_tmp, K_h2, V_h2, mask_rows,
-                logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, rows + k_VKQ_0);
+                logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, rows + k_VKQ_0, is_cmask, cm_seq_off, bias.cmask, q_rows);
         }
     } else {
         const int64_t K_elem_bytes = kv_f8 ? 1 : sizeof(half2);
@@ -2044,7 +2067,7 @@ static __global__ void flash_attn_tile_hfma2(
                 constexpr bool oob_check = false;
                 flash_attn_tile_iter_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8>
                     (Q_tmp, reinterpret_cast<const half2 *>(K_iter), reinterpret_cast<const half2 *>(V_iter), mask_rows,
-                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max);
+                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, nullptr, is_cmask, cm_seq_off, bias.cmask, q_rows);
                 k_VKQ_0 += gridDim.y*nbatch_fa;
                 K_iter += K_step;
                 V_iter += V_step;
@@ -2053,14 +2076,14 @@ static __global__ void flash_attn_tile_hfma2(
                 constexpr bool oob_check = true;
                 flash_attn_tile_iter_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8>
                     (Q_tmp, reinterpret_cast<const half2 *>(K_iter), reinterpret_cast<const half2 *>(V_iter), mask_rows,
-                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max);
+                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, nullptr, is_cmask, cm_seq_off, bias.cmask, q_rows);
             }
         } else {
             for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa, K_iter += K_step, V_iter += V_step) {
                 constexpr bool oob_check = false;
                 flash_attn_tile_iter_hfma2<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, kv_f8>
                     (Q_tmp, reinterpret_cast<const half2 *>(K_iter), reinterpret_cast<const half2 *>(V_iter), mask_rows,
-                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max);
+                    logit_softcap, slope, KQ, KV_tmp, stride_K2, stride_V2, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, nullptr, is_cmask, cm_seq_off, bias.cmask, q_rows);
             }
         }
     }
@@ -2253,7 +2276,7 @@ static void launch_fattn_tile_switch_ncols1_hfma2(ggml_backend_cuda_context & ct
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
         const ggml_tensor * mask = dst->src[3];
-        const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
+        const bool i32_sel = mask && mask->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_has_cmask(dst);
         if (i32_sel || ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
             const int nwarps    = ggml_cuda_fattn_tile_get_nthreads (DKQ, DV, ncols2, cc) / warp_size;
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc);
@@ -2378,7 +2401,7 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     const int  cc     = ggml_cuda_info().devices[id].cc;
     const bool has_tc = ggml_cuda_info().devices[id].has_tensor_cores;
     const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(cc);
-    const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
+    const bool i32_sel = mask && mask->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_has_cmask(dst);
     const bool sparse_eligible =
 #if !defined(GGML_USE_MUSA)
         !use_logit_softcap && (i32_sel || ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV));

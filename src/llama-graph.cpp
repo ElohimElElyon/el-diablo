@@ -30,6 +30,36 @@
 
 // dedup helpers
 
+static int32_t build_cmask_flags(
+        const llama_hparams & hparams,
+        bool causal_attn,
+        bool is_2d,
+        llama_swa_type swa_type) {
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+        causal_attn = (swa_type == LLAMA_SWA_TYPE_NONE);
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_DENSE_ONLY) {
+        causal_attn = (swa_type != LLAMA_SWA_TYPE_NONE);
+    }
+    int32_t flags = GGML_FA_CMASK_ENABLED;
+    if (causal_attn) {
+        flags |= GGML_FA_CMASK_CAUSAL;
+    }
+    if (is_2d) {
+        flags |= GGML_FA_CMASK_IS_2D;
+    }
+    switch (swa_type) {
+        case LLAMA_SWA_TYPE_NONE:      break;
+        case LLAMA_SWA_TYPE_STANDARD:  flags |= GGML_FA_CMASK_SWA_STANDARD;  break;
+        case LLAMA_SWA_TYPE_CHUNKED:   flags |= GGML_FA_CMASK_SWA_CHUNKED;   break;
+        case LLAMA_SWA_TYPE_SYMMETRIC: flags |= GGML_FA_CMASK_SWA_SYMMETRIC; break;
+    }
+    if (!causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && swa_type != LLAMA_SWA_TYPE_NONE) {
+        flags |= GGML_FA_CMASK_SWA_FULL_SPAN;
+    }
+    return flags;
+}
+
 static ggml_tensor * build_attn_inp_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
@@ -87,6 +117,21 @@ static bool can_reuse_attn_mask(
     }
 
     if (!use_rows) {
+        const auto n_kv     = mctx->get_n_kv();
+        const auto n_tokens = ubatch.n_tokens;
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const auto n_tps    = n_tokens / n_stream;
+        const bool want_cmask = cparams.fused_fa_cmask && !attn_mask.block_uniform;
+        if (want_cmask != attn_mask.cmask) {
+            return false;
+        }
+        if (attn_mask.cmask) {
+            return attn_mask.cmask_n_kv == (int32_t) n_kv &&
+                   attn_mask.cmask_n_q  == (int32_t) n_tps &&
+                   attn_mask.raw->ne[3] == (int64_t) n_stream &&
+                   attn_mask.cmask_is_2d == ubatch.is_pos_2d() &&
+                   attn_mask.cmask_causal == cparams.causal_attn;
+        }
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
@@ -106,14 +151,38 @@ static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_hparams & hparams,
+        const llama_cparams & cparams,
+        llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
 
-    if (n_kv_rows == 0) {
+    if (n_kv_rows == 0 && cparams.fused_fa_cmask) {
+        const auto n_kv     = (int32_t) mctx->get_n_kv();
+        const auto n_tokens = ubatch.n_tokens;
+        const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
+        const auto n_tps    = (int32_t) (n_tokens / n_stream);
+        const bool is_2d    = ubatch.is_pos_2d();
+        const int32_t kv_stride = is_2d ? 4 : 2;
+        const int32_t q_stride  = is_2d ? 5 : 3;
+        const int64_t elems_per_stream = int64_t(n_kv) * kv_stride + int64_t(n_tps) * q_stride;
+
+        attn_mask.rows = nullptr;
+        attn_mask.raw  = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, elems_per_stream, 1, 1, n_stream);
+        ggml_set_input(attn_mask.raw);
+        ggml_set_name(attn_mask.raw, "attn_inp_kq_cmask");
+
+        attn_mask.cmask        = true;
+        attn_mask.cmask_causal = cparams.causal_attn;
+        attn_mask.cmask_is_2d  = is_2d;
+        attn_mask.cmask_flags  = build_cmask_flags(hparams, cparams.causal_attn, is_2d, swa_type);
+        attn_mask.cmask_n_swa  = (int32_t) hparams.n_swa;
+        attn_mask.cmask_n_kv   = n_kv;
+        attn_mask.cmask_n_q    = n_tps;
+    } else if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
@@ -3211,7 +3280,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         const llm_attn_mask * cmask_info) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3256,6 +3326,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        }
+        if (cmask_info && cmask_info->cmask) {
+            ggml_flash_attn_ext_set_cmask(cur, cmask_info->cmask_flags, cmask_info->cmask_n_swa,
+                                          cmask_info->cmask_n_kv, cmask_info->cmask_n_q);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -3474,7 +3548,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, hparams, cparams, LLAMA_SWA_TYPE_NONE);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3570,7 +3644,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), &inp->self_attn_mask);
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {
@@ -3860,8 +3934,9 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
+    const auto & mask_info = is_swa ? inp->self_attn_mask_swa : inp->self_attn_mask;
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), &mask_info);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4117,7 +4192,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, hparams, cparams, LLAMA_SWA_TYPE_NONE);
     }
 
     {
@@ -4126,7 +4201,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, hparams, cparams, hparams.swa_type);
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -4471,14 +4546,14 @@ llm_graph_input_mem_hybrid_iswa * llm_graph_context::build_inp_mem_hybrid_iswa()
         inp_attn->self_k_idxs = attn_ctx->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs = attn_ctx->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, cparams);
+        inp_attn->self_attn_mask = build_attn_inp_attn_mask(ctx0, attn_ctx->get_base(), ubatch, hparams, cparams, LLAMA_SWA_TYPE_NONE);
     }
 
     {
         inp_attn->self_k_idxs_swa = attn_ctx->get_swa()->build_input_k_idxs(ctx0, ubatch);
         inp_attn->self_v_idxs_swa = attn_ctx->get_swa()->build_input_v_idxs(ctx0, ubatch);
 
-        inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, cparams);
+        inp_attn->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, attn_ctx->get_swa(), ubatch, hparams, cparams, hparams.swa_type);
     }
 
     inp_attn->self_k_rot = attn_ctx->get_base()->get_k_rot();

@@ -271,7 +271,9 @@ static __global__ void flash_attn_ext_vec(
 #endif // V_DOT2_F32_F16_AVAILABLE
     }
 
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+            const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const bool is_cmask = bias.cmask.enabled();
+    const int64_t cm_seq_off = is_cmask ? (int64_t(sequence % ne33) * s33) : 0;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows) {
         K += blockIdx.y*nthreads * s11;
@@ -306,8 +308,8 @@ static __global__ void flash_attn_ext_vec(
                 }
 
                 if constexpr (!bias_indexed) {
-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
+                    if ((mask || is_cmask) && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                        sum += slope*(is_cmask ? bias.cmask.value(ic0 + j, k_VKQ_0 + i_KQ, cm_seq_off) : __half2float(maskh[j*ne11 + i_KQ]));
                     }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -934,7 +936,24 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
     }
 
-    const bool i32_sel = (mask == nullptr && KV_max != nullptr && ne31 > 0);
+    const bool is_cmask = bias.cmask.enabled();
+    const int64_t cm_seq_off = is_cmask ? (int64_t(sequence % ne33) * s33) : 0;
+    int32_t cm_q_p1[ncols1 > 0 ? ncols1 : 1];
+    uint32_t cm_q_sb[ncols1 > 0 ? ncols1 : 1];
+    int32_t cm_q_x[ncols1 > 0 ? ncols1 : 1];
+    int32_t cm_q_y[ncols1 > 0 ? ncols1 : 1];
+    int32_t cm_q_sm[ncols1 > 0 ? ncols1 : 1];
+    if (is_cmask) {
+#pragma unroll
+        for (int jq = 0; jq < ncols1; ++jq) {
+            if (ncols1 == 1 || col_Q_0 + jq < int(ne01.z)) {
+                bias.cmask.preload_q(col_Q_0 + jq, cm_seq_off, cm_q_p1[jq], cm_q_sb[jq], cm_q_x[jq], cm_q_y[jq], cm_q_sm[jq]);
+            } else {
+                cm_q_p1[jq] = 0; cm_q_sb[jq] = 0u; cm_q_x[jq] = 0; cm_q_y[jq] = 0; cm_q_sm[jq] = INT32_MAX;
+            }
+        }
+    }
+    const bool i32_sel = (mask == nullptr && !is_cmask && KV_max != nullptr && ne31 > 0);
     const int64_t sel_stride = i32_sel ? int64_t(s31) : 0;
     const int64_t sel_list   = i32_sel ? (int64_t(sequence % ne33)*ne01.z + col_Q_0) : 0;
     const int32_t * sel_rows = i32_sel ? (KV_max + sel_list*sel_stride) : nullptr;
@@ -958,13 +977,25 @@ static __global__ void flash_attn_ext_vec_hfma2(
         // Sparse-mask fast skip: build a warp-wide active bitmask of rows whose mask is not FP16 -inf (0xFC00).
         // Skips entire 32-row tiles when all masked out, plus dead K loads and dead V rows inside mixed tiles.
         uint32_t warp_active = 0xffffffffu;
-        if (mask || i32_sel) {
+        if (mask || i32_sel || is_cmask) {
             const int m_idx = threadIdx.y*WARP_SIZE + threadIdx.x;
             bool row_alive = false;
             if (i32_sel) {
                 row_alive = (k_VKQ_0 + m_idx < k_VKQ_max);
             } else if (k_VKQ_0 + m_idx < ne11) {
-                if constexpr (ncols2 > 1 && ncols1 == 1) {
+                if (is_cmask) {
+                    const int k_abs = k_VKQ_0 + m_idx;
+                    if constexpr (ncols2 > 1 && ncols1 == 1) {
+                        row_alive = bias.cmask.is_visible_preloaded(cm_q_p1[0], cm_q_sb[0], cm_q_x[0], cm_q_y[0], cm_q_sm[0], k_abs, cm_seq_off);
+                    } else {
+#pragma unroll
+                        for (int jq = 0; jq < ncols1; ++jq) {
+                            if (ncols1 == 1 || col_Q_0 + jq < int(ne01.z)) {
+                                row_alive |= bias.cmask.is_visible_preloaded(cm_q_p1[jq], cm_q_sb[jq], cm_q_x[jq], cm_q_y[jq], cm_q_sm[jq], k_abs, cm_seq_off);
+                            }
+                        }
+                    }
+                } else if constexpr (ncols2 > 1 && ncols1 == 1) {
                     row_alive = (__half_as_ushort(__ldg(&maskh[m_idx])) != 0xFC00u);
                 } else {
 #pragma unroll
@@ -993,7 +1024,7 @@ static __global__ void flash_attn_ext_vec_hfma2(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0, K_cur += nb11_u32) {
             const int i_KQ_in_warp = (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const int i_KQ = threadIdx.y*WARP_SIZE + i_KQ_in_warp;
-            const bool kq_alive = (!mask && !i32_sel) || ((warp_active >> i_KQ_in_warp) & 1u) != 0u;
+            const bool kq_alive = (!mask && !i32_sel && !is_cmask) || ((warp_active >> i_KQ_in_warp) & 1u) != 0u;
             const char * K_row = (i32_sel && kq_alive) ? (K_base + int64_t(sel_rows[k_VKQ_0 + i_KQ])*nb11) : K_cur;
 
             if constexpr (fast_f8_k || (fast_fp4_k && fast_hfma2_kv)) {
@@ -1020,7 +1051,9 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         sums[j] = 0.0f;
                     }
                 }
-                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
+                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && (mask || is_cmask)) ?
+                    (is_cmask ? (bias.cmask.is_visible_preloaded(cm_q_p1[0], cm_q_sb[0], cm_q_x[0], cm_q_y[0], cm_q_sm[0], k_VKQ_0 + i_KQ, cm_seq_off) ? 0.0f : -INFINITY)
+                              : __half2float(maskh[i_KQ])) : 0.0f;
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
                     float sum = warp_reduce_sum<nthreads_KQ>(sums[j]);
@@ -1030,8 +1063,17 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         if (use_logit_softcap) {
                             sum = logit_softcap*tanhf(sum);
                         }
-                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                            sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        if ((mask || is_cmask) && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            if constexpr (ncols2 > 1 && ncols1 == 1) {
+                                sum += mask_val;
+                            } else if (is_cmask) {
+                                const int jq = j / ncols2;
+                                if (!bias.cmask.is_visible_preloaded(cm_q_p1[jq], cm_q_sb[jq], cm_q_x[jq], cm_q_y[jq], cm_q_sm[jq], k_VKQ_0 + i_KQ, cm_seq_off)) {
+                                    sum = -INFINITY;
+                                }
+                            } else {
+                                sum += slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                            }
                         }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -1049,7 +1091,9 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         sums[j] = 0.0f;
                     }
                 }
-                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && mask) ? __half2float(maskh[i_KQ]) : 0.0f;
+                const float mask_val = (kq_alive && ncols2 > 1 && ncols1 == 1 && (mask || is_cmask)) ?
+                    (is_cmask ? (bias.cmask.is_visible_preloaded(cm_q_p1[0], cm_q_sb[0], cm_q_x[0], cm_q_y[0], cm_q_sm[0], k_VKQ_0 + i_KQ, cm_seq_off) ? 0.0f : -INFINITY)
+                              : __half2float(maskh[i_KQ])) : 0.0f;
 #pragma unroll
                 for (int j = 0; j < ncols; ++j) {
                     float sum = warp_reduce_sum<nthreads_KQ>(sums[j]);
@@ -1059,8 +1103,17 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         if (use_logit_softcap) {
                             sum = logit_softcap*tanhf(sum);
                         }
-                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                            sum += (ncols2 > 1 && ncols1 == 1) ? mask_val : slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        if ((mask || is_cmask) && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            if constexpr (ncols2 > 1 && ncols1 == 1) {
+                                sum += mask_val;
+                            } else if (is_cmask) {
+                                const int jq = j / ncols2;
+                                if (!bias.cmask.is_visible_preloaded(cm_q_p1[jq], cm_q_sb[jq], cm_q_x[jq], cm_q_y[jq], cm_q_sm[jq], k_VKQ_0 + i_KQ, cm_seq_off)) {
+                                    sum = -INFINITY;
+                                }
+                            } else {
+                                sum += slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                            }
                         }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -1079,8 +1132,8 @@ static __global__ void flash_attn_ext_vec_hfma2(
                         if (use_logit_softcap) {
                             sum = logit_softcap*tanhf(sum);
                         }
-                        if (mask && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
-                            sum += slope*__half2float(maskh[(j / ncols2)*ne11 + i_KQ]);
+                        if ((mask || is_cmask) && (ncols1 == 1 || col_Q_0 + (j / ncols2) < int(ne01.z))) {
+                            sum += slope*(is_cmask ? bias.cmask.value(col_Q_0 + (j / ncols2), k_VKQ_0 + i_KQ, cm_seq_off) : __half2float(maskh[(j / ncols2)*ne11 + i_KQ]));
                         }
                     }
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -1524,7 +1577,7 @@ void ggml_cuda_flash_attn_ext_vec_case_impl_hfma2(ggml_backend_cuda_context & ct
         : flash_attn_ext_vec_hfma2<D, cols_per_block, type_K, type_V, use_logit_softcap, ncols2, false>;
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
-    const bool i32_sel = dst->src[3] && dst->src[3]->type == GGML_TYPE_I32;
+    const bool i32_sel = dst->src[3] && dst->src[3]->type == GGML_TYPE_I32 && !ggml_flash_attn_ext_has_cmask(dst);
     const int nbatch_fa = i32_sel ? nthreads : D;
     constexpr size_t nbytes_shared = 0;
     launch_fattn<D, cols_per_block, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, i32_sel);

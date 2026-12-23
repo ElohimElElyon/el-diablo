@@ -1936,6 +1936,82 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
+        if (attn_mask.cmask) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.raw->buffer));
+            const int32_t n_kv     = attn_mask.cmask_n_kv;
+            const int32_t n_q      = attn_mask.cmask_n_q;
+            const int32_t n_stream = (int32_t) attn_mask.raw->ne[3];
+            const bool    is_2d    = attn_mask.cmask_is_2d;
+            const int32_t kv_stride = is_2d ? 4 : 2;
+            const int32_t q_stride  = is_2d ? 5 : 3;
+            const int64_t s33       = attn_mask.raw->nb[3] / sizeof(int32_t);
+            GGML_ASSERT((int64_t) ubatch->n_tokens == (int64_t) n_stream * n_q);
+
+            llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+            std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
+            uint32_t seq_first[LLAMA_MAX_SEQ];
+            std::fill(seq_first, seq_first + LLAMA_MAX_SEQ, ubatch->n_tokens);
+            for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
+                seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
+            }
+
+            int32_t * out_all = (int32_t *) attn_mask.raw->data;
+            for (int32_t s = 0; s < n_stream; ++s) {
+                int32_t * base = out_all + int64_t(s) * s33;
+                int32_t * kv_p = base;
+                int32_t * q_p  = base + int64_t(n_kv) * kv_stride;
+                const llama_seq_id stream_seq = ubatch->seq_id[s * n_q][0];
+                const auto & cells = v_cells.at(seq_to_stream[stream_seq]);
+                const int32_t n_cells = std::min<int32_t>(n_kv, (int32_t) cells.size());
+                for (int32_t j = 0; j < n_cells; ++j) {
+                    if (cells.is_empty(j)) {
+                        kv_p[j * kv_stride + 0] = -1;
+                        kv_p[j * kv_stride + 1] = 0;
+                        if (is_2d) {
+                            kv_p[j * kv_stride + 2] = 0;
+                            kv_p[j * kv_stride + 3] = 0;
+                        }
+                    } else {
+                        uint32_t sbits = 0u;
+                        for (int sid = 0; sid < 32; ++sid) {
+                            if (cells.seq_has(j, sid)) {
+                                sbits |= (1u << sid);
+                            }
+                        }
+                        kv_p[j * kv_stride + 0] = cells.pos_get(j);
+                        kv_p[j * kv_stride + 1] = (int32_t) sbits;
+                        if (is_2d) {
+                            const auto & ext = cells.ext_get(j);
+                            kv_p[j * kv_stride + 2] = ext.x;
+                            kv_p[j * kv_stride + 3] = ext.y;
+                        }
+                    }
+                }
+                for (int32_t j = n_cells; j < n_kv; ++j) {
+                    kv_p[j * kv_stride + 0] = -1;
+                    kv_p[j * kv_stride + 1] = 0;
+                    if (is_2d) {
+                        kv_p[j * kv_stride + 2] = 0;
+                        kv_p[j * kv_stride + 3] = 0;
+                    }
+                }
+                for (int32_t ii = 0; ii < n_q; ++ii) {
+                    const uint32_t i = uint32_t(s * n_q + ii);
+                    const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                    const uint32_t iq = attn_mask.block_uniform ? seq_first[seq_id] : i;
+                    q_p[ii * q_stride + 0] = ubatch->pos[iq];
+                    q_p[ii * q_stride + 1] = seq_id;
+                    q_p[ii * q_stride + 2] = seq_pos_min[seq_id];
+                    if (is_2d) {
+                        q_p[ii * q_stride + 3] = ubatch->pos[iq + ubatch->n_tokens * 2]; // x
+                        q_p[ii * q_stride + 4] = ubatch->pos[iq + ubatch->n_tokens];     // y
+                    }
+                }
+            }
+            return;
+        }
         ggml_tensor * dst = attn_mask.raw;
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 

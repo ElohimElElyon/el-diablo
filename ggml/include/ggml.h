@@ -2312,6 +2312,27 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Compact inline mask mode flags for GGML_OP_FLASH_ATTN_EXT (stored in op_params[5]).
+    // When set, src[3] is a compact GGML_TYPE_I32 descriptor tensor instead of a dense [n_kv, n_q] F16 mask.
+    enum ggml_flash_attn_cmask_flags {
+        GGML_FA_CMASK_NONE          = 0,
+        GGML_FA_CMASK_ENABLED       = 1 << 0,
+        GGML_FA_CMASK_CAUSAL        = 1 << 1,
+        GGML_FA_CMASK_IS_2D         = 1 << 2,
+        GGML_FA_CMASK_SWA_STANDARD  = 1 << 3,
+        GGML_FA_CMASK_SWA_CHUNKED   = 1 << 4,
+        GGML_FA_CMASK_SWA_SYMMETRIC = 1 << 5,
+        GGML_FA_CMASK_SWA_FULL_SPAN = 1 << 6,
+    };
+
+    GGML_API void ggml_flash_attn_ext_set_cmask(
+            struct ggml_tensor * a,
+            int32_t              flags,
+            int32_t              n_swa,
+            int32_t              n_kv,
+            int32_t              n_q);
+    GGML_API bool ggml_flash_attn_ext_has_cmask(const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

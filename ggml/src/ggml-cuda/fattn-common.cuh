@@ -21,15 +21,151 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+struct fattn_cmask {
+    const int32_t * kv;       // [n_kv * kv_stride] per-stream
+    const int32_t * q;        // [n_q  * q_stride]  per-stream
+    int32_t flags;            // ggml_flash_attn_cmask_flags
+    int32_t n_swa;
+    int32_t n_kv;
+    int32_t n_q;
+    int32_t kv_stride;        // 2 (pos, seq) or 4 (pos, seq, x, y)
+    int32_t q_stride;         // 3 (p1, seq_id, seq_pos_min) or 5 (+ p1_x, p1_y)
+    int32_t s33;              // int32 elements per stream
+
+    __device__ __forceinline__ bool enabled() const {
+        return (flags & GGML_FA_CMASK_ENABLED) != 0 && kv != nullptr && q != nullptr;
+    }
+
+    // Fast-path for standard single-sequence causal / SWA decode (no 2D tie-break, no full-span override).
+    __device__ __forceinline__ bool is_visible_fast(int p1, uint32_t seq_bit, int32_t p1_x, int32_t p1_y, int k, int64_t seq_off = 0) const {
+        const int2 kv2 = __ldg(reinterpret_cast<const int2 *>(kv + seq_off + k * kv_stride));
+        const int32_t p0 = kv2.x;
+        if (p0 < 0 || (static_cast<uint32_t>(kv2.y) & seq_bit) == 0u) {
+            return false;
+        }
+        if ((flags & GGML_FA_CMASK_CAUSAL) != 0) {
+            if (p0 > p1) {
+                return false;
+            }
+            if ((flags & GGML_FA_CMASK_IS_2D) != 0 && p0 == p1) {
+                const int2 kxy = __ldg(reinterpret_cast<const int2 *>(kv + seq_off + k * kv_stride + 2));
+                if (kxy.y > p1_y || (kxy.y == p1_y && kxy.x > p1_x)) {
+                    return false;
+                }
+            }
+        }
+        if ((flags & (GGML_FA_CMASK_SWA_STANDARD | GGML_FA_CMASK_SWA_CHUNKED | GGML_FA_CMASK_SWA_SYMMETRIC)) != 0) {
+            if ((flags & GGML_FA_CMASK_SWA_STANDARD) != 0) {
+                if (p1 - p0 >= n_swa) {
+                    return false;
+                }
+            } else if ((flags & GGML_FA_CMASK_SWA_CHUNKED) != 0) {
+                const int32_t pos_chunk_start = (p1 / n_swa) * n_swa;
+                if (p0 < pos_chunk_start) {
+                    return false;
+                }
+            } else if ((flags & GGML_FA_CMASK_SWA_SYMMETRIC) != 0) {
+                const int32_t half_n_swa = n_swa / 2;
+                const int32_t pos_diff = p1 - p0;
+                if (pos_diff < -half_n_swa || pos_diff > half_n_swa) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    __device__ __forceinline__ bool is_visible(int jq, int k, int64_t seq_off = 0) const {
+        const int32_t * qp = q  + seq_off + jq * q_stride;
+        const int32_t seq_id = __ldg(&qp[1]);
+        if (seq_id < 0 || seq_id >= 32) {
+            return false;
+        }
+        const int32_t p1 = __ldg(&qp[0]);
+        if ((flags & GGML_FA_CMASK_SWA_FULL_SPAN) != 0 && (flags & GGML_FA_CMASK_CAUSAL) == 0) {
+            const int32_t * kp = kv + seq_off + k * kv_stride;
+            const int32_t p0 = __ldg(&kp[0]);
+            if (p0 < 0 || ((static_cast<uint32_t>(__ldg(&kp[1])) >> seq_id) & 1u) == 0u) {
+                return false;
+            }
+            if (p0 >= __ldg(&qp[2])) {
+                return true;
+            }
+            return is_visible_fast(p1, 1u << seq_id, 0, 0, k, seq_off);
+        }
+        const int32_t p1_x = (flags & GGML_FA_CMASK_IS_2D) != 0 ? __ldg(&qp[3]) : 0;
+        const int32_t p1_y = (flags & GGML_FA_CMASK_IS_2D) != 0 ? __ldg(&qp[4]) : 0;
+        return is_visible_fast(p1, 1u << seq_id, p1_x, p1_y, k, seq_off);
+    }
+
+    __device__ __forceinline__ float value(int jq, int k, int64_t seq_off = 0) const {
+        return is_visible(jq, k, seq_off) ? 0.0f : -INFINITY;
+    }
+
+    __device__ __forceinline__ void preload_q(int jq, int64_t seq_off, int32_t & p1, uint32_t & seq_bit, int32_t & p1_x, int32_t & p1_y, int32_t & smin) const {
+        const int32_t * qp = q + seq_off + jq * q_stride;
+        p1 = __ldg(&qp[0]);
+        const int32_t seq_id = __ldg(&qp[1]);
+        seq_bit = (seq_id >= 0 && seq_id < 32) ? (1u << seq_id) : 0u;
+        smin = ((flags & GGML_FA_CMASK_SWA_FULL_SPAN) != 0 && (flags & GGML_FA_CMASK_CAUSAL) == 0) ? __ldg(&qp[2]) : INT32_MAX;
+        p1_x = (flags & GGML_FA_CMASK_IS_2D) != 0 ? __ldg(&qp[3]) : 0;
+        p1_y = (flags & GGML_FA_CMASK_IS_2D) != 0 ? __ldg(&qp[4]) : 0;
+    }
+
+    __device__ __forceinline__ bool is_visible_preloaded(int32_t p1, uint32_t seq_bit, int32_t p1_x, int32_t p1_y, int32_t smin, int k, int64_t seq_off = 0) const {
+        if (seq_bit == 0u) {
+            return false;
+        }
+        const int2 kv2 = __ldg(reinterpret_cast<const int2 *>(kv + seq_off + k * kv_stride));
+        const int32_t p0 = kv2.x;
+        if (p0 < 0 || (static_cast<uint32_t>(kv2.y) & seq_bit) == 0u) {
+            return false;
+        }
+        if ((flags & GGML_FA_CMASK_SWA_FULL_SPAN) != 0 && (flags & GGML_FA_CMASK_CAUSAL) == 0 && p0 >= smin) {
+            return true;
+        }
+        if ((flags & GGML_FA_CMASK_CAUSAL) != 0) {
+            if (p0 > p1) {
+                return false;
+            }
+            if ((flags & GGML_FA_CMASK_IS_2D) != 0 && p0 == p1) {
+                const int2 kxy = __ldg(reinterpret_cast<const int2 *>(kv + seq_off + k * kv_stride + 2));
+                if (kxy.y > p1_y || (kxy.y == p1_y && kxy.x > p1_x)) {
+                    return false;
+                }
+            }
+        }
+        if ((flags & (GGML_FA_CMASK_SWA_STANDARD | GGML_FA_CMASK_SWA_CHUNKED | GGML_FA_CMASK_SWA_SYMMETRIC)) != 0) {
+            if ((flags & GGML_FA_CMASK_SWA_STANDARD) != 0) {
+                if (p1 - p0 >= n_swa) {
+                    return false;
+                }
+            } else if ((flags & GGML_FA_CMASK_SWA_CHUNKED) != 0) {
+                if (p0 < (p1 / n_swa) * n_swa) {
+                    return false;
+                }
+            } else if ((flags & GGML_FA_CMASK_SWA_SYMMETRIC) != 0) {
+                const int32_t half_n_swa = n_swa / 2;
+                const int32_t pos_diff = p1 - p0;
+                if (pos_diff < -half_n_swa || pos_diff > half_n_swa) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    fattn_cmask cmask;
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, cmask};
     }
 
     __device__ float add(float mask, int query, int key) const {
@@ -37,6 +173,34 @@ struct fattn_bias_indexed {
         return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
     }
 };
+
+static inline fattn_cmask ggml_cuda_make_fattn_cmask(const ggml_tensor * dst, int32_t stream_idx) {
+    fattn_cmask cm = {};
+    if (!ggml_flash_attn_ext_has_cmask(dst) || dst->src[3] == nullptr) {
+        return cm;
+    }
+    const ggml_tensor * m = dst->src[3];
+    const int32_t flags = ggml_get_op_params_i32(dst, 5);
+    const int32_t n_swa = ggml_get_op_params_i32(dst, 6);
+    const int32_t n_kv  = ggml_get_op_params_i32(dst, 7);
+    const int32_t n_q   = ggml_get_op_params_i32(dst, 8);
+    const bool is_2d    = (flags & GGML_FA_CMASK_IS_2D) != 0;
+    const int32_t kv_stride = is_2d ? 4 : 2;
+    const int32_t q_stride  = is_2d ? 5 : 3;
+    const int32_t s33       = int32_t(m->nb[3] / sizeof(int32_t));
+    const int32_t s_idx     = m->ne[3] > 0 ? (stream_idx % int32_t(m->ne[3])) : 0;
+    const int32_t * base    = (const int32_t *) m->data + int64_t(s_idx) * s33;
+    cm.kv        = base;
+    cm.q         = base + int64_t(n_kv) * kv_stride;
+    cm.flags     = flags;
+    cm.n_swa     = n_swa;
+    cm.n_kv      = n_kv;
+    cm.n_q       = n_q;
+    cm.kv_stride = kv_stride;
+    cm.q_stride  = q_stride;
+    cm.s33       = s33;
+    return cm;
+}
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
 static __device__ __forceinline__ float fattn_normalize(float value, float rowsum) {
@@ -1533,6 +1697,60 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+template <int ncols1>
+__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+static __global__ void flash_attn_cmask_to_KV_max(
+        const int32_t * __restrict__ mask_ptr, int * __restrict__ KV_max,
+        const int iter_k, const int32_t n_q, const int32_t n_kv, const int32_t flags, const int32_t n_swa,
+        const int32_t kv_stride, const int32_t q_stride, const int32_t s33, const int32_t ne33) {
+    const int ne31     = gridDim.x;
+    const int tid      = threadIdx.x;
+    const int sequence = blockIdx.y;
+    const int jt       = blockIdx.x;
+
+    const int32_t * base = mask_ptr + int64_t(sequence % ne33) * s33;
+    fattn_cmask cm = {
+        base, base + int64_t(n_kv) * kv_stride,
+        flags, n_swa, n_kv, n_q, kv_stride, q_stride, s33
+    };
+
+    __shared__ int buf_iw[WARP_SIZE];
+    if (tid < WARP_SIZE) {
+        buf_iw[tid] = 1;
+    }
+    __syncthreads();
+
+    const int q0 = jt * ncols1;
+    int KV_max_sj = (iter_k - 1) * FATTN_KQ_STRIDE;
+    for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
+        int all_inf = 1;
+        const int k0 = KV_max_sj + tid * 2;
+        const int k1 = k0 + 1;
+#pragma unroll
+        for (int j = 0; j < ncols1; ++j) {
+            const int jq = q0 + j;
+            if (jq < n_q) {
+                all_inf = all_inf && !cm.is_visible(jq, k0) && !cm.is_visible(jq, k1);
+            }
+        }
+        all_inf = warp_reduce_all(all_inf);
+        if (tid % WARP_SIZE == 0) {
+            buf_iw[tid / WARP_SIZE] = all_inf;
+        }
+        __syncthreads();
+        all_inf = buf_iw[tid % WARP_SIZE];
+        __syncthreads();
+        all_inf = warp_reduce_all(all_inf);
+        if (!all_inf) {
+            break;
+        }
+    }
+    KV_max_sj += FATTN_KQ_STRIDE;
+    if (tid == 0) {
+        KV_max[sequence * ne31 + jt] = KV_max_sj;
+    }
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
         int cc = 0, int32_t * scratch = nullptr);
@@ -1866,10 +2084,12 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    const bool i32_sel = mask && mask->type == GGML_TYPE_I32;
+    const bool is_cmask = ggml_flash_attn_ext_has_cmask(dst);
+    const bool i32_sel  = mask && mask->type == GGML_TYPE_I32 && !is_cmask;
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || i32_sel);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || i32_sel || is_cmask);
     GGML_ASSERT(!i32_sel || (use_sparse && ncols1 == 1 && !kv_rows));
+    GGML_ASSERT(!is_cmask || (!use_sparse && !kv_rows && !bias_indexed));
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -2015,9 +2235,23 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_cmask = is_cmask && mask && mask->ne[2] == 1 &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    const bool scan_mask = !is_cmask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
-    if (scan_mask) {
+    if (scan_cmask) {
+        const fattn_cmask cm = ggml_cuda_make_fattn_cmask(KQV, 0);
+        const dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+        const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
+        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
+        KV_max.alloc(ne_KV_max);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_cmask_to_KV_max<ncols1>, launch_params,
+            (const int32_t *) mask->data, KV_max.ptr, iter_k, cm.n_q, cm.n_kv, cm.flags, cm.n_swa,
+            cm.kv_stride, cm.q_stride, cm.s33, int32_t(mask->ne[3]));
+        CUDA_CHECK(cudaGetLastError());
+    } else if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 
@@ -2156,11 +2390,12 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
+    const fattn_cmask cm0 = is_cmask ? ggml_cuda_make_fattn_cmask(KQV, 0) : fattn_cmask{};
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        (mask && !i32_sel) ? ((const half *) mask->data) : nullptr,
+        (mask && !i32_sel && !is_cmask) ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         i32_sel ? (const int *) mask->data : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
@@ -2171,15 +2406,18 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3],
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        i32_sel ? int32_t(mask->ne[0] - 1) : (mask ? int32_t(mask->nb[1] / sizeof(half)) : 0),
-        i32_sel ? 0 : (mask ? int64_t(mask->nb[2] / sizeof(half)) : 0),
-        i32_sel ? int64_t((mask->ne[0] - 1) * mask->ne[1]) : (mask ? int64_t(mask->nb[3] / sizeof(half)) : 0),
+        is_cmask ? cm0.n_q : (mask ? mask->ne[1] : 0),
+        mask ? mask->ne[2] : 0,
+        mask ? mask->ne[3] : 0,
+        i32_sel ? int32_t(mask->ne[0] - 1) : (is_cmask ? 0 : (mask ? int32_t(mask->nb[1] / sizeof(half)) : 0)),
+        (i32_sel || is_cmask) ? 0 : (mask ? int64_t(mask->nb[2] / sizeof(half)) : 0),
+        i32_sel ? int64_t((mask->ne[0] - 1) * mask->ne[1]) : (is_cmask ? int64_t(cm0.s33) : (mask ? int64_t(mask->nb[3] / sizeof(half)) : 0)),
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
+                           cm0}
     );
     CUDA_CHECK(cudaGetLastError());
 

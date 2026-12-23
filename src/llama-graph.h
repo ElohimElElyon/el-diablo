@@ -386,6 +386,15 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // compact inline mask descriptor (src[3] is I32 metadata instead of dense [n_kv, n_q] F16)
+    bool     cmask        = false;
+    bool     cmask_causal = false;
+    bool     cmask_is_2d  = false;
+    int32_t  cmask_flags  = 0;
+    int32_t  cmask_n_swa  = 0;
+    int32_t  cmask_n_kv   = 0;
+    int32_t  cmask_n_q    = 0;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1374,7 +1383,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            const llm_attn_mask * cmask_info = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

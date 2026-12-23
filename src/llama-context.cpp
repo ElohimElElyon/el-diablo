@@ -345,6 +345,84 @@ llama_context::llama_context(
         }
     }
 
+    // Probe compact inline attn mask support across all attention layers.
+    cparams.training = false;
+    cparams.fused_fa_cmask = false;
+    if (cparams.flash_attn && !hparams.use_alibi && cparams.n_seq_max <= 32) {
+        const char * env_nomask = getenv("NV_OPT_FA_NOMASK");
+        const char * env_fa     = getenv("NV_OPT_FA");
+        const char * env_opt    = getenv("NV_OPT");
+        const bool force_on  = env_nomask && strcmp(env_nomask, "1") == 0;
+        const bool force_off = env_nomask && strcmp(env_nomask, "0") == 0;
+        const int64_t est_ctx = GGML_PAD(cparams.n_ctx, 256);
+        const int64_t est_ctx_seq = params.kv_unified ? est_ctx : GGML_PAD(est_ctx / cparams.n_seq_max, 256);
+        const int64_t est_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+        const int64_t est_ubatch = std::min(est_batch, int64_t(params.n_ubatch == 0 ? est_batch : params.n_ubatch));
+        // Auto-enable only when worst-case dense F16 mask >= 256 MiB to avoid the ~1-2% inner-loop tax at short/medium ctx.
+        const bool auto_on = (uint64_t) est_ctx_seq * (uint64_t) est_ubatch * 2ull >= (256ull << 20);
+        const bool env_ok =
+            (!env_opt || strcmp(env_opt, "0") != 0) &&
+            (!env_fa  || strcmp(env_fa,  "0") != 0) &&
+            !force_off && (force_on || auto_on);
+        // Archs that read self_attn_mask.raw directly in graph building stay on dense mask.
+        const bool arch_ok =
+            model.arch != LLM_ARCH_GEMMA4 &&
+            model.arch != LLM_ARCH_GEMMA4_ASSISTANT &&
+            model.arch != LLM_ARCH_MINIMAX_M3 &&
+            model.arch != LLM_ARCH_DEEPSEEK4 &&
+            model.arch != LLM_ARCH_DEEPSEEK41 &&
+            model.arch != LLM_ARCH_KIMI_K31 &&
+            model.arch != LLM_ARCH_HY_V4_FLASH &&
+            model.arch != LLM_ARCH_LFM2 &&
+            model.arch != LLM_ARCH_CLEF;
+        if (env_ok && arch_ok && !cparams.training) {
+            uint8_t probe_buf[16384];
+            memset(probe_buf, 0, sizeof(probe_buf));
+            ggml_init_params p = { sizeof(probe_buf), probe_buf, true };
+            ggml_context * pctx = ggml_init(p);
+            const int64_t hd  = hparams.n_embd_head_k();
+            const int64_t hdv = hparams.n_embd_head_v();
+            const int64_t nh  = hparams.n_head();
+            const int64_t nkv = hparams.n_head_kv();
+            if (hd > 0 && hdv > 0 && nh > 0 && nkv > 0 && nh % nkv == 0) {
+                ggml_tensor * pq = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd, 1, nh, 1);
+                ggml_tensor * pk = ggml_new_tensor_4d(pctx, params.type_k, hd, 256, nkv, 1);
+                ggml_tensor * pv = ggml_new_tensor_4d(pctx, params.type_v, hdv, 256, nkv, 1);
+                const bool is_2d = hparams.n_pos_per_embd() >= 3;
+                const int32_t kv_stride = is_2d ? 4 : 2;
+                const int32_t q_stride  = is_2d ? 5 : 3;
+                ggml_tensor * pm = ggml_new_tensor_4d(pctx, GGML_TYPE_I32, 256 * kv_stride + q_stride, 1, 1, 1);
+                pm->data = nullptr;
+                ggml_tensor * po = ggml_flash_attn_ext(pctx, pq, pk, pv, pm, 1.0f / sqrtf((float) hd), 0.0f,
+                        hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+                const int32_t cflags = GGML_FA_CMASK_ENABLED | (cparams.causal_attn ? GGML_FA_CMASK_CAUSAL : 0) | (is_2d ? GGML_FA_CMASK_IS_2D : 0);
+                ggml_flash_attn_ext_set_cmask(po, cflags, (int32_t) hparams.n_swa, 256, 1);
+                bool all_ok = true;
+                for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                    if (hparams.is_recr(il)) {
+                        continue;
+                    }
+                    if (model.arch == LLM_ARCH_QWEN4EXP && hparams.dsv4_compress_ratios[il] > 0) {
+                        continue;
+                    }
+                    ggml_backend_dev_t dev = model.dev_layer(il);
+                if (dev && ggml_backend_dev_supports_op(dev, po)) {
+                    // supported
+                } else {
+                    LLAMA_LOG_WARN("%s: cmask probe failed on layer %u (%s)\n", __func__, il, dev ? ggml_backend_dev_name(dev) : "null");
+                    all_ok = false;
+                    break;
+                }
+                }
+                cparams.fused_fa_cmask = all_ok;
+                if (all_ok) {
+                    LLAMA_LOG_INFO("%s: compact inline attn mask enabled\n", __func__);
+                }
+            }
+            ggml_free(pctx);
+        }
+    }
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -728,6 +806,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
     if (!cparams.flash_attn) {
         cparams.fused_qsa_indexed = false;
+        cparams.fused_fa_cmask = false;
     } else if (cparams.fused_qsa_indexed) {
         cparams.auto_ftkm = false;
     }

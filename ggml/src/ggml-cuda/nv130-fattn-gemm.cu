@@ -62,8 +62,14 @@ bool ggml_cuda_fattn_gemm_can_use(int device, const ggml_tensor * dst) {
         (V->type == GGML_TYPE_NVFP4 && V->ne[0] % QK_NVFP4 != 0)) {
         return false;
     }
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1)) {
-        return false;
+    if (mask) {
+        if (ggml_flash_attn_ext_has_cmask(dst)) {
+            if (!nv_opt_fa_nomask() || mask->type != GGML_TYPE_I32 || mask->ne[2] != 1) {
+                return false;
+            }
+        } else if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1) {
+            return false;
+        }
     }
     float max_bias = 0.0f, logit_softcap = 0.0f;
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
@@ -181,7 +187,7 @@ static __global__ void nv130_fa_gather_kv_chunk_nvfp4(
 }
 
 // In-place coalesced online softmax over S[chunk_len, total_cols] (col-major, chunk_len contiguous).
-// Applies optional F16 mask[NKV, NQ] and produces P in-place, updating M, L, and CORR per column.
+// Applies optional F16 mask[NKV, NQ] or compact inline mask and produces P in-place, updating M, L, and CORR per column.
 static __global__ void nv130_fa_online_softmax(
     half       * __restrict__ SP,
     float      * __restrict__ M,
@@ -190,7 +196,8 @@ static __global__ void nv130_fa_online_softmax(
     const half * __restrict__ mask,
     int64_t mask_s1,
     int64_t chunk_len, int64_t k0, int64_t NQ, int64_t total_cols,
-    float logit_scale // 256.0f if K is raw F8 (* 2^-8), else 1.0f
+    float logit_scale, // 256.0f if K is raw F8 (* 2^-8), else 1.0f
+    fattn_cmask cm = {}
 ) {
     const int64_t col = blockIdx.x;
     if (col >= total_cols) {
@@ -198,8 +205,15 @@ static __global__ void nv130_fa_online_softmax(
     }
     const int64_t q_pos = col % NQ;
     half * sp = SP + col * chunk_len;
-    const half * mrow = mask ? (mask + q_pos * mask_s1 + k0) : nullptr;
+    const bool use_cm = cm.enabled();
+    const half * mrow = (!use_cm && mask) ? (mask + q_pos * mask_s1 + k0) : nullptr;
     const bool vec2 = ((chunk_len & 1) == 0) && (!mrow || (((uintptr_t) mrow & 3u) == 0));
+
+    int32_t q_p1 = 0, q_p1_x = 0, q_p1_y = 0, q_smin = 0;
+    uint32_t q_sbit = 0u;
+    if (use_cm) {
+        cm.preload_q(int(q_pos), 0, q_p1, q_sbit, q_p1_x, q_p1_y, q_smin);
+    }
 
     float m = -INFINITY;
     if (vec2) {
@@ -210,7 +224,11 @@ static __global__ void nv130_fa_online_softmax(
             float2 sv = __half22float2(sp2[i]);
             float s0 = sv.x * logit_scale;
             float s1 = sv.y * logit_scale;
-            if (mr2) {
+            if (use_cm) {
+                const int k_base = int(k0 + (i << 1));
+                if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, k_base + 0, 0)) s0 = -INFINITY;
+                if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, k_base + 1, 0)) s1 = -INFINITY;
+            } else if (mr2) {
                 float2 mv = __half22float2(mr2[i]);
                 s0 += mv.x;
                 s1 += mv.y;
@@ -220,7 +238,9 @@ static __global__ void nv130_fa_online_softmax(
     } else {
         for (int64_t i = threadIdx.x; i < chunk_len; i += blockDim.x) {
             float s = __half2float(sp[i]) * logit_scale;
-            if (mrow) {
+            if (use_cm) {
+                if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, int(k0 + i), 0)) s = -INFINITY;
+            } else if (mrow) {
                 s += __half2float(mrow[i]);
             }
             m = fmaxf(m, s);
@@ -261,7 +281,11 @@ static __global__ void nv130_fa_online_softmax(
                 float2 sv = __half22float2(sp2[i]);
                 float s0 = sv.x * logit_scale;
                 float s1 = sv.y * logit_scale;
-                if (mr2) {
+                if (use_cm) {
+                    const int k_base = int(k0 + (i << 1));
+                    if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, k_base + 0, 0)) s0 = -INFINITY;
+                    if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, k_base + 1, 0)) s1 = -INFINITY;
+                } else if (mr2) {
                     float2 mv = __half22float2(mr2[i]);
                     s0 += mv.x;
                     s1 += mv.y;
@@ -274,7 +298,9 @@ static __global__ void nv130_fa_online_softmax(
         } else {
             for (int64_t i = threadIdx.x; i < chunk_len; i += blockDim.x) {
                 float s = __half2float(sp[i]) * logit_scale;
-                if (mrow) {
+                if (use_cm) {
+                    if (!cm.is_visible_preloaded(q_p1, q_sbit, q_p1_x, q_p1_y, q_smin, int(k0 + i), 0)) s = -INFINITY;
+                } else if (mrow) {
                     s += __half2float(mrow[i]);
                 }
                 const float p = isfinite(s) ? expf(s - m_new) : 0.0f;
@@ -407,12 +433,14 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
     const float sm_scale     = k_is_f8 ? 256.0f : 1.0f;
     const float v_out_scale  = v_is_f8 ? 256.0f : 1.0f;
 
+    const bool is_cmask = ggml_flash_attn_ext_has_cmask(dst);
     for (int64_t seq = 0; seq < n_seq; ++seq) {
         const char * Q_seq = (const char *) Q->data + seq * Q->nb[3];
         const char * K_seq = (const char *) K->data + (seq % K->ne[3]) * K->nb[3];
         const char * V_seq = (const char *) V->data + (seq % V->ne[3]) * V->nb[3];
-        const half * M_seq = mask ? (const half *) ((const char *) mask->data + (seq % mask->ne[3]) * mask->nb[3]) : nullptr;
-        const int64_t M_s1 = mask ? int64_t(mask->nb[1] / sizeof(half)) : 0;
+        const half * M_seq = (!is_cmask && mask) ? (const half *) ((const char *) mask->data + (seq % mask->ne[3]) * mask->nb[3]) : nullptr;
+        const int64_t M_s1 = (!is_cmask && mask) ? int64_t(mask->nb[1] / sizeof(half)) : 0;
+        const fattn_cmask cm_seq = is_cmask ? ggml_cuda_make_fattn_cmask(dst, int32_t(seq)) : fattn_cmask{};
         float2 * dst_seq   = (float2 *) ((float *) dst->data + seq * NQ * n_q_h * DV);
 
         dim3 grid_q((unsigned)((DKQ / 2 + 127) / 128), (unsigned) NQ, (unsigned) n_q_h);
@@ -449,7 +477,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
             const int sm_threads = (clen <= 1024) ? 128 : 256;
             nv130_fa_online_softmax<<<(unsigned) total_cols, sm_threads, 0, stream>>>(
                 SP.ptr, M_buf.ptr, L_buf.ptr, C_buf.ptr,
-                M_seq, M_s1, clen, k0, NQ, total_cols, sm_scale);
+                M_seq, M_s1, clen, k0, NQ, total_cols, sm_scale, cm_seq);
 
             if (v_is_f8) {
                 dim3 g((unsigned)((clen * DV / 16 + 255) / 256), 1, (unsigned) n_kv_h);

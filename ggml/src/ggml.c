@@ -5629,6 +5629,23 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+void ggml_flash_attn_ext_set_cmask(
+        struct ggml_tensor * a,
+        int32_t              flags,
+        int32_t              n_swa,
+        int32_t              n_kv,
+        int32_t              n_q) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    ggml_set_op_params_i32(a, 5, flags);
+    ggml_set_op_params_i32(a, 6, n_swa);
+    ggml_set_op_params_i32(a, 7, n_kv);
+    ggml_set_op_params_i32(a, 8, n_q);
+}
+
+bool ggml_flash_attn_ext_has_cmask(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && (ggml_get_op_params_i32(a, 5) & GGML_FA_CMASK_ENABLED) != 0;
+}
+
 void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {

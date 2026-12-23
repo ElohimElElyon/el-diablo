@@ -331,6 +331,9 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
 
+    if (ggml_flash_attn_ext_has_cmask(dst)) {
+        return false;
+    }
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t n_kv = K->ne[1];
 
@@ -899,7 +902,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        const bool align_skip = (t == nullptr || ggml_is_quantized(t->type) ||
+            (t == mask && t->type == GGML_TYPE_I32 && ggml_flash_attn_ext_has_cmask(dst)));
+        if (align_skip) {
             continue;
         }
         const size_t align = (nv_opt_fa() && (nv_has_fast_fp16(cc) || nv_is_134(cc)) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
@@ -966,23 +971,33 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (mask && mask->type == GGML_TYPE_I32) {
-        float logit_softcap = 0.0f;
-        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-        if (nv_opt_fa() && nv_env_enabled("NV_OPT_FA_QSA") && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
-                !kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[4] == nullptr &&
-                mask->ne[2] == 1 && Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
-                max_bias == 0.0f && logit_softcap == 0.0f &&
-                Q->ne[0] == 256 && V->ne[0] == 256 &&
-                mask->ne[0] > 1 && mask->ne[1] >= Q->ne[1] && Q->ne[3] % mask->ne[3] == 0 &&
-                ggml_is_contiguous(mask)) {
-            if (Q->ne[1] == 1 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr &&
-                    (K->type == GGML_TYPE_NVFP4 || K->type == GGML_TYPE_F8_E4M3 || K->type == GGML_TYPE_F16) &&
-                    (V->type == GGML_TYPE_NVFP4 || V->type == GGML_TYPE_F8_E4M3 || V->type == GGML_TYPE_F16)) {
-                return BEST_FATTN_KERNEL_VEC;
+        if (ggml_flash_attn_ext_has_cmask(dst)) {
+            if (!nv_opt_fa_nomask() || !(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc)) ||
+                    turing_mma_available(cc, has_tc) || kv_rows ||
+                    ggml_flash_attn_ext_bias_is_indexed(dst) || max_bias != 0.0f ||
+                    mask->ne[2] != 1 || Q->ne[3] % mask->ne[3] != 0 || !ggml_is_contiguous(mask)) {
+                return BEST_FATTN_KERNEL_NONE;
             }
-            return BEST_FATTN_KERNEL_TILE;
+            // Fall through to standard NV130/NV134/NV168 kernel selection (VEC / TILE / GEMM).
+        } else {
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            if (nv_opt_fa() && nv_env_enabled("NV_OPT_FA_QSA") && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
+                    !kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[4] == nullptr &&
+                    mask->ne[2] == 1 && Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
+                    max_bias == 0.0f && logit_softcap == 0.0f &&
+                    Q->ne[0] == 256 && V->ne[0] == 256 &&
+                    mask->ne[0] > 1 && mask->ne[1] >= Q->ne[1] && Q->ne[3] % mask->ne[3] == 0 &&
+                    ggml_is_contiguous(mask)) {
+                if (Q->ne[1] == 1 && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr &&
+                        (K->type == GGML_TYPE_NVFP4 || K->type == GGML_TYPE_F8_E4M3 || K->type == GGML_TYPE_F16) &&
+                        (V->type == GGML_TYPE_NVFP4 || V->type == GGML_TYPE_F8_E4M3 || V->type == GGML_TYPE_F16)) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
+                return BEST_FATTN_KERNEL_TILE;
+            }
+            return BEST_FATTN_KERNEL_NONE;
         }
-        return BEST_FATTN_KERNEL_NONE;
     }
 
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
