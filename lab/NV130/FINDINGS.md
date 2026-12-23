@@ -1237,7 +1237,7 @@
     - Benchmarked zero-SMEM fat-register `DFMA-4w`/`FFMA-2w`/`COMBO` (`M=10240, K=6656, 250 W`): `DFMA-4w` hit `2.69..6.44 TOPS` across `N=32..2048`, `FFMA-2w` `5.18..7.50 TOPS`, `COMBO` `3.71..5.65 TOPS`.
     - Benchmarked senior-model 1 CTA/SM warp-specialized 4H+4D (`ws_hd_320x64`, `(warp_id>>1)&1`, `48 KB` SMEM, `250 W, M=9920, K=6656`): hit `6.79..9.88 TOPS` (and `ws_hd_split_load` hit `9.90 TOPS` at `N=2048` max), failing the `>= 17.5 TOPS` threshold vs `cuBLAS HGEMM` (`16.09 TOPS`). Flush / LDS / memory bandwidth constraints dominate; FP64 custom compute closed permanently. Zero production code added.
 
-- **Task 21: `NV130` `FQ4_256` Fused Activation Pack + Small-N Tuning (`127_...`, 2026-12-23, KEPT)**:
+- **Task 21: `NV130` `FQ4_256` Fused Activation Pack + Small-N Tuning (`127_25b4085`, 2026-12-23, KEPT)**:
   - **Changes (`4 files`: `common.cuh`, `ggml-cuda.cu`, `nv130-fq4.cu`, `nv130-norm-fp4.cu`)**:
     1. Extended `y_pack_cache` to support `Y_PACK_FMT_FQ4_EO` across `N=1..8` (and `Y_PACK_FMT_FQ4_REGY_SUB`, `FQ4_REGY`).
     2. Added `rms_norm_mul_fq4_pack_f32<1024/256>` and `act_fq4_pack_f32<MODE>` in `nv130-norm-fp4.cu` for fused activation packing into `y_pack_cache`.
@@ -1254,6 +1254,19 @@
       - `pp256`: **`425.79`** vs `404.55` (`+5.2%`, was `-1.2%` deficit!)
       - `tg128`: **`49.07`** vs `41.79` (`+17.4%`)
     - `DFlash2` (`llama-cli -n 128 --temp 0`): `FQ4_256 + dflash-FQ4_256` **`65.4..71.5 t/s`** vs `UD-Q4_K_XL + dflash-Q4_K_M` **`47.7 t/s`**.
+
+- **Task 22: `NV130` `FQ4_256` SwiGLU Half-Warp `pair_bt2` Kernel (`128_...`, 2026-12-23, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/nv130-fq4.cu` only)**:
+    1. Added `fq4_smalln_pair_bt2_sm60<BN, NWARPS, RPW, MIN_CTA>` for `N=2` and `N=4` SwiGLU (`has_gate=true`, `M % 32 == 0`).
+    2. Architecture: warp split into two 16-lane halves (`is_B = lane >> 4`), where half A computes `Up` and half B computes `Gate`. Halves register pressure for accumulators/weights, cutting SMEM from 16.6 KiB to 8.3 KiB (`BTILE=2` double-buffered).
+    3. Optimization: zero-division load indexing (`>> sh` and `& mask`), deferred STS (issue LDG before compute, store to SMEM after compute), and lane-0 fast SwiGLU exchange via `__shfl_xor_sync(..., 16)`.
+  - **Verification (`250 W`, `2x P100`, `1328 MHz`)**:
+    - `cuobjdump nv130-fq4.cu.o`: **`STACK:0 LOCAL:0`** (128 regs, 8320 B SMEM, 2 CTA/SM).
+    - Numerical accuracy: bit-level validation against `ref_pair_db4` on `9984x6656 N=4` passed (`NMSE = 1.99e-7 <= 1e-4`).
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`.
+    - `llama-bench` (`pp4`): **`130.91 -> 141.76 +/- 0.04 t/s (+8.3%)`** (now beats `NVFP4` `135.23` by **`+4.8%`**).
+    - `llama-bench` (`pp2`): **`85.86 +/- 3.77 t/s`** (beats `NVFP4` `83.76` by **`+2.5%`**).
+    - Comprehensive outcome: `FQ4_256` INT4 now beats `NVFP4` across **ALL** regimes (`pp1..2048`, `tg128`, `DFlash2`).
 
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
