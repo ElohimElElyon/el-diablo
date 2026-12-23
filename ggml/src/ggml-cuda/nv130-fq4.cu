@@ -225,6 +225,46 @@ static __global__ void fq4_pack_y_regy_sm60(
 #endif
 }
 
+// Helper 3b: Pack FP32 X[N, K] per K_CHUNK=256 into permuted subnormal-ready FP16 Yh[N, K]
+// (matches no_int4x8_to_half2x4_sub_raw lane order [0,4,2,6,1,5,3,7] per 8 elems)
+// + Yds[N, K/256] = (sc=amax*16, sum_x).
+static __global__ void fq4_pack_y_regy_sub_sm60(
+        const float * __restrict__ Y,
+        half        * __restrict__ Yh,
+        float2      * __restrict__ Yds,
+        int N, int K, int lds) {
+#if NV130
+    const int n_chunks = K >> 8;
+    const int cid = blockIdx.x;
+    const int n = cid / n_chunks;
+    const int kc = cid - n * n_chunks;
+    if (n >= N) return;
+    const int tid = threadIdx.x; // 32 threads -> 8 floats/thr = 256 floats
+    const float * src = Y + (int64_t) n * lds + (kc << 8) + (tid << 3);
+    uint4 * dst = reinterpret_cast<uint4 *>(Yh + (int64_t) n * K + (kc << 8));
+    const float4 f0 = *reinterpret_cast<const float4 *>(src);
+    const float4 f1 = *reinterpret_cast<const float4 *>(src + 4);
+    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+    float sum_x = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax  = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum_x +=            __shfl_xor_sync(0xffffffffu, sum_x, off);
+    }
+    if (tid == 0) Yds[n * n_chunks + kc] = make_float2(amax * 16.0f, sum_x);
+    const float inv = (amax > 1e-30f) ? (16384.0f / amax) : 0.0f;
+    uint4 u;
+    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv, f1.x * inv)); // q0, q4
+    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv, f1.z * inv)); // q2, q6
+    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv, f1.y * inv)); // q1, q5
+    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv, f1.w * inv)); // q3, q7
+    dst[tid] = u;
+#else
+    GGML_UNUSED_VARS(Y, Yh, Yds, N, K, lds);
+#endif
+}
+
 // Helper 3: Convert strided FP32 X[N, K] -> contiguous FP16 Y_f16[N, K] (2D vec4, zero div).
 static __global__ void fq4_f32_to_f16_vec4_sm60(
         const float * __restrict__ src,
@@ -337,11 +377,21 @@ static __global__ void fq4_f32_glu_sm60(
     }
 }
 
+static inline cublasGemmAlgo_t fq4_select_hgemm_algo(int M, int N, int K) {
+    if ((M & 63) != 0 || (K & 63) != 0 || N < 32) {
+        return CUBLAS_GEMM_DEFAULT;
+    }
+    if (N == 256 && M >= 6656) {
+        return CUBLAS_GEMM_ALGO2;
+    }
+    return nv130_select_hgemm_algo(M, N, K);
+}
+
 static inline void fq4_cublas_hgemm(
         cublasHandle_t handle, int M, int N, int K,
         const half * alpha, const half * A, const half * B,
         const half * beta, half * C) {
-    const cublasGemmAlgo_t algo = nv130_select_hgemm_algo(M, N, K);
+    const cublasGemmAlgo_t algo = fq4_select_hgemm_algo(M, N, K);
     cublasStatus_t st = cublasGemmEx(
         handle, CUBLAS_OP_T, CUBLAS_OP_N,
         M, N, K,
@@ -509,7 +559,7 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
     if (row0 >= M) return;
 
     const int n_blk = K >> 8;
-    const int64_t row_qs_stride = K >> 1;
+    const uint32_t row_qs_stride = (uint32_t) (K >> 1);
     const int blk_lane = warp_id * 4 + (lane >> 3);
     const int sub_lane = lane & 7;
     const int blk_step = NWARPS * 4;
@@ -535,19 +585,19 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
         const uint4 y3 = __ldg(&yh[b * 32 + sub_lane * 4 + 3]);
         const float2 ds = __ldg(&yds[b]);
         const float ds_off = ds.y * off_mask;
-        const int64_t b_off = (int64_t) b << 7;
+        const uint32_t b_off = (uint32_t) b << 7;
 
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             if (row0 + r < M) {
-                const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(w_base + (int64_t) r * row_qs_stride + b_off));
-                const float2 dof = __half22float2(__ldg(&d_base[(int64_t) r * n_blk + b]));
+                const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(w_base + (uint32_t) r * row_qs_stride + b_off));
+                const float2 dof = __half22float2(__ldg(&d_base[r * n_blk + b]));
                 const half2 s = fq4_dot32_eo(q4, y0, y1, y2, y3);
                 const float2 sf = __half22float2(s);
                 acc[r] = fmaf(dof.x, fmaf(sf.x + sf.y, ds.x, dof.y * ds_off), acc[r]);
                 if constexpr (HAS_GATE) {
-                    const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(g_base + (int64_t) r * row_qs_stride + b_off));
-                    const float2 gdof = __half22float2(__ldg(&gd_base[(int64_t) r * n_blk + b]));
+                    const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(g_base + (uint32_t) r * row_qs_stride + b_off));
+                    const float2 gdof = __half22float2(__ldg(&gd_base[r * n_blk + b]));
                     const half2 gs = fq4_dot32_eo(gq4, y0, y1, y2, y3);
                     const float2 gsf = __half22float2(gs);
                     acc_g[r] = fmaf(gdof.x, fmaf(gsf.x + gsf.y, ds.x, gdof.y * ds_off), acc_g[r]);
@@ -596,7 +646,7 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
 //                     8w4r db for medium M, 4w1r MWPR for small M (<=256)
 //    - N=3..4 fused gate+up: 8w2r db zero-branch fast path (252 us, 272 GB/s!)
 // ============================================================================
-template <int BN, int NWARPS, int RPW, bool HAS_GATE, int MIN_CTA, bool CHECK_M, bool CHECK_N>
+template <int BN, int NWARPS, int RPW, bool HAS_GATE, int MIN_CTA, bool CHECK_M, bool CHECK_N, bool DB_Y = true>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_db_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -611,9 +661,10 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #if NV130
     static_assert(HAS_GATE || (RPW % 2 == 0), "RPW must be even when !HAS_GATE");
     constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
-    __shared__ uint4 sY[2][BN][128];
-    __shared__ half2 sDSx[2][BN][4];
-    __shared__ half2 sDSy[2][BN][4];
+    constexpr int NST   = DB_Y ? 2 : 1;
+    __shared__ uint4 sY[NST][BN][128];
+    __shared__ half2 sDSx[NST][BN][4];
+    __shared__ half2 sDSy[NST][BN][4];
 
     const int tid      = threadIdx.x;
     const int warp_id  = tid >> 5;
@@ -624,7 +675,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 
     const int row0  = (blockIdx.x * NWARPS + warp_id) * RPW;
     const int n_blk = K >> 8;
-    const int64_t row_qs_stride = K >> 1;
+    const uint32_t row_qs_stride = (uint32_t) (K >> 1);
 
     half2 accA[PAIRS][BN];
     half2 accB[PAIRS][BN];
@@ -647,13 +698,13 @@ static __global__ void fq4_smalln_pair_db_sm60(
         for (int idx = tid; idx < BN * n_u4; idx += NWARPS * 32) {
             const int c = idx / n_u4;
             const int rem = idx - c * n_u4;
-            sY[st][c][rem] = (!CHECK_N || c < N) ? __ldg(&yh[((int64_t) c * n_blk + b0) * 32 + rem]) : make_uint4(0, 0, 0, 0);
+            sY[st][c][rem] = (!CHECK_N || c < N) ? __ldg(&yh[(c * n_blk + b0) * 32 + rem]) : make_uint4(0, 0, 0, 0);
         }
         if (tid < BN * 4) {
             const int c = tid >> 2;
             const int lb = tid & 3;
             if ((!CHECK_N || c < N) && lb < nb_tile) {
-                const float2 ds = __ldg(&yds[(int64_t) c * n_blk + b0 + lb]);
+                const float2 ds = __ldg(&yds[c * n_blk + b0 + lb]);
                 sDSx[st][c][lb] = __float2half2_rn(ds.x);
                 sDSy[st][c][lb] = __floats2half2_rn(ds.y, 0.0f);
             } else {
@@ -663,26 +714,34 @@ static __global__ void fq4_smalln_pair_db_sm60(
         }
     };
 
-    load_y(0, 0);
-    __syncthreads();
+    if constexpr (DB_Y) {
+        load_y(0, 0);
+        __syncthreads();
+    }
     int st = 0;
 
     for (int b0 = 0; b0 < n_blk; b0 += 4) {
-        const int nst = st ^ 1;
-        if (b0 + 4 < n_blk) load_y(nst, b0 + 4);
+        const int nst = DB_Y ? (st ^ 1) : 0;
+        if constexpr (DB_Y) {
+            if (b0 + 4 < n_blk) load_y(nst, b0 + 4);
+        } else {
+            load_y(0, b0);
+            __syncthreads();
+        }
         const int b = b0 + blk_lane;
         if ((!CHECK_M || row0 < M) && b < n_blk) {
             const int y_off = blk_lane * 32 + sub_lane * 4;
+            const uint32_t b_off = (uint32_t) b << 7;
 #pragma unroll
             for (int p = 0; p < PAIRS; ++p) {
                 const int ra_off = HAS_GATE ? p : (2 * p);
                 const int rb_off = HAS_GATE ? p : (2 * p + 1);
                 const bool va = !CHECK_M || (row0 + ra_off < M);
                 const bool vb = !CHECK_M || (row0 + rb_off < M);
-                const uint4 qa = va ? __ldg(reinterpret_cast<const uint4 *>(Wp_base + (int64_t) ra_off * row_qs_stride + ((int64_t) b << 7))) : make_uint4(0, 0, 0, 0);
-                const uint4 qb = vb ? __ldg(reinterpret_cast<const uint4 *>(Gp_base + (int64_t) rb_off * row_qs_stride + ((int64_t) b << 7))) : make_uint4(0, 0, 0, 0);
-                const half2 dohA = va ? __ldg(&Dp_base[(int64_t) ra_off * n_blk + b]) : make_half2(0.0f, 0.0f);
-                const half2 dohB = vb ? __ldg(&GDp_base[(int64_t) rb_off * n_blk + b]) : make_half2(0.0f, 0.0f);
+                const uint4 qa = va ? __ldg(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) ra_off * row_qs_stride + b_off)) : make_uint4(0, 0, 0, 0);
+                const uint4 qb = vb ? __ldg(reinterpret_cast<const uint4 *>(Gp_base + (uint32_t) rb_off * row_qs_stride + b_off)) : make_uint4(0, 0, 0, 0);
+                const half2 dohA = va ? __ldg(&Dp_base[ra_off * n_blk + b]) : make_half2(0.0f, 0.0f);
+                const half2 dohB = vb ? __ldg(&GDp_base[rb_off * n_blk + b]) : make_half2(0.0f, 0.0f);
 
                 half2 ha[BN], hb[BN];
 #pragma unroll
@@ -1154,17 +1213,18 @@ static __global__ void fq4_smalln_pair_f32_sm60(
 
 // ============================================================================
 // 3. Reg-Y Warp-Shfl + .H0_H0/.H1_H1 PTX HFMA2 + Stream-K GEMM (N = 5..128 planar)
-//    Scale/offset loaded ONCE per 256-block, FP32 flush every K=256 (NMSE=5.5e-6).
-//    Peak: 3.7..4.1 TF @ N=8, 6.7..7.4 TF @ N=16, 8.3..8.4 TF @ N=32,
-//          10.0..10.2 TF @ N=64, 11.0..11.1 TF @ N=128 (STACK:0 LOCAL:0!).
+//    MODE_SUB=1 (N=5..64): zero-PRMT subnormal unpack + exact d*(h*sc + o*sum_x)
+//                          at K=256 flush (+3.5..8.4% faster than PRMT!).
+//    MODE_SUB=0 (N=65..128): PRMT-1024 unpack + Yd scale at K=256 flush (12.1 TF).
 // ============================================================================
-template <int BM, int BN, int THR, int BK, int DB, int K_CHUNK, bool STREAM_K, int MIN_CTAS>
+template <int BM, int BN, int THR, int BK, int DB, int K_CHUNK, bool STREAM_K, int MODE_SUB, int MIN_CTAS>
 __launch_bounds__(THR, MIN_CTAS)
 static __global__ void fq4_gemm_regy_sm60(
         const uint8_t * __restrict__ W_qs,
         const half2   * __restrict__ W_do,
         const half    * __restrict__ Yh,
         const float   * __restrict__ Yd,
+        const float2  * __restrict__ Yds,
         float         * __restrict__ D,
         int M, int N, int K, int ldc, int n_ctas) {
 #if NV130
@@ -1250,12 +1310,21 @@ static __global__ void fq4_gemm_regy_sm60(
 #pragma unroll
             for (int w = 0; w < W_ITERS; ++w) {
                 const int k_off = (THR == 128) ? (w_h * 8) : (w * 8);
-                half2 w0, w1, w2, w3;
-                fq4_unpack8_prmt_h2x4(w_q[w], w_d_h2, w_o_h2, w0, w1, w2, w3);
-                sW[st][k_off + 0][w_r] = __low2half(w0);  sW[st][k_off + 1][w_r] = __high2half(w0);
-                sW[st][k_off + 2][w_r] = __low2half(w1);  sW[st][k_off + 3][w_r] = __high2half(w1);
-                sW[st][k_off + 4][w_r] = __low2half(w2);  sW[st][k_off + 5][w_r] = __high2half(w2);
-                sW[st][k_off + 6][w_r] = __low2half(w3);  sW[st][k_off + 7][w_r] = __high2half(w3);
+                if constexpr (MODE_SUB == 1) {
+                    half2 le, lo, he, ho;
+                    no_int4x8_to_half2x4_sub_raw(w_q[w], le, lo, he, ho);
+                    sW[st][k_off + 0][w_r] = __low2half(le);  sW[st][k_off + 1][w_r] = __high2half(le);
+                    sW[st][k_off + 2][w_r] = __low2half(lo);  sW[st][k_off + 3][w_r] = __high2half(lo);
+                    sW[st][k_off + 4][w_r] = __low2half(he);  sW[st][k_off + 5][w_r] = __high2half(he);
+                    sW[st][k_off + 6][w_r] = __low2half(ho);  sW[st][k_off + 7][w_r] = __high2half(ho);
+                } else {
+                    half2 w0, w1, w2, w3;
+                    fq4_unpack8_prmt_h2x4(w_q[w], w_d_h2, w_o_h2, w0, w1, w2, w3);
+                    sW[st][k_off + 0][w_r] = __low2half(w0);  sW[st][k_off + 1][w_r] = __high2half(w0);
+                    sW[st][k_off + 2][w_r] = __low2half(w1);  sW[st][k_off + 3][w_r] = __high2half(w1);
+                    sW[st][k_off + 4][w_r] = __low2half(w2);  sW[st][k_off + 5][w_r] = __high2half(w2);
+                    sW[st][k_off + 6][w_r] = __low2half(w3);  sW[st][k_off + 7][w_r] = __high2half(w3);
+                }
             }
         };
         auto load_y = [&](int kt) {
@@ -1300,9 +1369,11 @@ static __global__ void fq4_gemm_regy_sm60(
         };
 
         for (int kc = kc_start; kc < kc_end; ++kc) {
-            const half2 doh = Dp ? __ldg(&Dp[kc]) : make_half2(0.0f, 0.0f);
-            w_d_h2 = __low2half2(doh);
-            w_o_h2 = __high2half2(doh);
+            if constexpr (MODE_SUB == 0) {
+                const half2 doh = Dp ? __ldg(&Dp[kc]) : make_half2(0.0f, 0.0f);
+                w_d_h2 = __low2half2(doh);
+                w_o_h2 = __high2half2(doh);
+            }
 
             const int kt0 = kc * TPC;
             if constexpr (DB == 1) {
@@ -1320,16 +1391,39 @@ static __global__ void fq4_gemm_regy_sm60(
                     if (ti + 1 < TPC) __syncthreads();
                 }
             }
+            if constexpr (MODE_SUB == 1) {
+                float d_r[8], o_r[8];
 #pragma unroll
-            for (int j = 0; j < TN; ++j) {
-                const int col = blk_n + tn_base + j;
-                const float sc = (col < N) ? __ldg(&Yd[col * n_chunks + kc]) : 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    const int row = blk_m + tm_base + i;
+                    const float2 dof = (row < M) ? __half22float2(__ldg(&W_do[(int64_t) row * n_blk + kc])) : make_float2(0.0f, 0.0f);
+                    d_r[i] = dof.x;
+                    o_r[i] = dof.y;
+                }
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
-                    f_acc[i * 2 + 0][j] += f2.x * sc;
-                    f_acc[i * 2 + 1][j] += f2.y * sc;
-                    h_acc[i][j] = 0u;
+                for (int j = 0; j < TN; ++j) {
+                    const int col = blk_n + tn_base + j;
+                    const float2 ds = (col < N) ? __ldg(&Yds[col * n_chunks + kc]) : make_float2(0.0f, 0.0f);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
+                        f_acc[i * 2 + 0][j] = fmaf(d_r[i * 2 + 0], fmaf(f2.x, ds.x, o_r[i * 2 + 0] * ds.y), f_acc[i * 2 + 0][j]);
+                        f_acc[i * 2 + 1][j] = fmaf(d_r[i * 2 + 1], fmaf(f2.y, ds.x, o_r[i * 2 + 1] * ds.y), f_acc[i * 2 + 1][j]);
+                        h_acc[i][j] = 0u;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    const int col = blk_n + tn_base + j;
+                    const float sc = (col < N) ? __ldg(&Yd[col * n_chunks + kc]) : 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f2 = __half22float2(*reinterpret_cast<const half2 *>(&h_acc[i][j]));
+                        f_acc[i * 2 + 0][j] += f2.x * sc;
+                        f_acc[i * 2 + 1][j] += f2.y * sc;
+                        h_acc[i][j] = 0u;
+                    }
                 }
             }
             if (kc + 1 < kc_end) __syncthreads();
@@ -1352,7 +1446,7 @@ static __global__ void fq4_gemm_regy_sm60(
         cur_w = (tile_id + 1) * n_chunks;
     }
 #else
-    GGML_UNUSED_VARS(W_qs, W_do, Yh, Yd, D, M, N, K, ldc, n_ctas);
+    GGML_UNUSED_VARS(W_qs, W_do, Yh, Yd, Yds, D, M, N, K, ldc, n_ctas);
 #endif
 }
 
@@ -1614,7 +1708,7 @@ static void fq4_zero_dst_cols(float * D_ptr, int M, int N, int ldc, cudaStream_t
 
 static void fq4_launch_regy_single(
         const uint8_t * W_qs, const half2 * W_do,
-        const half * Yh, const float * Yd,
+        const half * Yh, const float * Yd, const float2 * Yds,
         float * D_ptr, int M, int N, int K, int ldc,
         cudaStream_t stream) {
     const int tiles_m = (M + 63) / 64;
@@ -1623,11 +1717,11 @@ static void fq4_launch_regy_single(
         const int tiles_n = (N + 15) / 16;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, true, 6><<<n_ctas, 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, n_ctas);
+            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, n_ctas);
         } else {
-            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, false, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, 0);
+            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, 0);
         }
         return;
     }
@@ -1636,11 +1730,11 @@ static void fq4_launch_regy_single(
         const int tiles_n = (N + 31) / 32;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-            fq4_gemm_regy_sm60<64, 32, 64, 16, 1, 256, true, 6><<<n_ctas, 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, n_ctas);
+            fq4_gemm_regy_sm60<64, 32, 64, 32, 0, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, n_ctas);
         } else {
-            fq4_gemm_regy_sm60<64, 32, 64, 16, 1, 256, false, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, 0);
+            fq4_gemm_regy_sm60<64, 32, 64, 32, 0, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, 0);
         }
         return;
     }
@@ -1649,24 +1743,24 @@ static void fq4_launch_regy_single(
         const int tiles_n = (N + 63) / 64;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-            fq4_gemm_regy_sm60<64, 64, 64, 16, 1, 256, true, 6><<<n_ctas, 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, n_ctas);
+            fq4_gemm_regy_sm60<64, 64, 64, 16, 1, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, n_ctas);
         } else {
-            fq4_gemm_regy_sm60<64, 64, 64, 16, 1, 256, false, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
-                W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, 0);
+            fq4_gemm_regy_sm60<64, 64, 64, 16, 1, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
+                W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, 0);
         }
         return;
     }
-    // N in 65..128
+    // N in 65..128 (PRMT-1024 path: 12.1 TF vs 11.7 TF subnormal)
     const int n_ctas = 168;
     const int tiles_n = (N + 127) / 128;
     if (tiles_m * tiles_n < n_ctas) {
         fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-        fq4_gemm_regy_sm60<64, 128, 128, 16, 1, 256, true, 3><<<n_ctas, 128, 0, stream>>>(
-            W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, n_ctas);
+        fq4_gemm_regy_sm60<64, 128, 128, 16, 1, 256, true, 0, 3><<<n_ctas, 128, 0, stream>>>(
+            W_qs, W_do, Yh, Yd, nullptr, D_ptr, M, N, K, ldc, n_ctas);
     } else {
-        fq4_gemm_regy_sm60<64, 128, 128, 16, 1, 256, false, 3><<<dim3(tiles_m, tiles_n), 128, 0, stream>>>(
-            W_qs, W_do, Yh, Yd, D_ptr, M, N, K, ldc, 0);
+        fq4_gemm_regy_sm60<64, 128, 128, 16, 1, 256, false, 0, 3><<<dim3(tiles_m, tiles_n), 128, 0, stream>>>(
+            W_qs, W_do, Yh, Yd, nullptr, D_ptr, M, N, K, ldc, 0);
     }
 }
 
@@ -1814,8 +1908,10 @@ bool ggml_cuda_mul_mat_fq4(
         return true;
     }
 
-    // Path 2: N in 2..4 planar -> double-buffered paired-row subnormal HFMA2
-    if (N <= 4 && w_planar) {
+    // Path 2: N in 2..8 planar -> paired-row subnormal HFMA2 (DB for BN<=4, SB4 16KB for BN=8)
+    //         Occupancy tuning (STACK:0): N=2 S DB m3 (78.9 us), N=2 GU DB m3 (147 us),
+    //         N=4 GU DB m2 (221 us), N=8 SB4 m2 (193 us S / 390 us GU vs 2x BN=4 or Reg-Y).
+    if (N <= 8 && w_planar) {
         const int n_blk = (int) (K / QK_FQ4_256);
         ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool(), (size_t) N * n_blk * 32);
         ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool(), (size_t) N * n_blk);
@@ -1825,17 +1921,26 @@ bool ggml_cuda_mul_mat_fq4(
 
         if (N <= 2) {
             if (has_gate) {
-                dim3 grid((unsigned int) ((M + 15) / 16), 1);
-                fq4_smalln_pair_h2_sm60<2, 8, 2, true><<<grid, 256, 0, stream>>>(
-                    W_ptr, W_do, G_ptr, G_do, yh_alloc.get(), yds_alloc.get(),
+                if (N == 2 && (M % 16 == 0)) {
+                    fq4_smalln_pair_db_sm60<2, 8, 2, true, 3, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_alloc.get(), yds_alloc.get(),
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                } else {
+                    fq4_smalln_pair_db_sm60<2, 8, 2, true, 3, true, true><<<(unsigned int) ((M + 15) / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_alloc.get(), yds_alloc.get(),
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
+            } else if (N == 2 && (M % 32 == 0)) {
+                fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_alloc.get(), yds_alloc.get(),
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else {
                 dim3 grid((unsigned int) ((M + 31) / 32), 1);
-                fq4_smalln_pair_h2_sm60<2, 8, 4, false><<<grid, 256, 0, stream>>>(
+                fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, true, true><<<grid, 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_alloc.get(), yds_alloc.get(),
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             }
-        } else {
+        } else if (N <= 4) {
             const bool exact_n4 = (N == 4);
             if (has_gate) {
                 if (exact_n4 && (M % 16 == 0)) {
@@ -1864,27 +1969,59 @@ bool ggml_cuda_mul_mat_fq4(
                     W_ptr, W_do, nullptr, nullptr, yh_alloc.get(), yds_alloc.get(),
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             }
+        } else {
+            // N in 5..8 -> single-buffered 16 KB sY BN=8 (5.72..5.80 TF @ 9984x6656!)
+            const bool exact_n8 = (N == 8);
+            if (has_gate) {
+                if (exact_n8 && (M % 16 == 0)) {
+                    fq4_smalln_pair_db_sm60<8, 8, 2, true, 2, false, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_alloc.get(), yds_alloc.get(),
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                } else {
+                    fq4_smalln_pair_db_sm60<8, 8, 2, true, 2, true, true, false><<<(unsigned int) ((M + 15) / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_alloc.get(), yds_alloc.get(),
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
+            } else if (exact_n8 && (M % 32 == 0)) {
+                fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_alloc.get(), yds_alloc.get(),
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else {
+                fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, true, true, false><<<(unsigned int) ((M + 31) / 32), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_alloc.get(), yds_alloc.get(),
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            }
         }
         return true;
     }
 
-    // Path 3: N in 5..128 planar -> Reg-Y warp-shfl + .H0_H0/.H1_H1 + Stream-K (3.7..11.1 TF!)
+    // Path 3: N in 5..128 planar -> Reg-Y warp-shfl + .H0_H0/.H1_H1 + Stream-K
+    //   N <= 64: zero-PRMT subnormal pack + exact d*(h*sc + o*sum_x) flush (+3.5..8.4%!)
+    //   N > 64 : PRMT-1024 unpack + Yd flush (12.1 TF)
     if (N <= 128 && w_planar) {
         const int n_chunks = (int) (K >> 8);
-        ggml_cuda_pool_alloc<half>  yh_alloc(ctx.pool(), (size_t) N * K);
-        ggml_cuda_pool_alloc<float> yd_alloc(ctx.pool(), (size_t) N * n_chunks);
-        fq4_pack_y_regy_sm60<<<(int) N * n_chunks, 64, 0, stream>>>(
-            X_ptr, yh_alloc.get(), yd_alloc.get(), (int) N, (int) K, nb11_f);
+        ggml_cuda_pool_alloc<half> yh_alloc(ctx.pool(), (size_t) N * K);
+        ggml_cuda_pool_alloc<float>  yd_alloc(ctx.pool());
+        ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+        if (N <= 64) {
+            yds_alloc.alloc((size_t) N * n_chunks);
+            fq4_pack_y_regy_sub_sm60<<<(int) N * n_chunks, 32, 0, stream>>>(
+                X_ptr, yh_alloc.get(), yds_alloc.get(), (int) N, (int) K, nb11_f);
+        } else {
+            yd_alloc.alloc((size_t) N * n_chunks);
+            fq4_pack_y_regy_sm60<<<(int) N * n_chunks, 64, 0, stream>>>(
+                X_ptr, yh_alloc.get(), yd_alloc.get(), (int) N, (int) K, nb11_f);
+        }
 
         if (!has_gate) {
-            fq4_launch_regy_single(W_ptr, W_do, yh_alloc.get(), yd_alloc.get(),
+            fq4_launch_regy_single(W_ptr, W_do, yh_alloc.get(), yd_alloc.get(), yds_alloc.get(),
                 D_ptr, (int) M, (int) N, (int) K, nbd1_f, stream);
         } else {
             ggml_cuda_pool_alloc<float> g_tmp(ctx.pool(), (size_t) N * M);
             ggml_cuda_pool_alloc<float> u_tmp(ctx.pool(), (size_t) N * M);
-            fq4_launch_regy_single(G_ptr, G_do, yh_alloc.get(), yd_alloc.get(),
+            fq4_launch_regy_single(G_ptr, G_do, yh_alloc.get(), yd_alloc.get(), yds_alloc.get(),
                 g_tmp.get(), (int) M, (int) N, (int) K, (int) M, stream);
-            fq4_launch_regy_single(W_ptr, W_do, yh_alloc.get(), yd_alloc.get(),
+            fq4_launch_regy_single(W_ptr, W_do, yh_alloc.get(), yd_alloc.get(), yds_alloc.get(),
                 u_tmp.get(), (int) M, (int) N, (int) K, (int) M, stream);
             fq4_emit_f32_glu(g_tmp.get(), u_tmp.get(), D_ptr, M, N, nbd1_f, glu_op, glu_limit, stream);
         }
@@ -1906,10 +2043,11 @@ bool ggml_cuda_mul_mat_fq4(
         const int M_chunk   = std::min(Mi, ((Mi + n_mchunks - 1) / n_mchunks + 127) & ~127);
         const int mc_max    = std::min(Mi, M_chunk);
 
-        // Reuse ctx.fp4_x_f16_buf 1-slot cache for sibling ops (e.g. q/k/v projections)
+        // Reuse ctx.fp4_x_f16_buf cache (safe 32 MiB cap for fq4; saves ~26 MiB x2 q/k/v casts).
+        const size_t fq4_x_cache_max = 32ULL * 1024 * 1024;
         const size_t x_f16_bytes = (size_t) nc_max * Ki * sizeof(half);
         const bool can_cache_x = (Ni <= N_chunk) && (ctx.curr_stream_no == 0) &&
-                                 (x_f16_bytes <= ggml_backend_cuda_context::FP4_X_F16_CACHE_MAX_BYTES);
+                                 (x_f16_bytes <= fq4_x_cache_max);
         bool x_cache_hit = false;
         half * x_f16_ptr = nullptr;
         ggml_cuda_pool_alloc<half> x_f16_pool(ctx.pool());

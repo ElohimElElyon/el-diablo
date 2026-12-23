@@ -1187,7 +1187,7 @@
   - `with_warmup`: startup `5.15 s`, first req `908.1 ms` (`pp 348.2 ms`, `tg 55.58 t/s`).
   - `--no-warmup`: startup `4.20 s` (`-0.95 s`), first req `1657.7 ms` (`pp 1117.4 ms`, `+769.2 ms`, `tg 57.64 t/s`). Total time-to-first-completion: `6.06 s -> 5.86 s` (only `-0.20 s`, shifts compile/JIT latency onto user's first request). Kept default warmup on in `scratch/serve.py`, updated `BIN_DIR` to `bins/123_ba2bc35`.
 
-- **Task 18: Native `HFMA2` `GGML_TYPE_FQ4_256` (`Muse-Glimmer-1.5-30B-INT4`) Support (`124_f25562b`, 2026-12-23, KEPT)**:
+- **Task 18: Native `HFMA2` `GGML_TYPE_FQ4_256` (`Muse-Glimmer-1.5-30B-INT4`) Support (`124_5ffeb0e`, 2026-12-23, KEPT)**:
   - **Changes (`25 files`: format/GGUF/CPU/CUDA registration + `ggml/src/ggml-cuda/nv130-fq4.{cu,cuh}` + planar repack in `nv-pad.{cu,cuh}` + `LLAMA_FTYPE_MOSTLY_FQ4_256` label)**:
     1. Added exact `GGML_TYPE_FQ4_256 = 44` (`block_fq4_256 { half d; half o; uint8_t qs[128]; }`, `132 B / 256 weights = 4.125 bpw`, `w = (q + o) * d`) with zero-overhead tensor-planar load repack (`[qs: M*(K/2) 16B-aligned][do: M*(K/256) half2]`, handles odd `K/256` like TP `down_proj` `K=9984 -> 39`).
     2. `nv130-fq4.cu` regimes (all `STACK:0 LOCAL:0`): `N=1` planar `LDG.128` subnormal `mwpr` GEMV (`445 GB/s`); `N=2..4` double-buffered paired-row subnormal `HFMA2` (`fq4_smalln_pair_db_sm60` + `fq4_smalln_mwpr_sm60` for `M<=512`, lean `half2` offset folding `NMSE=1.8e-6..7.4e-6`); `N=5..128` `Reg-Y` warp-shfl + `.H0_H0/.H1_H1` PTX `HFMA2` + `Stream-K` (`3.7..11.1 TF`, periodic FP32 flush every `K=256`, `NMSE=5.5e-6`); `N>128` chunked `fq4_planar_to_fp16_u32_sm60` (`REG:13`, `513 GB/s`) + `nv130_select_hgemm_algo` (`ALGO2/3/5/6`, `12.2..15.5 TF`) + `fq4_f32_to_f16_vec4_sm60` + `ggml_cuda_nv130_f16_glu_to_f32`.
@@ -1201,4 +1201,36 @@
       - `pp1`: **`45.31`** vs `42.37` (`+6.9%`); `pp4`: `116.85` vs `124.02` (`-5.8%`, up from `81.15` v1 / `96.01` v2); `pp16`: **`205.38`** vs `174.28` (`+17.8%`); `pp64`: **`326.75`** vs `234.78` (`+39.2%`); `pp256`: **`359.11`** vs `353.43` (`+1.6%`); `pp512`: `406.48` vs `407.90` (`-0.3%`); `pp2048`: `424.21` vs `427.76` (`-0.8%`); `tg128`: **`44.43`** vs `41.01` (`+8.3%`).
     - `DFlash2` (`llama-cli -n 256 --temp 0`): `FQ4_256 + dflash-FQ4_256` **`59.8 t/s`** (`pp 182.5 t/s`) vs `NVFP4 + dflash-Q4_K_M` **`52.6 t/s`** (`pp 181.1 t/s`, **`+13.7%`**); no-draft `FQ4_256` `43.5 t/s` (`pp 196.2 t/s`).
   - **Key diagnosis**: Subnormal `no_int4x8` unpack beats `no_fp4_e2m1x8` by `16 us` on `N=4` fused `gate+up` (`253 vs 268 us`), and `fq4_smalln_pair_db_sm60` (`BTILE=4` double-buffered `sY`, `REG:107..110`) cut `pp4` `96.01 -> 116.85 t/s (+21.7%)`.
+
+- **Task 19: `FQ4_256` v8b Small-N/Reg-Y/cuBLAS Tuning (`125_v8b`, 2026-12-23, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/nv130-fq4.cu` only)**:
+    1. 32-bit stride/offset addressing (`uint32_t row_qs_stride`, `b_off`) in `fq4_gemv_n1_mwpr_sm60` (`77.1 -> 73.6 us`, `465.8 GB/s`) and `fq4_smalln_pair_db_sm60`.
+    2. Routed `!has_gate N=2` to `fq4_smalln_pair_db_sm60<2,8,4,false,3>` (`95.6 -> 78.9 us` microbench) and tuned `MIN_CTAS` with `STACK:0` (`N=2 GU` `m3`, `N=4 GU` `m2`).
+    3. Added `DB_Y=false` single-buffered 16 KB `sY` `BN=8` path for `N=5..8` (`186..193 us` S / `367..390 us` GU vs `340/684 us` 2x `BN=4` DB; `REG:125..128, STACK:0`).
+    4. Added zero-PRMT subnormal `Reg-Y` (`MODE_SUB=1`, `fq4_pack_y_regy_sub_sm60`) for `N=9..64` (`BK=32, DB=0` for `N<=32`; `BK=16, DB=1` for `N<=64`); kept `PRMT-1024` (`MODE_SUB=0`) for `N=65..128`.
+    5. Added `fq4_select_hgemm_algo` (`CUBLAS_GEMM_ALGO2` for `N==256 && M>=6656`) and local `32 MiB` X cache cap inside `nv130-fq4.cu` (`common.cuh` stays `24 MiB` so `NVFP4` does not OOM).
+  - **Verification (`2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -ctk/-ctv nvfp4`)**:
+    - `cuobjdump`: `44/44` kernels in `nv130-fq4.cu.o` **`STACK:0 LOCAL:0`**.
+    - `test-backend-ops`: `MUL_MAT fq4_256` PASS (`NV_OPT_FQ4=1` and `0`), `GET_ROWS fq4_256` PASS; greedy `--temp 0` A/B coherent match (`NV_OPT_FQ4=1` `42.5 t/s` vs `0` `2.4 t/s`); `NVFP4` completes `pp1..pp2048` with no OOM; `DFlash2` `57.6 t/s` (`125 W`, `50-52C`).
+    - `125 W` `v8b` vs `NVFP4` (`r=3` vs `r=2`): `pp1 44.67/42.38 (+5.4%)`, `pp2 75.96/80.42 (-5.5%)`, `pp4 119.43/124.44 (-4.0%)`, `pp8 148.11/151.61 (-2.3%, up from 120.01 in v6)`, `pp16 214.59/173.54 (+23.7%)`, `pp32 286.51/196.94 (+45.5%)`, `pp64 333.08/234.53 (+42.0%)`, `pp128 367.79/336.19 (+9.4%)`, `pp256 358.32/352.60 (+1.6%)`, `pp512 404.19/406.78 (-0.6%)`, `pp2048 424.79/427.41 (-0.6%)`, `tg128 44.24/41.02 (+7.8%)`.
+    - `250 W` `v8b` vs `NVFP4` (`1328 MHz`, `r=3` vs `r=2`): `pp1 44.80/42.48 (+5.5%)`, `pp2 76.68/83.76 (-8.5%)`, `pp4 121.54/135.23 (-10.1%)`, `pp8 148.92/158.80 (-6.2%)`, `pp16 233.06/190.18 (+22.5%)`, `pp32 317.48/199.51 (+59.1%)`, `pp64 370.56/252.17 (+46.9%)`, `pp128 417.29/378.77 (+10.2%)`, `pp256 399.75/404.55 (-1.2%)`, `pp512 464.11/463.97 (+0.0%)`, `pp2048 493.64/490.32 (+0.7%)`, `tg128 44.98/41.79 (+7.6%)`.
+
+- **Dead-End / Hardware Study: GP100 `HFMA2`/`FFMA`/`DFMA` Dual-Pipe & Packed Integer MACs (`2026-12-23`, `GPU 0`, NO PROD CODE)**:
+  - **1-SM exact issue (`%%clock64`, 24-32 warps/SM, inline PTX)**: `SOLO HFMA2 1.824 w-op/c` (`116.7 MAC/c/SM`), `SOLO FFMA 1.822 w-op/c`, `SOLO DFMA 0.998 w-op/c` (`127.8 MAC/c/SM` at 4-way `u4xu4`). `HFMA2` and `FFMA` share the same 64-wide pipe (`H+F 1:1 = -43.7%` overlap), so replacing `HFMA2 -> FFMA` frees zero issue slots.
+  - **Carry-free packing capacity (bit-exact CPU-verified)**: `FP16` 1 lane `u4xu4 K<=8`; `FP32` 2-way `u4xu4` (`12b*2=24/24b, K=16`, overflows at `K=32`; only 1-way for `u4xu8`); `FP64` 4-way `u4xu4` (`13b*4=52/53b, K=32`), 3-way `u4xu8` (`17b*3=51/53b, K=32`), 2-way `u4xu8` (`20b*2=40/53b, K=256`). Adding `2^52` (`4503599627370496.0`) to `DFMA-4w` avoids `__double2ull_rz` with `0` errors at `K=4096`.
+  - **56-SM sustained ALU (`125 W -> 250 W`, 112 CTAs x 1024 thr)**:
+    - `SOLO H (8ch)`: `15.42 -> 15.40 TF`; `SOLO D (4ch)`: `4.65 TF` raw (`u4u8 13.95 T / u4u4 18.60 T`).
+    - `H+D 1:1 interleave`: `17.78 ms (16.91/20.29 T)` -> `15.41 ms` (`7.80+3.90 TF`, **`u4u8 19.51 T / u4u4 23.41 T`**).
+    - `H+D 1:1 grouped`: `17.53 ms` -> `15.44 ms` (`u4u8 19.47 T / u4u4 23.36 T`).
+    - `H+D 2:1 grouped`: `23.67 ms (17.78/20.32 T)` -> `22.35 ms` (`u4u8 18.83 T / u4u4 21.52 T`).
+    - `F+D 1:1 interleave`: `16.80 ms (17.89/21.47 T)` -> `15.26 ms` (`7.88+3.94 TF`, **`u4u8 19.70 T / u4u4 23.63 T`**).
+  - **Real SMEM-staged packed GEMMs (`M=K=4096, N=512`, `0` spills, `125 W`, pre-packed W, exact)**: `FFMA-2w DB 128x64x16` `5.95 TOPS`, `DFMA-4w MAGIC 128x64x16` `5.70 TOPS`, `COMBO F2w+D4w DB 192x64x8` `5.77 TOPS`, `COMBO 1:1 MAGIC` `4.82 TOPS` (bottlenecked by `99-128R` = `2 CTA/SM` and 2x-4x wider `float`/`double` SMEM/operands).
+  - **`cuBLAS` upper bounds (`250 W`, `M=9984, K=6656`, no flush except K=32 check)**:
+    - `N=128`: `HGEMM 10.13`, `SGEMM(2x) 9.62`, `DGEMM(4x) 13.71`, `2-str S+D 12.96 TOPS`.
+    - `N=256`: `HGEMM 15.19`, `SGEMM(2x) 14.54`, `DGEMM(4x) 15.46`, `2-str S+D 12.46 TOPS`.
+    - `N=512`: `HGEMM 13.37`, `SGEMM(2x) 12.01`, `DGEMM(4x) 16.19`, `2-str S+D 13.49 TOPS`.
+    - `N=1024`: `HGEMM 16.07`, `SGEMM(2x) 15.92`, `DGEMM(4x) 16.43`, **`2-str S+D 17.00 TOPS`**.
+    - `N=2048`: `HGEMM ALGO3 16.09`, `SGEMM(2x) 15.92`, `DGEMM(4x) 16.26`, `2-str S+D 15.83 TOPS` (`2-str H+D 10.96 TOPS`).
+    - Mandatory `K=32` carry-free penalty (`M=9984, N=512, K=256`): `DGEMM single 12.86 TOPS` -> `stridedBatched 8xK=32 9.89 TOPS` (`-23.1%`) -> `looped 8xK=32 7.04 TOPS` (`-45.3%`). At `K=6656, N=2048`, `DGEMM K=32 looped` dropped `16.14 -> 9.42 TOPS` (`-41.6%`).
+  - **Takeaway**: `FP64` `4-way u4xu4` beats `HFMA2` only in bare ALU (`23.4-23.6 T` vs `15.4 T`) or without `K=32` flush at `N=512..1024` (`16.19..17.00 T`). For `FQ4_256` with continuous `FP16/FP32` activations and mandatory carry-free flushes, `HFMA2` remains the practical winner.
 
