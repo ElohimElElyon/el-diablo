@@ -1187,3 +1187,18 @@
   - `with_warmup`: startup `5.15 s`, first req `908.1 ms` (`pp 348.2 ms`, `tg 55.58 t/s`).
   - `--no-warmup`: startup `4.20 s` (`-0.95 s`), first req `1657.7 ms` (`pp 1117.4 ms`, `+769.2 ms`, `tg 57.64 t/s`). Total time-to-first-completion: `6.06 s -> 5.86 s` (only `-0.20 s`, shifts compile/JIT latency onto user's first request). Kept default warmup on in `scratch/serve.py`, updated `BIN_DIR` to `bins/123_ba2bc35`.
 
+- **Task 18: Native `HFMA2` `GGML_TYPE_FQ4_256` (`Muse-Glimmer-1.5-30B-INT4`) Support (`124_f25562b`, 2026-12-23, KEPT)**:
+  - **Changes (`25 files`: format/GGUF/CPU/CUDA registration + `ggml/src/ggml-cuda/nv130-fq4.{cu,cuh}` + planar repack in `nv-pad.{cu,cuh}` + `LLAMA_FTYPE_MOSTLY_FQ4_256` label)**:
+    1. Added exact `GGML_TYPE_FQ4_256 = 44` (`block_fq4_256 { half d; half o; uint8_t qs[128]; }`, `132 B / 256 weights = 4.125 bpw`, `w = (q + o) * d`) with zero-overhead tensor-planar load repack (`[qs: M*(K/2) 16B-aligned][do: M*(K/256) half2]`, handles odd `K/256` like TP `down_proj` `K=9984 -> 39`).
+    2. `nv130-fq4.cu` regimes (all `STACK:0 LOCAL:0`): `N=1` planar `LDG.128` subnormal `mwpr` GEMV (`445 GB/s`); `N=2..4` double-buffered paired-row subnormal `HFMA2` (`fq4_smalln_pair_db_sm60` + `fq4_smalln_mwpr_sm60` for `M<=512`, lean `half2` offset folding `NMSE=1.8e-6..7.4e-6`); `N=5..128` `Reg-Y` warp-shfl + `.H0_H0/.H1_H1` PTX `HFMA2` + `Stream-K` (`3.7..11.1 TF`, periodic FP32 flush every `K=256`, `NMSE=5.5e-6`); `N>128` chunked `fq4_planar_to_fp16_u32_sm60` (`REG:13`, `513 GB/s`) + `nv130_select_hgemm_algo` (`ALGO2/3/5/6`, `12.2..15.5 TF`) + `fq4_f32_to_f16_vec4_sm60` + `ggml_cuda_nv130_f16_glu_to_f32`.
+    3. Reverted a `32 MiB` `FP4_X_F16_CACHE_MAX_BYTES` probe after `Muse-Glimmer NVFP4` (`15.22 GiB`) hit OOM on `pp2048`.
+  - **Verification (`2x P100 -sm tensor -fa 1 -b 2048 -ub 2048 -ctk/-ctv nvfp4`, `r=3`)**:
+    - `cuobjdump`: `nv130-fq4.cu.o` & `nv-pad.cu.o` **`STACK:0 LOCAL:0`**.
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS` (`NV_OPT_FQ4=1` and `0`), `GET_ROWS fq4_256 8/8 PASS`, `MUL_MAT nvfp4 92/92 PASS`, `test-quantize-fns` exit 0.
+    - `llama-perplexity` (`wiki.test.raw`, `--no-backend-sampling -c 512 --chunks 16`): `FQ4_256` **`8.0261 +/- 0.33952`** vs `NVFP4` **`8.0318 +/- 0.34210`**.
+    - Greedy `--temp 0` A/B (`NV_OPT_FQ4=1` vs `0`): `43.0 t/s` vs `2.4 t/s` coherent prefix match (`ftype : FQ4_256`).
+    - `llama-bench` (`13.38 GiB` vs `15.22 GiB`, **`-1.84 GiB` VRAM**):
+      - `pp1`: **`45.31`** vs `42.37` (`+6.9%`); `pp4`: `116.85` vs `124.02` (`-5.8%`, up from `81.15` v1 / `96.01` v2); `pp16`: **`205.38`** vs `174.28` (`+17.8%`); `pp64`: **`326.75`** vs `234.78` (`+39.2%`); `pp256`: **`359.11`** vs `353.43` (`+1.6%`); `pp512`: `406.48` vs `407.90` (`-0.3%`); `pp2048`: `424.21` vs `427.76` (`-0.8%`); `tg128`: **`44.43`** vs `41.01` (`+8.3%`).
+    - `DFlash2` (`llama-cli -n 256 --temp 0`): `FQ4_256 + dflash-FQ4_256` **`59.8 t/s`** (`pp 182.5 t/s`) vs `NVFP4 + dflash-Q4_K_M` **`52.6 t/s`** (`pp 181.1 t/s`, **`+13.7%`**); no-draft `FQ4_256` `43.5 t/s` (`pp 196.2 t/s`).
+  - **Key diagnosis**: Subnormal `no_int4x8` unpack beats `no_fp4_e2m1x8` by `16 us` on `N=4` fused `gate+up` (`253 vs 268 us`), and `fq4_smalln_pair_db_sm60` (`BTILE=4` double-buffered `sY`, `REG:107..110`) cut `pp4` `96.01 -> 116.85 t/s (+21.7%)`.
+

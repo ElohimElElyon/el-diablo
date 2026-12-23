@@ -45,7 +45,7 @@ static_assert(sizeof(super_q6_K_x4) == 4 * sizeof(block_q6_K), "super_q6_K_x4 si
 inline bool ggml_cuda_is_super4_type(ggml_type type) {
     return type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4
         || type == GGML_TYPE_Q4_0  || type == GGML_TYPE_Q8_0
-        || type == GGML_TYPE_Q6_K;
+        || type == GGML_TYPE_Q6_K  || type == GGML_TYPE_FQ4_256;
 }
 
 inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {
@@ -59,6 +59,17 @@ inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {
         return false;
     }
     const int64_t bs = ggml_blck_size(t->type);
+    if (t->type == GGML_TYPE_FQ4_256) {
+        if (t->ne[0] <= 0 || (t->ne[0] % QK_FQ4_256) != 0 || t->ne[2] != 1 || t->ne[3] != 1) {
+            return false;
+        }
+        if (t->name[0] != '\0') {
+            if (std::strstr(t->name, "embd") != nullptr || std::strstr(t->name, "cache") != nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
     const bool k_ok = (t->ne[0] % (4 * bs)) == 0 ||
         (t->type == GGML_TYPE_Q6_K && (t->ne[0] % bs) == 0 && (((t->ne[0] / bs) * t->ne[1]) % 4) == 0);
     if (t->ne[0] <= 0 || !k_ok) {
@@ -75,6 +86,10 @@ inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {
 // GPU in-place super4 repack / unrepack (implemented in nv-pad.cu).
 void nv_pad_repack_super4_inplace(void * data, ggml_type type, int64_t n_super, cudaStream_t stream);
 void nv_pad_unrepack_super4_inplace(void * data, ggml_type type, int64_t n_super, cudaStream_t stream);
+
+// GPU in-place tensor-planar repack / unrepack for FQ4_256 (0% extra VRAM, 16B-aligned qs[M, K/2] + do[M, K/256]).
+void nv_pad_repack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream);
+void nv_pad_unrepack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream);
 
 // Buffer-managed lazy in-place super4 weight accessor (implemented in ggml-cuda.cu).
 const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t stream, bool * out_is_padded);

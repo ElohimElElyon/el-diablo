@@ -47,6 +47,7 @@ inline bool nv_opt_global() {
 }
 
 inline bool nv_opt_fp4()  { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP4");  return v; }
+inline bool nv_opt_fq4()  { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FQ4");  return v; }
 inline bool nv_opt_q()    { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q");    return v; }
 inline bool nv_opt_fa()   { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FA");   return v; }
 inline bool nv_opt_fa_regkq()  { static const bool v = nv_opt_fa() && nv_env_enabled("NV_OPT_FA_REGKQ");  return v; }

@@ -30,6 +30,7 @@
 #include "ggml-cuda/fp8.cuh"
 #include <unordered_set>
 #include "ggml-cuda/nv130-fp4.cuh"
+#include "ggml-cuda/nv130-fq4.cuh"
 #include "ggml-cuda/nv130-fp8.cuh"
 #include "ggml-cuda/nv130-norm-fp4.cuh"
 #include "ggml-cuda/nv130-q-hfma2.cuh"
@@ -1179,10 +1180,15 @@ static void ggml_cuda_buffer_unrepack_if_needed(ggml_backend_cuda_buffer_context
     const ggml_tensor * base = tensor->view_src ? tensor->view_src : tensor;
     std::lock_guard<std::mutex> lock(ctx->pad_mutex);
     if (ctx->inplace_padded.erase(base->data) > 0) {
-        const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
         ggml_cuda_set_device(ctx->device);
-        nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (base->type == GGML_TYPE_FQ4_256) {
+            const int64_t n_blocks = ggml_nelements(base) / QK_FQ4_256;
+            nv_pad_unrepack_fq4_planar_inplace(base->data, n_blocks, stream);
+        } else {
+            const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+            nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
     }
 }
 
@@ -1207,18 +1213,23 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
     if (!nv_is_130(cc) && !nv_is_134(cc) && !nv_is_168(cc)) {
         return t->data;
     }
-    // Verify view offset aligns to 4-block supergroup boundary.
+    // Verify view offset aligns to 4-block supergroup boundary (or reject views for tensor-planar FQ4_256).
     if (t->view_src != nullptr) {
         const int64_t diff = (const char *) t->data - (const char *) base->data;
         const int64_t ts   = (int64_t) ggml_type_size(base->type);
-        if (diff < 0 || (diff % (4 * ts)) != 0) {
+        if (base->type == GGML_TYPE_FQ4_256 || diff < 0 || (diff % (4 * ts)) != 0) {
             std::lock_guard<std::mutex> lock(ctx->pad_mutex);
             ctx->never_pad.insert(base->data);
             if (ctx->inplace_padded.erase(base->data) > 0) {
-                const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
                 ggml_cuda_set_device(ctx->device);
-                nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
-                CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (base->type == GGML_TYPE_FQ4_256) {
+                    const int64_t n_blocks = ggml_nelements(base) / QK_FQ4_256;
+                    nv_pad_unrepack_fq4_planar_inplace(base->data, n_blocks, stream);
+                } else {
+                    const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+                    nv_pad_unrepack_super4_inplace(base->data, base->type, n_super, stream);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
             }
             return t->data;
         }
@@ -1229,11 +1240,16 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
             return t->data;
         }
         if (ctx->inplace_padded.count(base->data) == 0) {
-            const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
             ggml_cuda_set_device(ctx->device);
-            nv_pad_repack_super4_inplace(base->data, base->type, n_super, stream);
-            // One-time sync per weight tensor prevents cross-stream races on first use.
-            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (base->type == GGML_TYPE_FQ4_256) {
+                const int64_t n_blocks = ggml_nelements(base) / QK_FQ4_256;
+                nv_pad_repack_fq4_planar_inplace(base->data, n_blocks, stream);
+            } else {
+                const int64_t n_super = ggml_nelements(base) / (4 * ggml_blck_size(base->type));
+                nv_pad_repack_super4_inplace(base->data, base->type, n_super, stream);
+                // One-time sync per weight tensor prevents cross-stream races on first use.
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
             ctx->inplace_padded.insert(base->data);
         }
     }
@@ -2624,7 +2640,7 @@ bool ggml_cuda_mul_mat_cublas_glu(
     const ggml_tensor * src1   = up->src[1];
     const ggml_tensor * gate_w = gate->src[0];
     auto is_excluded_type = [](ggml_type t) {
-        return t == GGML_TYPE_F8_E4M3 || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_MXFP4;
+        return t == GGML_TYPE_F8_E4M3 || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_MXFP4 || t == GGML_TYPE_FQ4_256;
     };
     if (src0->type != gate_w->type || is_excluded_type(src0->type)) {
         return false;
@@ -2699,6 +2715,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (nv_opt_fp4() && nv_is_130(cc) && (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_MXFP4)) {
         if (ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, scale_fold ? ggml_get_src_scale(dst, 0) : nullptr)) {
             return scale_fold;
+        }
+    }
+    if (nv_opt_fq4() && nv_is_130(cc) && src0->type == GGML_TYPE_FQ4_256) {
+        if (ggml_cuda_mul_mat_fq4(ctx, src0, src1, dst)) {
+            return false;
         }
     }
     if (nv_opt_q() && nv_is_130(cc) && ggml_cuda_is_q_hfma2_type(src0->type)) {
@@ -5008,6 +5029,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_MXFP4:
                     case GGML_TYPE_NVFP4:
+                    case GGML_TYPE_FQ4_256:
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
@@ -5067,6 +5089,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         // 32-value sub-blocks, the row size does not guarantee
                         // the QK_K super-blocks the get_rows kernel iterates on
                         return op->src[0]->ne[0] % QK_K == 0;
+                    case GGML_TYPE_FQ4_256:
+                        return op->src[0]->ne[0] % QK_FQ4_256 == 0;
                     default:
                         return false;
                 }

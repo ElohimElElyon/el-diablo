@@ -356,6 +356,64 @@ void nv_pad_unrepack_super4_inplace(void * data, ggml_type type, int64_t n_super
     CUDA_CHECK(cudaGetLastError());
 }
 
+// In-place tensor-planar repack for FQ4_256:
+//   AoS:    n_blocks * block_fq4_256 { half d, half o, uint8_t qs[128] }  (132 B each)
+//   Planar: [qs: n_blocks * 128 B (16B-aligned per block & per row!)] [do: n_blocks * 4 B (half2)]
+// Uses a temporary GPU buffer for one-time load repack (freed immediately -> 0% persistent VRAM).
+static __global__ void k_repack_fq4_to_planar(const block_fq4_256 * __restrict__ src, uint8_t * __restrict__ dst_qs, uint32_t * __restrict__ dst_do, int64_t n_blocks) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane  = threadIdx.x; // 0..31 (each copies 4 B -> 128 B/warp)
+    if (b >= n_blocks) return;
+    const block_fq4_256 * sb = src + b;
+    if (lane == 0) {
+        dst_do[b] = *reinterpret_cast<const uint32_t *>(sb);
+    }
+    reinterpret_cast<uint32_t *>(dst_qs + b * 128)[lane] = reinterpret_cast<const uint32_t *>(sb->qs)[lane];
+}
+
+static __global__ void k_unrepack_fq4_from_planar(const uint8_t * __restrict__ src_qs, const uint32_t * __restrict__ src_do, block_fq4_256 * __restrict__ dst, int64_t n_blocks) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    const int lane  = threadIdx.x;
+    if (b >= n_blocks) return;
+    block_fq4_256 * db = dst + b;
+    if (lane == 0) {
+        *reinterpret_cast<uint32_t *>(db) = src_do[b];
+    }
+    reinterpret_cast<uint32_t *>(db->qs)[lane] = reinterpret_cast<const uint32_t *>(src_qs + b * 128)[lane];
+}
+
+void nv_pad_repack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream) {
+    if (n_blocks <= 0 || data == nullptr) return;
+    const size_t total_bytes = (size_t) n_blocks * sizeof(block_fq4_256);
+    void * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc(&tmp, total_bytes));
+    uint8_t  * dst_qs = static_cast<uint8_t *>(tmp);
+    uint32_t * dst_do = reinterpret_cast<uint32_t *>(dst_qs + (size_t) n_blocks * 128);
+    constexpr int WARPS = 4;
+    const dim3 block(32, WARPS);
+    const dim3 grid(static_cast<unsigned int>((n_blocks + WARPS - 1) / WARPS));
+    k_repack_fq4_to_planar<<<grid, block, 0, stream>>>(static_cast<const block_fq4_256 *>(data), dst_qs, dst_do, n_blocks);
+    CUDA_CHECK(cudaMemcpyAsync(data, tmp, total_bytes, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
+void nv_pad_unrepack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream) {
+    if (n_blocks <= 0 || data == nullptr) return;
+    const size_t total_bytes = (size_t) n_blocks * sizeof(block_fq4_256);
+    void * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc(&tmp, total_bytes));
+    const uint8_t  * src_qs = static_cast<const uint8_t *>(data);
+    const uint32_t * src_do = reinterpret_cast<const uint32_t *>(src_qs + (size_t) n_blocks * 128);
+    constexpr int WARPS = 4;
+    const dim3 block(32, WARPS);
+    const dim3 grid(static_cast<unsigned int>((n_blocks + WARPS - 1) / WARPS));
+    k_unrepack_fq4_from_planar<<<grid, block, 0, stream>>>(src_qs, src_do, static_cast<block_fq4_256 *>(tmp), n_blocks);
+    CUDA_CHECK(cudaMemcpyAsync(data, tmp, total_bytes, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
 #else
 
 void nv_pad_repack_super4_inplace(void * data, ggml_type type, int64_t n_super, cudaStream_t stream) {
@@ -364,6 +422,14 @@ void nv_pad_repack_super4_inplace(void * data, ggml_type type, int64_t n_super, 
 
 void nv_pad_unrepack_super4_inplace(void * data, ggml_type type, int64_t n_super, cudaStream_t stream) {
     GGML_UNUSED_VARS(data, type, n_super, stream);
+}
+
+void nv_pad_repack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream) {
+    GGML_UNUSED_VARS(data, n_blocks, stream);
+}
+
+void nv_pad_unrepack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStream_t stream) {
+    GGML_UNUSED_VARS(data, n_blocks, stream);
 }
 
 #endif

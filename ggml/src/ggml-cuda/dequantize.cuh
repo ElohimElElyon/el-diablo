@@ -450,3 +450,18 @@ static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const i
         y[j+16] = ggml_cuda_cast<dst_t>(d * kvalues_mxfp4[q4[j] >>  4]*0.5f);
     }
 }
+
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_fq4_256(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
+    const block_fq4_256 & xb = ((const block_fq4_256 *) vx)[ibs];
+    const float d = __half2float(xb.d);
+    const float o = __half2float(xb.o);
+    const int b0 = tid * 4;
+    dst_t * y = yy + tid * 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t q = xb.qs[b0 + j];
+        y[2 * j + 0] = ggml_cuda_cast<dst_t>(((float) (q & 0x0F) + o) * d);
+        y[2 * j + 1] = ggml_cuda_cast<dst_t>(((float) (q >> 4)   + o) * d);
+    }
+}

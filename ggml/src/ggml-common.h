@@ -226,6 +226,14 @@ typedef struct {
 } block_nvfp4;
 static_assert(sizeof(block_nvfp4) == sizeof(uint8_t)*(QK_NVFP4/QK_NVFP4_SUB) + QK_NVFP4/2, "wrong nvfp4 block size/padding");
 
+#define QK_FQ4_256 256
+typedef struct {
+    ggml_half d;               // scale
+    ggml_half o;               // fractional zero-point offset: w = (q + o) * d
+    uint8_t qs[QK_FQ4_256/2];  // packed uint4 (low nibble = even col, high nibble = odd col)
+} block_fq4_256;
+static_assert(sizeof(block_fq4_256) == 2*sizeof(ggml_half) + QK_FQ4_256/2, "wrong fq4_256 block size/padding");
+
 #define QK5_0 32
 typedef struct {
     ggml_half d;           // delta

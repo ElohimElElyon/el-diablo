@@ -67,6 +67,10 @@ void quantize_row_f8_e4m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     quantize_row_f8_e4m3_ref(x, y, k);
 }
 
+void quantize_row_fq4_256(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_fq4_256_ref(x, y, k);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -399,6 +403,37 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
         sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
     }
     *s = sumf;
+}
+
+void ggml_vec_dot_fq4_256_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_FQ4_256 == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_fq4_256 * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+    const int nb = n / QK_FQ4_256;
+
+    double sumf = 0.0;
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float o = GGML_FP16_TO_FP32(x[i].o);
+        const float * yb = y + i * QK_FQ4_256;
+        float dot_q = 0.0f;
+        float sum_y = 0.0f;
+        for (int j = 0; j < QK_FQ4_256 / 2; ++j) {
+            const uint8_t v = x[i].qs[j];
+            const float y0 = yb[2 * j + 0];
+            const float y1 = yb[2 * j + 1];
+            dot_q += (float) (v & 0x0F) * y0 + (float) (v >> 4) * y1;
+            sum_y += y0 + y1;
+        }
+        sumf += (double) d * ((double) dot_q + (double) o * (double) sum_y);
+    }
+    *s = (float) sumf;
 }
 
 void ggml_vec_dot_q5_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {

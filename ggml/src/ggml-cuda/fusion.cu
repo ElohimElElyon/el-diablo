@@ -4,6 +4,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "nv130-fp4.cuh"
+#include "nv130-fq4.cuh"
 #include "nv130-fp8.cuh"
 #include "nv130-norm-fp4.cuh"
 #include "nv130-q-hfma2.cuh"
@@ -3246,6 +3247,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
 
+            if (nv_opt_fq4() && nv_is_130(cc_fp4) &&
+                    src0->type == GGML_TYPE_FQ4_256 && !ids &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+                const ggml_glu_op glu_op = ggml_get_glu_op(glu);
+                const float glu_limit    = ggml_get_op_params_f32(glu, 3);
+                if (ggml_cuda_mul_mat_fq4(*cuda_ctx, src0, src1, glu, gate->src[0], glu_op, glu_limit)) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
+
             if (nv_opt_q() && nv_is_130(cc_fp4) &&
                     ggml_cuda_is_q_hfma2_type(src0->type) &&
                     ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
@@ -3648,7 +3661,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
             const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
             const bool fp4_nv130 = nv_is_130(cc) &&
-                (up->src[0]->type == GGML_TYPE_NVFP4 || up->src[0]->type == GGML_TYPE_MXFP4);
+                (up->src[0]->type == GGML_TYPE_NVFP4 || up->src[0]->type == GGML_TYPE_MXFP4 ||
+                 up->src[0]->type == GGML_TYPE_FQ4_256);
             const bool q_hfma2_nv130 = nv_is_130(cc) &&
                 ggml_cuda_is_q_hfma2_type(up->src[0]->type);
             if (ok && (fp4_nv130 || q_hfma2_nv130 || ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device))) {

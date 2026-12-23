@@ -419,6 +419,40 @@ void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, ggml_fp8_e4m3_t * G
     }
 }
 
+void quantize_row_fq4_256_ref(const float * GGML_RESTRICT x, block_fq4_256 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_FQ4_256;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float * xb = x + i * qk;
+        float vmin = xb[0];
+        float vmax = xb[0];
+        for (int j = 1; j < qk; ++j) {
+            if (xb[j] < vmin) vmin = xb[j];
+            if (xb[j] > vmax) vmax = xb[j];
+        }
+        const float d = (vmax - vmin) / 15.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const float o = d > 0.0f ? vmin * id : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].o = GGML_FP32_TO_FP16(o);
+
+        const float d16 = GGML_FP16_TO_FP32(y[i].d);
+        const float o16 = GGML_FP16_TO_FP32(y[i].o);
+        const float id16 = d16 > 0.0f ? 1.0f / d16 : 0.0f;
+
+        for (int j = 0; j < qk / 2; ++j) {
+            int q0 = (int) roundf(xb[2 * j + 0] * id16 - o16);
+            int q1 = (int) roundf(xb[2 * j + 1] * id16 - o16);
+            q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+            q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+            y[i].qs[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
 void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -617,6 +651,23 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
 void dequantize_row_f8_e4m3(const ggml_fp8_e4m3_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     for (int64_t i = 0; i < k; ++i) {
         y[i] = ggml_f8_e4m3_to_fp32(x[i].bits);
+    }
+}
+
+void dequantize_row_fq4_256(const block_fq4_256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_FQ4_256;
+    assert(k % qk == 0);
+    const int64_t nb = k / qk;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float o = GGML_FP16_TO_FP32(x[i].o);
+        float * yb = y + i * qk;
+        for (int j = 0; j < qk / 2; ++j) {
+            const uint8_t v = x[i].qs[j];
+            yb[2 * j + 0] = ((float) (v & 0x0F) + o) * d;
+            yb[2 * j + 1] = ((float) (v >> 4)   + o) * d;
+        }
     }
 }
 
@@ -2325,6 +2376,12 @@ size_t quantize_f8_e4m3(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
     GGML_UNUSED(quant_weights);
     quantize_row_f8_e4m3_ref(src, dst, (int64_t)nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_F8_E4M3, n_per_row);
+}
+
+size_t quantize_fq4_256(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_fq4_256_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_FQ4_256, n_per_row);
 }
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
@@ -5671,6 +5728,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                         return false;
                     }
                 }
+            } break;
+        case GGML_TYPE_FQ4_256:
+            {
+                VALIDATE_ROW_DATA_DM_F16_IMPL(block_fq4_256, data, nb, d, o);
             } break;
         case GGML_TYPE_Q2_K:
             {
