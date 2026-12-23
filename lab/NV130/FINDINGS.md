@@ -1151,13 +1151,27 @@
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 0, r=2`): **`pp2048 @ d65536` `1553.04 -> 1596.27 t/s (+2.78%, +43.2 t/s; cumulative from 114: 1464.24 -> 1596.27 t/s, +9.02%, +132.0 t/s)`**.
   - **Dead-end checked & reverted**: `4 CTA/SM` `k_shared[64][57] + k_reg[2][8]` (`t20`/`t21_d65k_new.sqlite`) was flat even with `__ldg` (`1263.17 -> 1263.76 ms` at `REG:64`).
 
+- **Dead-End: CUDA Graphs on `NV130` Decode (`2026-12-23`, `2x P100`, REVERTED)**:
+  - Regressed `-sm tensor` decode `45.22 -> 44.81 t/s` and `-sm layer` decode `28.76 -> 28.61 t/s`; reverted.
 
+- **Task 16: Compact Inline `kq_mask` (`122_065842d`, code `065842daf`, `2026-12-23`, KEPT, auto >=256 MiB)**:
+  - **Changes (`14 files, +723/-85`)**: Replaced dense `F16 [n_kv, n_tps, 1, n_stream]` attention mask with compact `I32` `cmask` metadata (`8 B/cell` 1D, `16 B/cell` 2D) evaluated inline inside `nv130-fattn-gemm.cu`, `fattn-vec.cuh`, and `fattn-tile.cuh` with `preload_q()` + vectorized `int2` `__ldg` loads. Auto-enabled when worst-case dense F16 mask >= `256 MiB` (`NV_OPT_FA_NOMASK=1` forces on, `=0` forces off).
+  - **Verification (`2x P100 -sm tensor`)**:
+    - `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT`: **`4496/4496 PASS`**.
+    - `cuobjdump`: `nv130-fattn-gemm.cu.o` `7/7` and `flash_attn_ext_vec_hfma2` **`STACK:0 LOCAL:0`**.
+    - `27B-QAD` auto threshold verified: `c=32768 ub=2048` (`128 MiB`) stays dense; `c=65536 ub=2048` (`256 MiB`) enables `cmask` (`Meta() compute 4297.05 -> 4042.09 MiB`, `CUDA_Host 336.10 -> 81.14 MiB`, **`-254.96 MiB`**).
+    - `Muse-1.5` `1M` ctx unlocked (`-ub 2048`): `nvfp4` fits (`Meta() 3373.96 MiB`, `CUDA_Host 112.19 MiB`, `39.26 t/s`, also with `DFlash`), `q8_0` fits (`34.59 t/s`), `f16 -ub 1024` fits (`41.52 t/s`). Saves `1037.92 MiB` at `262k`.
+    - Greedy `--temp 0` A/B (`NOMASK=0` vs `1`): exact match on `27B-QAD` (`65k`) and `Muse-1.5` (`262k`).
+    - `27B-QAD` ABBA throughput (forced `NOMASK=1` vs `0` with `int2`): `pp512@0 -0.08%`, `pp2048@0 -0.65%`, `tg64@0 -0.78%`, `pp512@16k -0.93%`, `pp2048@16k -1.79%`, `tg64@16k -1.84%` (hence auto >= `256 MiB` default).
 
+- **Task 17: FP8 GEMV `ksplit<4,4>` & `mr8` (`123_ba2bc35`, code `ba2bc35ed`, `2026-12-23`, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/mmvf.cu`, `+203/-0`)**: Added `mul_mat_vec_f_fp8_ksplit_sm60<4,4,has_scale>` (`REG:56 STACK:0 SHARED:64`) for `128 <= nrows <= 1024` (fixes severe occupancy starvation: `M=512` went `64 -> 128` CTAs x 4 warps) and `mul_mat_vec_f_fp8_mr_sm60<8,2,has_scale>` (`REG:77..78 STACK:0`) for `nrows >= 4096` (halves `y` load/cvt overhead).
+  - **Verification (`2x P100 -sm tensor`, `27B-QAD`)**:
+    - `test-backend-ops -b CUDA0 -o MUL_MAT`: **`2883/2883 PASS`**. Greedy `--temp 0` A/B exact match (`122_065842d` vs `123_ba2bc35`).
+    - `nsys` `27B-QAD tg64` (`dev0`): `mul_mat_vec_f` **`195.93 -> 184.53 ms (-11.40 ms, -5.8%)`** across `g=640 (37.84 -> 35.40 us)`, `g=768 (58.85 -> 56.55 us)`, `g=64 (11.25 -> 9.50 us)`. Total both GPUs **`392.44 -> 369.24 ms (-23.20 ms)`**.
+    - Interleaved `tg128` (`r=3`, paired with thermal drift): `44.934 -> 44.966`, `44.829 -> 44.875`, `44.700 -> 44.725` (**mean `+0.034 t/s`, `+0.08%`**; consistent win in all 3 pairs).
 
-
-
-
-
-
-
+- **Eval: `--no-warmup` on `llama-server` (`2026-12-23`, `2x P100`, `27B-QAD -c 16384 -np 1 MTP`, NOT ENABLED in `scratch/serve.py`)**:
+  - `with_warmup`: startup `5.15 s`, first req `908.1 ms` (`pp 348.2 ms`, `tg 55.58 t/s`).
+  - `--no-warmup`: startup `4.20 s` (`-0.95 s`), first req `1657.7 ms` (`pp 1117.4 ms`, `+769.2 ms`, `tg 57.64 t/s`). Total time-to-first-completion: `6.06 s -> 5.86 s` (only `-0.20 s`, shifts compile/JIT latency onto user's first request). Kept default warmup on in `scratch/serve.py`, updated `BIN_DIR` to `bins/123_ba2bc35`.
 
