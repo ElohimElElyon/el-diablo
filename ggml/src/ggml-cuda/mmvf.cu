@@ -773,6 +773,175 @@ static __global__ void __launch_bounds__(64, 1) mul_mat_vec_f_mr4_sm60(
 #endif
 }
 
+template <int MR, int KSPLIT, bool has_scale>
+static __global__ void __launch_bounds__(32 * KSPLIT, 2) mul_mat_vec_f_fp8_ksplit_sm60(
+        const ggml_fp8_e4m3_t * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
+        const int ncols, const int nrows, const int stride_row,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+#if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int row0 = blockIdx.x * MR;
+    if (row0 >= nrows) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int w   = threadIdx.y;
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y    = sample_dst;
+
+    const ggml_fp8_e4m3_t * x = x_ptr + int64_t(sample_x)*stride_sample_x + int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row;
+    const float           * y = y_ptr + int64_t(sample_y)*stride_sample_y + int64_t(channel_y)*stride_channel_y;
+    float                 * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    const int ncols16 = ncols >> 4;
+    const float4 * y4 = (const float4 *) y;
+    half2 sumh2[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        sumh2[r] = make_half2(0.0f, 0.0f);
+    }
+    for (int col16 = w * 32 + tid; col16 < ncols16; col16 += KSPLIT * 32) {
+        const float4 f0 = __ldg(&y4[col16 * 4 + 0]);
+        const float4 f1 = __ldg(&y4[col16 * 4 + 1]);
+        const float4 f2 = __ldg(&y4[col16 * 4 + 2]);
+        const float4 f3 = __ldg(&y4[col16 * 4 + 3]);
+        const half2 hy0 = __float22half2_rn(make_float2(f0.x, f0.z));
+        const half2 hy1 = __float22half2_rn(make_float2(f0.y, f0.w));
+        const half2 hy2 = __float22half2_rn(make_float2(f1.x, f1.z));
+        const half2 hy3 = __float22half2_rn(make_float2(f1.y, f1.w));
+        const half2 hy4 = __float22half2_rn(make_float2(f2.x, f2.z));
+        const half2 hy5 = __float22half2_rn(make_float2(f2.y, f2.w));
+        const half2 hy6 = __float22half2_rn(make_float2(f3.x, f3.z));
+        const half2 hy7 = __float22half2_rn(make_float2(f3.y, f3.w));
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col16 << 4)));
+            half2 hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7;
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.x, hx0, hx1);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.y, hx2, hx3);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.z, hx4, hx5);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.w, hx6, hx7);
+            sumh2[r] = __hfma2(hx0, hy0, sumh2[r]);
+            sumh2[r] = __hfma2(hx1, hy1, sumh2[r]);
+            sumh2[r] = __hfma2(hx2, hy2, sumh2[r]);
+            sumh2[r] = __hfma2(hx3, hy3, sumh2[r]);
+            sumh2[r] = __hfma2(hx4, hy4, sumh2[r]);
+            sumh2[r] = __hfma2(hx5, hy5, sumh2[r]);
+            sumh2[r] = __hfma2(hx6, hy6, sumh2[r]);
+            sumh2[r] = __hfma2(hx7, hy7, sumh2[r]);
+        }
+    }
+    __shared__ float sm[MR][KSPLIT];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        const float v = warp_reduce_sum<32>(no_fp8_reduce_h2_raw(sumh2[r]));
+        if (tid == 0) {
+            sm[r][w] = v;
+        }
+    }
+    __syncthreads();
+    if (w == 0 && tid < MR) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KSPLIT; ++k) {
+            acc += sm[tid][k];
+        }
+        if constexpr (has_scale) {
+            acc *= __ldg(static_cast<const float *>(fusion.x_scale));
+        }
+        dst[row0 + tid] = acc;
+    }
+#else
+    GGML_UNUSED_VARS(x_ptr, y_ptr, fusion, dst_ptr, ncols, nrows, stride_row,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+#endif
+}
+
+template <int MR, int NWARPS, bool has_scale>
+static __global__ void __launch_bounds__(32 * NWARPS, 1) mul_mat_vec_f_fp8_mr_sm60(
+        const ggml_fp8_e4m3_t * __restrict__ x_ptr, const float * __restrict__ y_ptr,
+        const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
+        const int ncols, const int nrows, const int stride_row,
+        const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+#if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int row0 = (blockIdx.x * NWARPS + threadIdx.y) * MR;
+    if (row0 >= nrows) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y    = sample_dst;
+
+    const ggml_fp8_e4m3_t * x = x_ptr + int64_t(sample_x)*stride_sample_x + int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row;
+    const float           * y = y_ptr + int64_t(sample_y)*stride_sample_y + int64_t(channel_y)*stride_channel_y;
+    float                 * dst = dst_ptr + int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    const int ncols16 = ncols >> 4;
+    const float4 * y4 = (const float4 *) y;
+    half2 sumh2[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        sumh2[r] = make_half2(0.0f, 0.0f);
+    }
+    for (int col16 = tid; col16 < ncols16; col16 += 32) {
+        const float4 f0 = __ldg(&y4[col16 * 4 + 0]);
+        const float4 f1 = __ldg(&y4[col16 * 4 + 1]);
+        const float4 f2 = __ldg(&y4[col16 * 4 + 2]);
+        const float4 f3 = __ldg(&y4[col16 * 4 + 3]);
+        const half2 hy0 = __float22half2_rn(make_float2(f0.x, f0.z));
+        const half2 hy1 = __float22half2_rn(make_float2(f0.y, f0.w));
+        const half2 hy2 = __float22half2_rn(make_float2(f1.x, f1.z));
+        const half2 hy3 = __float22half2_rn(make_float2(f1.y, f1.w));
+        const half2 hy4 = __float22half2_rn(make_float2(f2.x, f2.z));
+        const half2 hy5 = __float22half2_rn(make_float2(f2.y, f2.w));
+        const half2 hy6 = __float22half2_rn(make_float2(f3.x, f3.z));
+        const half2 hy7 = __float22half2_rn(make_float2(f3.y, f3.w));
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            const uint4 uw = __ldg(reinterpret_cast<const uint4 *>(x + int64_t(r) * stride_row + (col16 << 4)));
+            half2 hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7;
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.x, hx0, hx1);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.y, hx2, hx3);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.z, hx4, hx5);
+            no_fp8_e4m3x4_to_half2x2_eo_raw_finite(uw.w, hx6, hx7);
+            sumh2[r] = __hfma2(hx0, hy0, sumh2[r]);
+            sumh2[r] = __hfma2(hx1, hy1, sumh2[r]);
+            sumh2[r] = __hfma2(hx2, hy2, sumh2[r]);
+            sumh2[r] = __hfma2(hx3, hy3, sumh2[r]);
+            sumh2[r] = __hfma2(hx4, hy4, sumh2[r]);
+            sumh2[r] = __hfma2(hx5, hy5, sumh2[r]);
+            sumh2[r] = __hfma2(hx6, hy6, sumh2[r]);
+            sumh2[r] = __hfma2(hx7, hy7, sumh2[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        float val = warp_reduce_sum<32>(no_fp8_reduce_h2_raw(sumh2[r]));
+        if (tid == 0) {
+            if constexpr (has_scale) {
+                val *= __ldg(static_cast<const float *>(fusion.x_scale));
+            }
+            dst[row0 + r] = val;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x_ptr, y_ptr, fusion, dst_ptr, ncols, nrows, stride_row,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+#endif
+}
+
 template <int ncols_dst>
 static __global__ void __launch_bounds__(128, 4) mul_mat_vec_f_row_nc_sm60(
         const half * __restrict__ x_ptr, const float * __restrict__ y_ptr,
@@ -1153,6 +1322,40 @@ void launch_mul_mat_vec_f_cuda(
                 }
             }
             if (nrows >= 128 && (nrows % 4 == 0)) {
+                if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
+                    if (!mr4_gate_or_bias && nrows <= 1024) {
+                        const dim3 grid_k4((unsigned int) (nrows / 4), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+                        const dim3 block_k4(32, 4, 1);
+                        if (mr4_scale_only) {
+                            mul_mat_vec_f_fp8_ksplit_sm60<4, 4, true><<<grid_k4, block_k4, 0, stream>>>(
+                                x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                        } else {
+                            mul_mat_vec_f_fp8_ksplit_sm60<4, 4, false><<<grid_k4, block_k4, 0, stream>>>(
+                                x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                        }
+                        return;
+                    }
+                    if (!mr4_gate_or_bias && nrows >= 4096 && (nrows % 8 == 0)) {
+                        const dim3 grid_mr8((unsigned int) ((nrows + 15) / 16), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
+                        const dim3 block_mr8(32, 2, 1);
+                        if (mr4_scale_only) {
+                            mul_mat_vec_f_fp8_mr_sm60<8, 2, true><<<grid_mr8, block_mr8, 0, stream>>>(
+                                x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                        } else {
+                            mul_mat_vec_f_fp8_mr_sm60<8, 2, false><<<grid_mr8, block_mr8, 0, stream>>>(
+                                x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
+                                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                        }
+                        return;
+                    }
+                }
                 const dim3 grid_mr4((unsigned int) ((nrows + 7) / 8), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
                 const dim3 block_mr4(32, 2, 1);
                 if (mr4_gate_or_bias) {
