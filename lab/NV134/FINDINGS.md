@@ -47,3 +47,11 @@
   - Enabled FP32-unpack `flash_attn_ext_vec_hfma2` for `nvfp4` KV (`7/7` PASS, `0 HMUL2`, `STACK:0`, `Qwen3.5-0.8B d4096 +23.5%`), raised `fattn-vec` `Q->ne[1]` cap to `8` + `q8_kv`/`f8_kv` GQA head-sharing (`Qwen4-Q5 MTP4 +4.3%`), and fixed `q8_0_hc_up_pre_q8_1` `LO_ROW_BLOCKS = HAS_LO_Q8 ? 16 : 8` stride (`60_*`, `100%` char-exact `1158/1158`, `STACK:0`).
   - Clean `P104-100` `Qwen4-35B-A3B UD-Q5_K_XL` (`-ot exps=CPU --moe-cache-mib 1900 --moe-cache-cpu-share 1.00`, `q8_0` KV, `--temp 0 --backend-sampling -n 256`, `CODE/PROSE`): `n=0 32.6/31.6 (32.1)`, `n=1 39.9/36.6 (38.3)`, **`n=2 43.2/36.5 (39.9 t/s)`**, `n=3 39.4/31.9 (35.7)`, `n=4 38.3/30.1 (34.2)`, `n=5 35.6/27.2 (31.4)` -> **optimal `MTP n=2`**.
   - **`61_a1c9d60` MTP dual-sched (`sched_no_out`)**: lifted `P104 Qwen4-Q5 MTP n=2` (`CODE`) `40.35 -> 42.25 t/s (+4.71%)`; with `--moe-cache-cpu-share 1.00` misses after warmup run on CPU (`28756/29357`), so async DMA overlap for cache-miss uploads is unnecessary.
+
+## Dead-End: `BC4_UNORM`, Byte LUT & `SiLU` TMU LUT (`2026-12-23`, `GPU 2` `P104-100`, `sm_61`, `15 SMs`, `L2=2.0 MiB`)
+
+- From `scratch/tmu_int4/bench_ideas.cu` (`STACK:0`, `32 MiB` = 67.1M 4-bit weights):
+  - **`SiLU` 1024-entry TMU 1D linear LUT (`[-8, 8]`)**: **`0.005 ms` (`770.8 Gelem/s`, max err `0.007836`)** vs SFU `t / (1 + __expf(-t))` **`0.003 ms` (`1312.8 Gelem/s`)** - `NV134` FP32/SFU is full-rate; only FP16 is 1:64.
+  - **`BC4_UNORM` (`32.00 MiB`, `4.00 bpw`)**: `0.690 ms` (`48.6 GB/s`, `97.2 Gelem/s`) scalar, **`0.370 ms` (`90.7 GB/s`, `181.4 Gelem/s`)** 4x unroll - beats `LDG u128 + PRMT + HFMA2` (`1.222..2.443 ms`, `27.5..54.9 Gelem/s`) only because `BC4` accumulates in FP32 while `HFMA2`/`HADD2` hit the 1:64 FP16 wall (raw GDDR5X `LDG u128` XOR ceiling: `0.114 ms`, `293.9 GB/s`).
+  - **Cache-resident unpack**: `PRMT`+`HADD2` `27.2 Gelem/s`, `PRMT` bias-folded `53.8 Gelem/s`, `TMU tex1Dfetch 256x float2` LUT `54.0 Gelem/s`, SMEM `256x half2` LUT `44.9 Gelem/s`.
+  - **Takeaway**: skip TMU/3D offload; on `NV134` use pure FP32 / `dp4a` with `LDG u128`.

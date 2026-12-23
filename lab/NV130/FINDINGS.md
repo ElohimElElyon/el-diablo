@@ -1151,6 +1151,18 @@
     - `Qwen4 UD-Q4_K_XL` `llama-bench` ABBA (`-b 2048 -ub 2048, -d 65536 -p 2048 -n 0, r=2`): **`pp2048 @ d65536` `1553.04 -> 1596.27 t/s (+2.78%, +43.2 t/s; cumulative from 114: 1464.24 -> 1596.27 t/s, +9.02%, +132.0 t/s)`**.
   - **Dead-end checked & reverted**: `4 CTA/SM` `k_shared[64][57] + k_reg[2][8]` (`t20`/`t21_d65k_new.sqlite`) was flat even with `__ldg` (`1263.17 -> 1263.76 ms` at `REG:64`).
 
+- **Dead-End: 3D/TMU Offload for INT4 Weights & SiLU LUT (`2026-12-23`, `GPU 1` `P100` `sm_60`, `scratch/tmu_int4/`, `STACK:0`, REJECTED)**:
+  - **Context**: Tested whether non-CUDA 3D hardware (TMU `GL_RGBA4`, `BC4_UNORM`, linear filtering LUT, `tex1Dfetch`/SMEM byte LUT) can offload INT4->FP16 unpack or activations vs CUDA `LDG + PRMT -> HFMA2` (also checked `Muse-Glimmer-1.5-30B-INT4` layout: `fractional_q4`, `uint4 [0..15]`, `group_size=256`, `F16` `weight_scale`/`weight_offset`).
+  - **`GL_RGBA4` interop (EGL + GL 4.6, driver `580.196.07`)**: `cuGraphicsGLRegisterImage` works, but driver silently expands `GL_RGBA4` to `RGBA8` (`cudaArrayGetInfo`: `x=8 y=8 z=8 w=8 f=1`, `64.06 MiB` for 67.1M weights = `8.01 bpw`). SASS emits `TEXS` + `F2F.F16.F32` per element.
+    - Cache-resident (`56 SMs, 1328 MHz`): raw TMU `float4` `22.15 INT4/(SM*cyc)` (`1648.1 Gelem/s`), TMU `F2F->HFMA2` `19.39` (`1442.4`), `LDG u32 + PRMT->HFMA2` `14.83` (`1103.6`), hybrid `TMU+LDG` `13.83` (`1028.9`, not additive: shared tex/L1 pipe).
+    - Pure ALU conversion: `F2FP` `2411.4 Gelem/s` (`REG:16`) vs `PRMT` `2213.6 Gelem/s` (`REG:26`).
+    - Hardware bilinear filter (`cudaFilterModeLinear` on `RGBA8`): max abs error `0.00011` on `[0..15]` (`0.000008` on `[0..1]`), unusable for arbitrary weights.
+    - HBM2 stream (67.1M weights): `TMU GL_RGBA4` (`64 MiB`) **`0.152 ms` (`442.6 Gelem/s`, `442.6 GB/s`)** vs `LDG u32 + PRMT` (`32 MiB`) **`0.088 ms` (`765.5 Gelem/s`, `382.7 GB/s`)**; `1.73x` slower due to 2x VRAM bloat.
+  - **`BC4_UNORM` (`CU_AD_FORMAT_BC4_UNORM`, 8192x8192)**: real `4.00 bpw` (`32.00 MiB`), but HBM2 stream **`0.344 ms` (`97.4 GB/s`, `194.8 Gelem/s`)** scalar / `0.369 ms` (`181.8 Gelem/s`) 4x unroll - `5.6x` slower than `LDG u128` due to BC4 decoder/sample ceiling.
+  - **256-entry byte LUT**: `tex1Dfetch<float2>` `230.3 Gelem/s`, SMEM `half2` `672.8 Gelem/s` vs `PRMT` `1095.0 Gelem/s` (`1319.6` bias-folded).
+  - **`SiLU` 1024-entry 1D linear texture LUT (`[-8, 8]`)**: `0.005 ms` (`815.2 Gelem/s`, max err `0.007836`) vs SFU `t / (1 + __expf(-t))` `0.003 ms` (`1184.3 Gelem/s`).
+  - **Real INT4 winner (`32 MiB` HBM2 stream, `Muse-Glimmer` layout)**: `LDG u128` (128-bit load = 32 weights) + `PRMT` with `-1024` bias folded into `gs=256` `weight_offset` hits **`0.061 ms` (`548.2 GB/s`, `1096.4 Gelem/s`)** - **`96%` of HBM2 ceiling** (`LDG u128` raw XOR: `0.059 ms`, `570.3 GB/s`), making unpack effectively free.
+
 - **Dead-End: CUDA Graphs on `NV130` Decode (`2026-12-23`, `2x P100`, REVERTED)**:
   - Regressed `-sm tensor` decode `45.22 -> 44.81 t/s` and `-sm layer` decode `28.76 -> 28.61 t/s`; reverted.
 
