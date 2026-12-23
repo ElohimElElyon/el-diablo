@@ -1233,4 +1233,17 @@
     - `N=2048`: `HGEMM ALGO3 16.09`, `SGEMM(2x) 15.92`, `DGEMM(4x) 16.26`, `2-str S+D 15.83 TOPS` (`2-str H+D 10.96 TOPS`).
     - Mandatory `K=32` carry-free penalty (`M=9984, N=512, K=256`): `DGEMM single 12.86 TOPS` -> `stridedBatched 8xK=32 9.89 TOPS` (`-23.1%`) -> `looped 8xK=32 7.04 TOPS` (`-45.3%`). At `K=6656, N=2048`, `DGEMM K=32 looped` dropped `16.14 -> 9.42 TOPS` (`-41.6%`).
   - **Takeaway**: `FP64` `4-way u4xu4` beats `HFMA2` only in bare ALU (`23.4-23.6 T` vs `15.4 T`) or without `K=32` flush at `N=512..1024` (`16.19..17.00 T`). For `FQ4_256` with continuous `FP16/FP32` activations and mandatory carry-free flushes, `HFMA2` remains the practical winner.
+  - **Caveat (to retest)**: All custom `DFMA-4w`/`FFMA-2w`/`COMBO` GEMMs above used SMEM-staged `sW`/`sX` (`99-128R = 2 CTA/SM`). A pure register-resident / warp-shuffle ("fat-register", zero-SMEM) `FP64`/`FP32` design has not been tested yet.
+
+- **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:
+    1. Added `top_k_radix_1row_h12_cand_sm60` (`BS=1024, CAP=2048, REG:42, STACK:0, SHARED:32924, LOCAL:0`) for `nrows >= 56 || (nrows >= 32 && ncols <= 65536)`.
+    2. Added 3-kernel multi-CTA path (`top_k_m12_hist_sm60` `REG:25 SHARED:16384`, `top_k_m12_gather_sm60` `REG:32 SHARED:72`, `top_k_m12_fin_sm60` `REG:36 SHARED:4184`, all `STACK:0 LOCAL:0`, `TOPK_M12_MAX_CAND=4096`) for `nrows < 56 && ncols > 17408` (except `nrows >= 32 && ncols <= 65536`).
+    3. Kept `top_k_radix_1row_reg12_sm60<17>` (`REG:64 STACK:0`) for `ncols <= 17408 && nrows <= 56`, and deleted dead `top_k_radix_1row_sm60` (`-195` lines).
+    4. Fixed unaligned odd-`ncols` tail splitting across all `bpr` CTAs and overflow `(ky & b_mask) == b_prefix` filtering in both candidate paths.
+  - **Verification (`250 W`, `2x P100`, `1328 MHz`)**:
+    - `cuobjdump top-k.cu.o`: all 5 `sm60` kernels **`STACK:0 LOCAL:0`**.
+    - `test-backend-ops test -b CUDA0 -o TOP_K`: **`534/534 PASS`** (`NV_OPT_TOPK_1CTA=1` and `0`).
+    - `Qwen4-35B-A3B-UD-Q4_K_XL` `llama-bench` (`d=262144` = `65536` pooled cols, `-b 2048 -ub 1024 -ctk/-ctv nvfp4 -r 2 -p 1024 -n 64`): `NV_OPT_TOPK_1CTA=0` -> `1`: `pp1024` **`1239.46 +/- 13.43 -> 1277.05 +/- 13.69 t/s (+3.03%, +37.59 t/s)`**, `tg64` `71.00 +/- 9.44 -> 70.69 +/- 9.19 t/s (-0.4%)`.
+    - Microbench (`GPU 0`, `k=512`): `16k x 1` `33.0 -> 25.8 us`, `32k..196k x 1` `35.2..46.9 -> 31.0..32.0 us (1.13-1.47x)`, `196k x 16` `189.7 -> 92.4 us (2.05x)`, `64k x 64/256` `304.2/1051.5 -> 138.6/359.1 us (2.19/2.93x)`, `196k x 64/256` `596.8/2209.3 -> 350.2/900.9 us (1.70/2.45x)`.
 
