@@ -4095,7 +4095,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                          (node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE));
                     const bool keep_last_ypack = (cuda_ctx->y_pack_cache_tick != ypack_tick_before) &&
                         ((node->op == GGML_OP_MUL_MAT && last_op == GGML_OP_DSV4_HC_PRE) ||
-                         (node->op == GGML_OP_UNARY && last_op == GGML_OP_MUL));
+                         ((node->op == GGML_OP_UNARY || node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_ADD ||
+                           node->op == GGML_OP_DSV4_HC_POST) && last_op == GGML_OP_MUL));
                     const bool wrote_fp4_pack = (cuda_ctx->fp4_packed_node != fp4_node_before && cuda_ctx->fp4_packed_node != nullptr);
                     for (int k = i; k <= i + nodes_to_skip; ++k) {
                         if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {

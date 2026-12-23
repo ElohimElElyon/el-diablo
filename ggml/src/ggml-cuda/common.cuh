@@ -1594,6 +1594,9 @@ struct ggml_backend_cuda_context {
         Y_PACK_FMT_REGY_KC512   = 4,
         Y_PACK_FMT_FP4_REGY_256 = 5,
         Y_PACK_FMT_FP4_REGY_512 = 6,
+        Y_PACK_FMT_FQ4_EO       = 7,
+        Y_PACK_FMT_FQ4_REGY_SUB = 8,
+        Y_PACK_FMT_FQ4_REGY     = 9,
     };
     struct y_pack_cache_slot {
         const void * src_data   = nullptr;

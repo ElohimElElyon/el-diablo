@@ -1233,7 +1233,28 @@
     - `N=2048`: `HGEMM ALGO3 16.09`, `SGEMM(2x) 15.92`, `DGEMM(4x) 16.26`, `2-str S+D 15.83 TOPS` (`2-str H+D 10.96 TOPS`).
     - Mandatory `K=32` carry-free penalty (`M=9984, N=512, K=256`): `DGEMM single 12.86 TOPS` -> `stridedBatched 8xK=32 9.89 TOPS` (`-23.1%`) -> `looped 8xK=32 7.04 TOPS` (`-45.3%`). At `K=6656, N=2048`, `DGEMM K=32 looped` dropped `16.14 -> 9.42 TOPS` (`-41.6%`).
   - **Takeaway**: `FP64` `4-way u4xu4` beats `HFMA2` only in bare ALU (`23.4-23.6 T` vs `15.4 T`) or without `K=32` flush at `N=512..1024` (`16.19..17.00 T`). For `FQ4_256` with continuous `FP16/FP32` activations and mandatory carry-free flushes, `HFMA2` remains the practical winner.
-  - **Caveat (to retest)**: All custom `DFMA-4w`/`FFMA-2w`/`COMBO` GEMMs above used SMEM-staged `sW`/`sX` (`99-128R = 2 CTA/SM`). A pure register-resident / warp-shuffle ("fat-register", zero-SMEM) `FP64`/`FP32` design has not been tested yet.
+  - **Caveat (Resolved 2026-12-23 - FAT-REGISTER / WARP-SPECIALIZED FP64 CLOSED AS DEAD-END)**:
+    - Benchmarked zero-SMEM fat-register `DFMA-4w`/`FFMA-2w`/`COMBO` (`M=10240, K=6656, 250 W`): `DFMA-4w` hit `2.69..6.44 TOPS` across `N=32..2048`, `FFMA-2w` `5.18..7.50 TOPS`, `COMBO` `3.71..5.65 TOPS`.
+    - Benchmarked senior-model 1 CTA/SM warp-specialized 4H+4D (`ws_hd_320x64`, `(warp_id>>1)&1`, `48 KB` SMEM, `250 W, M=9920, K=6656`): hit `6.79..9.88 TOPS` (and `ws_hd_split_load` hit `9.90 TOPS` at `N=2048` max), failing the `>= 17.5 TOPS` threshold vs `cuBLAS HGEMM` (`16.09 TOPS`). Flush / LDS / memory bandwidth constraints dominate; FP64 custom compute closed permanently. Zero production code added.
+
+- **Task 21: `NV130` `FQ4_256` Fused Activation Pack + Small-N Tuning (`127_...`, 2026-12-23, KEPT)**:
+  - **Changes (`4 files`: `common.cuh`, `ggml-cuda.cu`, `nv130-fq4.cu`, `nv130-norm-fp4.cu`)**:
+    1. Extended `y_pack_cache` to support `Y_PACK_FMT_FQ4_EO` across `N=1..8` (and `Y_PACK_FMT_FQ4_REGY_SUB`, `FQ4_REGY`).
+    2. Added `rms_norm_mul_fq4_pack_f32<1024/256>` and `act_fq4_pack_f32<MODE>` in `nv130-norm-fp4.cu` for fused activation packing into `y_pack_cache`.
+    3. Tuned `nv130-fq4.cu`: `N=2` dispatch (`mwpr<2,4,1>` for `M<=512`, `pair_db<2,4,4,false,6>` for `M<=4096`), `N=4` `!has_gate` dispatch (`pair_db<4,4,4,false,3>` for `M<=4096`), raised `chunk_budget` to `160 MiB` for `pp256` single-chunk ALGO2 execution.
+  - **Verification (`250 W`, `2x P100`, `1328 MHz`)**:
+    - `cuobjdump`: all touched `.cu.o` (`nv130-fq4.cu.o`, `nv130-norm-fp4.cu.o`, `ggml-cuda.cu.o`) **`STACK:0 LOCAL:0`**.
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`, `RMS_NORM 121/121 PASS`.
+    - `llama-bench` (`13.38 GiB` `FQ4_256` vs `15.22 GiB` `NVFP4` at `250 W`):
+      - `pp1`: **`47.02`** vs `42.48` (`+10.7%`)
+      - `pp2`: **`86.89`** vs `83.76` (`+3.7%`, was `-8.5%` deficit!)
+      - `pp4`: `130.91` vs `135.23` (`-3.2%`, was `-10.1%` deficit!)
+      - `pp8`: **`164.43`** vs `158.80` (`+3.5%`)
+      - `pp16..128`: **`+10%..+59%`** win for INT4
+      - `pp256`: **`425.79`** vs `404.55` (`+5.2%`, was `-1.2%` deficit!)
+      - `tg128`: **`49.07`** vs `41.79` (`+17.4%`)
+    - `DFlash2` (`llama-cli -n 128 --temp 0`): `FQ4_256 + dflash-FQ4_256` **`65.4..71.5 t/s`** vs `UD-Q4_K_XL + dflash-Q4_K_M` **`47.7 t/s`**.
+
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
   - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:
