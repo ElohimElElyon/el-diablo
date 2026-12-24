@@ -6067,7 +6067,7 @@ static __global__ void q4k_pack_y_regy_sm60(
         const float * __restrict__ Y, half * __restrict__ Yh, float * __restrict__ Yd,
         int ne11, int ne12, int K, int s11, int s12) {
 #if NV130
-    const int n_chunks = K / K_CHUNK;
+    const int n_chunks = (K + K_CHUNK - 1) / K_CHUNK;
     const int cid = blockIdx.x;
     const int vec = cid / n_chunks;
     const int kc  = cid - vec * n_chunks;
@@ -6075,17 +6075,18 @@ static __global__ void q4k_pack_y_regy_sm60(
     const int i12 = vec / ne11;
     const int i11 = vec - i12 * ne11;
     const int tid = threadIdx.x;
+    const int kc_len = min(K_CHUNK, K - kc * K_CHUNK);
     const float * src = Y + int64_t(i12) * s12 + int64_t(i11) * s11 + kc * K_CHUNK;
     half * dst = Yh + int64_t(vec) * K + kc * K_CHUNK;
 
-    const bool vec4_ok = (K_CHUNK == 512) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    const bool vec4_ok = (K_CHUNK == 512) && (kc_len == 512) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
     float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float amax = 0.0f;
     if (vec4_ok) {
         v4 = reinterpret_cast<const float4 *>(src)[tid];
         amax = fmaxf(fmaxf(fabsf(v4.x), fabsf(v4.y)), fmaxf(fabsf(v4.z), fabsf(v4.w)));
     } else {
-        for (int i = tid; i < K_CHUNK; i += 128) amax = fmaxf(amax, fabsf(src[i]));
+        for (int i = tid; i < kc_len; i += 128) amax = fmaxf(amax, fabsf(src[i]));
     }
     for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     __shared__ float sm[4];
@@ -6106,7 +6107,7 @@ static __global__ void q4k_pack_y_regy_sm60(
                        __float22half2_rn(make_float2(v4.z * inv, v4.w * inv)) };
         reinterpret_cast<uint2 *>(dst)[tid] = *reinterpret_cast<const uint2 *>(h);
     } else {
-        for (int i = tid; i < K_CHUNK; i += 128) dst[i] = __float2half(src[i] * inv);
+        for (int i = tid; i < kc_len; i += 128) dst[i] = __float2half(src[i] * inv);
     }
 #else
     GGML_UNUSED_VARS(Y, Yh, Yd, ne11, ne12, K, s11, s12);
@@ -6390,7 +6391,7 @@ static inline void q_regy_get_or_pack_y(
         ggml_cuda_pool_alloc<float> & yd_buf,
         const half  * & yh_ptr,
         const float * & yd_ptr) {
-    const int n_chunks = kc512 ? (K / 512) : (K / 256);
+    const int n_chunks = kc512 ? ((K + 511) / 512) : ((K + 255) / 256);
     const ggml_backend_cuda_context::y_pack_fmt yp_fmt = kc512
         ? ggml_backend_cuda_context::Y_PACK_FMT_REGY_KC512
         : ggml_backend_cuda_context::Y_PACK_FMT_REGY_KC256;
@@ -7053,7 +7054,7 @@ static __global__ void f16_gemm_regy_fine_sk_sm60(
     const int y_col0 = wid * WARP_N + y_pair * 2, y_k0 = y_kgrp * K_PER_LANE;
 
     const int tiles_m = (M + BM - 1) / BM, tiles_n = (N + BN - 1) / BN;
-    const int n_kt = K / BK, n_chunks = K / K_CHUNK;
+    const int n_kt = K / BK, n_chunks = (K + K_CHUNK - 1) / K_CHUNK;
     const int total_work = tiles_m * tiles_n * n_kt;
     const int w_start = (int)(((int64_t)total_work * blockIdx.x) / n_ctas);
     const int w_end   = (int)(((int64_t)total_work * (blockIdx.x + 1)) / n_ctas);
@@ -7186,7 +7187,7 @@ static __global__ void f16_gemm_regy_sm60(
     const int y_col0 = wid * WARP_N + y_pair * 2, y_k0 = y_kgrp * K_PER_LANE;
 
     const int tiles_m = (M + BM - 1) / BM, tiles_n = (N + BN - 1) / BN;
-    const int n_kt = K / BK, n_chunks = K / K_CHUNK;
+    const int n_kt = K / BK, n_chunks = (K + K_CHUNK - 1) / K_CHUNK;
 
     int w_start, w_end;
     if constexpr (STREAM_K) {
@@ -7567,33 +7568,45 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
     if (!ggml_cuda_is_aligned(src0, 16) || (src0->nb[1] % 16) != 0) return false;
 
     static const bool opt_small_m = nv_env_enabled("NV_OPT_SMALL_M");
-    if (opt_small_m && M >= 1 && M <= 64 && N >= 32 && K >= 256 && (K % 4) == 0 &&
+    if (opt_small_m && M >= 1 && M <= 64 && N >= 9 && K >= 256 && (K % 4) == 0 &&
             ggml_cuda_is_aligned(src1, 16) && (src1->nb[1] % 16) == 0) {
         cudaStream_t stream = ctx.stream();
         const int stride_w = (int) (src0->nb[1] / sizeof(uint16_t));
         const int ldx = (int) (src1->nb[1] / sizeof(float));
         const int ldc = (int) (dst->nb[1] / sizeof(float));
-        constexpr int TN = 4;
-        const int n_cta = (N + TN - 1) / TN;
-        if (M <= 4) {
+        if (M <= 4 && N < 32) {
             if (is_bf16) {
-                small_m_gemm_wh_sm60<true, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                small_m_gemm_wh_sm60<true, 4, 1, 512><<<N, 256, 0, stream>>>(
                     (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
                     M, N, K, stride_w, ldx, ldc);
             } else {
-                small_m_gemm_wh_sm60<false, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                small_m_gemm_wh_sm60<false, 4, 1, 512><<<N, 256, 0, stream>>>(
                     (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
                     M, N, K, stride_w, ldx, ldc);
             }
         } else {
-            if (is_bf16) {
-                small_m_gemm_wh_sm60<true, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
-                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
-                    M, N, K, stride_w, ldx, ldc);
+            constexpr int TN = 4;
+            const int n_cta = (N + TN - 1) / TN;
+            if (M <= 4) {
+                if (is_bf16) {
+                    small_m_gemm_wh_sm60<true, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                        (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                        M, N, K, stride_w, ldx, ldc);
+                } else {
+                    small_m_gemm_wh_sm60<false, 4, TN, 512><<<n_cta, 256, 0, stream>>>(
+                        (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                        M, N, K, stride_w, ldx, ldc);
+                }
             } else {
-                small_m_gemm_wh_sm60<false, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
-                    (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
-                    M, N, K, stride_w, ldx, ldc);
+                if (is_bf16) {
+                    small_m_gemm_wh_sm60<true, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
+                        (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                        M, N, K, stride_w, ldx, ldc);
+                } else {
+                    small_m_gemm_wh_sm60<false, 24, TN, 512><<<n_cta, 256, 0, stream>>>(
+                        (const uint16_t *) src0->data, (const float *) src1->data, (float *) dst->data,
+                        M, N, K, stride_w, ldx, ldc);
+                }
             }
         }
         CUDA_CHECK(cudaGetLastError());
@@ -7624,20 +7637,20 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
         return true;
     }
 
-    static const int min_m        = f16_regy_env_int("NV_OPT_F16_REGY_MIN_M", 1024);
+    static const int min_m        = f16_regy_env_int("NV_OPT_F16_REGY_MIN_M", 65);
     static const int min_n        = f16_regy_env_int("NV_OPT_F16_REGY_MIN_N", 9);
-    static const int max_n        = f16_regy_env_int("NV_OPT_F16_REGY_MAX_N", 64);
+    static const int max_n_env    = f16_regy_env_int("NV_OPT_F16_REGY_MAX_N", 0);
     static const int sk_min_tiles = f16_regy_env_int("NV_OPT_F16_REGY_SK_MIN_TILES", 224);
     static const int force_sk     = f16_regy_env_int("NV_OPT_F16_REGY_FORCE_SK", -1);
     static const int force_kc     = f16_regy_env_int("NV_OPT_F16_REGY_KC", 0);
 
-    if (M < min_m || N < min_n || N > max_n || (K % 256) != 0) return false;
+    const int max_n = (max_n_env > 0) ? max_n_env : ((M < 1024 || K < 512) ? 255 : 128);
+    if (M < min_m || N < min_n || N > max_n || (K % 16) != 0) return false;
     // Guard against FP16 accumulator overflow on extreme K/values is handled by K_CHUNK flush;
     // skip unsupported very small K.
-    if (K < 256) return false;
+    if (K < 64) return false;
 
-    const bool kc512 = (force_kc == 512) ? true : ((force_kc == 256) ? false : ((K % 512) == 0));
-    if (kc512 && (K % 512) != 0) return false;
+    const bool kc512 = (force_kc == 512) ? true : ((force_kc == 256) ? false : ((K % 512) == 0 || (K % 256) != 0));
 
     cudaStream_t stream = ctx.stream();
     const int stride_w_h = (int) (src0->nb[1] / sizeof(half));
@@ -7682,20 +7695,21 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
     };
 
     if (N <= 32) {
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168));
+        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168 && K >= 512));
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,32>{},
                    std::integral_constant<int,64>{}, std::integral_constant<int,6>{}, 336, use_sk);
     } else if (N <= 64) {
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168));
+        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168 && K >= 512));
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,64>{},
                    std::integral_constant<int,64>{}, std::integral_constant<int,6>{}, 336, use_sk);
     } else if (N <= 256) {
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : true);
+        const int tiles_128 = tiles_m * ((N + 127) / 128);
+        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_128 < sk_min_tiles && K >= 512));
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,128>{},
                    std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, 168, use_sk);
     } else {
         const int tiles_128 = tiles_m * ((N + 127) / 128);
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_128 < sk_min_tiles));
+        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_128 < sk_min_tiles && K >= 512));
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,128>{},
                    std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, 168, use_sk);
     }
