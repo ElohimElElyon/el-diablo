@@ -177,15 +177,17 @@ static __global__ void rms_norm_mul_fq4_pack_f32(
         }
         const int grp_g = row * n_blk + (j >> 5);
         const int lane  = tid & 31;
+        const bool use_v1 = (gridDim.x > 1);
         if (lane == 0) {
-            yds_out[grp_g] = make_float2(amax * 16.0f, sum_x);
+            yds_out[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
         }
-        const float inv_amax = (amax > 1e-30f) ? (16384.0f / amax) : 0.0f;
+        const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
+        const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;
         uint4 u;
-        *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_amax, f1.x * inv_amax));
-        *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_amax, f1.z * inv_amax));
-        *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_amax, f1.y * inv_amax));
-        *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_amax, f1.w * inv_amax));
+        *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_lo, f1.x * inv_lo));
+        *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_lo, f1.z * inv_lo));
+        *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_hi, f1.y * inv_hi));
+        *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_hi, f1.w * inv_hi));
         const int sub_lane = lane >> 2;
         const int wi       = lane & 3;
         yh_out[int64_t(grp_g) * 32 + wi * 8 + sub_lane] = u;
@@ -248,15 +250,17 @@ static __global__ void act_fq4_pack_f32(
         amax  = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off_s));
         sum_x +=            __shfl_xor_sync(0xffffffffu, sum_x, off_s);
     }
+    const bool use_v1 = (gridDim.y > 1);
     if (lane == 0) {
-        yds_out[grp_g] = make_float2(amax * 16.0f, sum_x);
+        yds_out[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
     }
-    const float inv_amax = (amax > 1e-30f) ? (16384.0f / amax) : 0.0f;
+    const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
+    const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;
     uint4 u;
-    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_amax, f1.x * inv_amax));
-    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_amax, f1.z * inv_amax));
-    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_amax, f1.y * inv_amax));
-    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_amax, f1.w * inv_amax));
+    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_lo, f1.x * inv_lo));
+    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_lo, f1.z * inv_lo));
+    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_hi, f1.y * inv_hi));
+    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_hi, f1.w * inv_hi));
     const int sub_lane = lane >> 2;
     const int wi       = lane & 3;
     yh_out[int64_t(grp_g) * 32 + wi * 8 + sub_lane] = u;

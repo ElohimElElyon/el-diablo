@@ -32,6 +32,24 @@ __device__ __forceinline__ void no_int4x8_to_half2x4_sub_raw(
     ho = *reinterpret_cast<const half2 *>(&r_ho);
 }
 
+// 1-shift INT4x8 unpack into FP16 subnormals (0x000F000F: q*2^-24, 0x00F000F0: q*2^-20).
+// Saves 3 half-rate shifts per uint32 on sm_60; consumer must pair with:
+//   inv_lo = 32768/amax (for le/lo), inv_hi = 2048/amax (for he/ho), ds.x = 512*amax.
+__device__ __forceinline__ void no_int4x8_to_half2x4_sub_v1_raw(
+        uint32_t u, half2 & le, half2 & lo, half2 & he, half2 & ho) {
+    constexpr uint32_t M0 = 0x000F000Fu;
+    constexpr uint32_t M1 = 0x00F000F0u;
+    const uint32_t t    = u >> 8;
+    const uint32_t r_le = u & M0;
+    const uint32_t r_he = u & M1;
+    const uint32_t r_lo = t & M0;
+    const uint32_t r_ho = t & M1;
+    le = *reinterpret_cast<const half2 *>(&r_le);
+    lo = *reinterpret_cast<const half2 *>(&r_lo);
+    he = *reinterpret_cast<const half2 *>(&r_he);
+    ho = *reinterpret_cast<const half2 *>(&r_ho);
+}
+
 // Unpack 4 signed int8s in uint32_t s8_4 ([q3:q2:q1:q0]) into 2 half2s:
 //   ev = half2(u0, u2) * 2^-22  (where u_k = q_k + 128 in 0..255)
 //   od = half2(u1, u3) * 2^-22

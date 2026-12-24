@@ -172,16 +172,18 @@ static __global__ void fq4_pack_y_eo_sm60(
         amax  = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         sum_x +=            __shfl_xor_sync(0xffffffffu, sum_x, off);
     }
+    const bool use_v1 = (N > 1);
     if (lane == 0) {
-        yds[grp_g] = make_float2(amax * 16.0f, sum_x);
+        yds[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
     }
 
-    const float inv_amax = (amax > 1e-30f) ? (16384.0f / amax) : 0.0f;
+    const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
+    const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;
     uint4 u;
-    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_amax, f1.x * inv_amax));
-    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_amax, f1.z * inv_amax));
-    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_amax, f1.y * inv_amax));
-    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_amax, f1.w * inv_amax));
+    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_lo, f1.x * inv_lo));
+    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_lo, f1.z * inv_lo));
+    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_hi, f1.y * inv_hi));
+    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_hi, f1.w * inv_hi));
     const int sub_lane = lane >> 2;
     const int wi       = lane & 3;
     yh[(int64_t) grp_g * 32 + wi * 8 + sub_lane] = u;
@@ -228,8 +230,8 @@ static __global__ void fq4_pack_y_regy_sm60(
 }
 
 // Helper 3b: Pack FP32 X[N, K] per K_CHUNK=256 into permuted subnormal-ready FP16 Yh[N, K]
-// (matches no_int4x8_to_half2x4_sub_raw lane order [0,4,2,6,1,5,3,7] per 8 elems)
-// + Yds[N, K/256] = (sc=amax*16, sum_x).
+// (matches no_int4x8_to_half2x4_sub_v1_raw lane order [0,4,2,6,1,5,3,7] per 8 elems)
+// + Yds[N, K/256] = (sc=amax*512, sum_x).
 static __global__ void fq4_pack_y_regy_sub_sm60(
         const float * __restrict__ Y,
         half        * __restrict__ Yh,
@@ -254,13 +256,14 @@ static __global__ void fq4_pack_y_regy_sub_sm60(
         amax  = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
         sum_x +=            __shfl_xor_sync(0xffffffffu, sum_x, off);
     }
-    if (tid == 0) Yds[n * n_chunks + kc] = make_float2(amax * 16.0f, sum_x);
-    const float inv = (amax > 1e-30f) ? (16384.0f / amax) : 0.0f;
+    if (tid == 0) Yds[n * n_chunks + kc] = make_float2(amax * 512.0f, sum_x);
+    const float inv_lo = (amax > 1e-30f) ? (32768.0f / amax) : 0.0f;
+    const float inv_hi = (amax > 1e-30f) ? ( 2048.0f / amax) : 0.0f;
     uint4 u;
-    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv, f1.x * inv)); // q0, q4
-    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv, f1.z * inv)); // q2, q6
-    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv, f1.y * inv)); // q1, q5
-    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv, f1.w * inv)); // q3, q7
+    *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_lo, f1.x * inv_lo)); // q0, q4
+    *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_lo, f1.z * inv_lo)); // q2, q6
+    *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_hi, f1.y * inv_hi)); // q1, q5
+    *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_hi, f1.w * inv_hi)); // q3, q7
     dst[tid] = u;
 #else
     GGML_UNUSED_VARS(Y, Yh, Yds, N, K, lds);
@@ -754,7 +757,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #pragma unroll
                         for (int wi = 0; wi < 4; ++wi) {
                             half2 lea, loa, hea, hoa;
-                            no_int4x8_to_half2x4_sub_raw(qwa[wi], lea, loa, hea, hoa);
+                            no_int4x8_to_half2x4_sub_v1_raw(qwa[wi], lea, loa, hea, hoa);
 #pragma unroll
                             for (int c = 0; c < BN; ++c) {
                                 const uint4 y = sY[st][c][y_off + wi * 8];
@@ -783,7 +786,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #pragma unroll
                         for (int wi = 0; wi < 4; ++wi) {
                             half2 leb, lob, heb, hob;
-                            no_int4x8_to_half2x4_sub_raw(qwb[wi], leb, lob, heb, hob);
+                            no_int4x8_to_half2x4_sub_v1_raw(qwb[wi], leb, lob, heb, hob);
 #pragma unroll
                             for (int c = 0; c < BN; ++c) {
                                 const uint4 y = sY[st][c][y_off + wi * 8];
@@ -821,8 +824,8 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #pragma unroll
                     for (int wi = 0; wi < 4; ++wi) {
                         half2 lea, loa, hea, hoa, leb, lob, heb, hob;
-                        no_int4x8_to_half2x4_sub_raw(qwa[wi], lea, loa, hea, hoa);
-                        no_int4x8_to_half2x4_sub_raw(qwb[wi], leb, lob, heb, hob);
+                        no_int4x8_to_half2x4_sub_v1_raw(qwa[wi], lea, loa, hea, hoa);
+                        no_int4x8_to_half2x4_sub_v1_raw(qwb[wi], leb, lob, heb, hob);
 #pragma unroll
                         for (int c = 0; c < BN; ++c) {
                             const uint4 y = sY[st][c][y_off + wi * 8];
@@ -1008,7 +1011,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
                     half2 le, lo, he, ho;
-                    no_int4x8_to_half2x4_sub_raw(qw[wi], le, lo, he, ho);
+                    no_int4x8_to_half2x4_sub_v1_raw(qw[wi], le, lo, he, ho);
 #pragma unroll
                     for (int c = 0; c < BN; ++c) {
                         const uint4 y = sY[st][c][y_off + wi * 8];
@@ -1124,7 +1127,7 @@ static __global__ void fq4_smalln_mwpr_sm60(
 #pragma unroll
                 for (int wi = 0; wi < 4; ++wi) {
                     half2 le, lo, he, ho;
-                    no_int4x8_to_half2x4_sub_raw(qw[wi], le, lo, he, ho);
+                    no_int4x8_to_half2x4_sub_v1_raw(qw[wi], le, lo, he, ho);
 #pragma unroll
                     for (int c = 0; c < BN; ++c) {
                         if (c < N) {
@@ -1258,12 +1261,12 @@ static __global__ void fq4_smalln_pair_h2_sm60(
                         const half2 y2 = *reinterpret_cast<const half2 *>(&y.z);
                         const half2 y3 = *reinterpret_cast<const half2 *>(&y.w);
                         half2 le, lo, he, ho;
-                        no_int4x8_to_half2x4_sub_raw(qwa[wi], le, lo, he, ho);
+                        no_int4x8_to_half2x4_sub_v1_raw(qwa[wi], le, lo, he, ho);
                         ha = __hfma2(le, y0, ha);
                         ha = __hfma2(lo, y1, ha);
                         ha = __hfma2(he, y2, ha);
                         ha = __hfma2(ho, y3, ha);
-                        no_int4x8_to_half2x4_sub_raw(qwb[wi], le, lo, he, ho);
+                        no_int4x8_to_half2x4_sub_v1_raw(qwb[wi], le, lo, he, ho);
                         hb = __hfma2(le, y0, hb);
                         hb = __hfma2(lo, y1, hb);
                         hb = __hfma2(he, y2, hb);
@@ -1394,8 +1397,8 @@ static __global__ void fq4_smalln_pair_f32_sm60(
                 for (int wi = 0; wi < 4; ++wi) {
                     half2 lea, loa, hea, hoa;
                     half2 leb, lob, heb, hob;
-                    no_int4x8_to_half2x4_sub_raw(qwa[wi], lea, loa, hea, hoa);
-                    no_int4x8_to_half2x4_sub_raw(qwb[wi], leb, lob, heb, hob);
+                    no_int4x8_to_half2x4_sub_v1_raw(qwa[wi], lea, loa, hea, hoa);
+                    no_int4x8_to_half2x4_sub_v1_raw(qwb[wi], leb, lob, heb, hob);
 #pragma unroll
                     for (int c = 0; c < BN; ++c) {
                         const uint4 y = sY[c][y_off + wi];
@@ -1549,7 +1552,7 @@ static __global__ void fq4_gemm_regy_sm60(
                 const int k_off = (THR == 128) ? (w_h * 8) : (w * 8);
                 if constexpr (MODE_SUB == 1) {
                     half2 le, lo, he, ho;
-                    no_int4x8_to_half2x4_sub_raw(w_q[w], le, lo, he, ho);
+                    no_int4x8_to_half2x4_sub_v1_raw(w_q[w], le, lo, he, ho);
                     sW[st][k_off + 0][w_r] = __low2half(le);  sW[st][k_off + 1][w_r] = __high2half(le);
                     sW[st][k_off + 2][w_r] = __low2half(lo);  sW[st][k_off + 3][w_r] = __high2half(lo);
                     sW[st][k_off + 4][w_r] = __low2half(he);  sW[st][k_off + 5][w_r] = __high2half(he);
@@ -2256,7 +2259,7 @@ bool ggml_cuda_mul_mat_fq4(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (N == 2 && (M % 32 == 0)) {
-                fq4_smalln_pair_db_sm60<2, 8, 4, false, 4, false, false, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, false, false, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else {
