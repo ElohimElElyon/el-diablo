@@ -63,6 +63,18 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
                                    const ggml_cgraph *         cgraph,
                                    int                         i);
 
+// NV130 (sm_60): Fused MoE weighted reduction + shared-expert gate/up/SwiGLU/down/gate-tail (5 -> 2 kernels).
+// Replaces moe_weighted_reduction, shexp_gate_up, q8_0_pack_y_h2, shexp_down (fixing 50% dead lanes at K=256),
+// and 1-CTA shexp_gate_tail_f32 with two deterministic launches (zero atomicAdd).
+int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
+                                       const ggml_cgraph *         cgraph,
+                                       int                         i,
+                                       int                         moe_node_count,
+                                       const ggml_tensor *         experts,
+                                       const ggml_tensor *         expert_scale,
+                                       const ggml_tensor *         weights,
+                                       const ggml_tensor *         moe_dst);
+
 // NV130 (sm_60): Fused F32 router GEMV (M=256, N=1) + softmax top-k MoE selection.
 // Uses 64 CTAs x 4 rows/CTA + mmvf_splitk_ws/retire barrier + compact warp top-k.
 bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,

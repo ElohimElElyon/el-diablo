@@ -2604,6 +2604,424 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
     return nodes_to_skip;
 }
 
+// NV130 (sm_60): Fused shared-expert gate+up+SwiGLU (blocks 0..grid_m-1) + scalar gate sigmoid (block grid_m).
+// Eliminates standalone 1-CTA shexp_gate_inp dot launch with zero extra wave on 56 SMs (64->65 CTAs).
+static __global__ void __launch_bounds__(128, 6) q8_0_shexp_gu_and_gate_sm60(
+        const super_q8_0_x4 * __restrict__ W_up,
+        const super_q8_0_x4 * __restrict__ W_gate,
+        const half2         * __restrict__ Yh_ptr,
+        const float2        * __restrict__ Yds_ptr,
+        const float         * __restrict__ w_shexp_gate,
+        const float         * __restrict__ x_f32,
+        float               * __restrict__ shexp_h_dst,
+        float               * __restrict__ gate_scalar_dst,
+        const int M_sh,
+        const int K) {
+#if NV130
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grid_m = M_sh >> 2;
+
+    if (blockIdx.x == grid_m) {
+        const int K4 = K >> 2;
+        const float4 * wg4 = reinterpret_cast<const float4 *>(w_shexp_gate);
+        const float4 * x4  = reinterpret_cast<const float4 *>(x_f32);
+        float dot = 0.0f;
+        for (int j = tid; j < K4; j += 128) {
+            const float4 wv = __ldg(&wg4[j]);
+            const float4 xv = __ldg(&x4[j]);
+            dot = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, dot))));
+        }
+        dot += __shfl_xor_sync(0xffffffffu, dot, 16);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+        dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+        __shared__ float s_g[4];
+        if (lane == 0) {
+            s_g[warp] = dot;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tot = (s_g[0] + s_g[1]) + (s_g[2] + s_g[3]);
+            *gate_scalar_dst = 1.0f / (1.0f + __expf(-tot));
+        }
+        return;
+    }
+
+    const int row = blockIdx.x * 4 + warp;
+    if (row >= M_sh) {
+        return;
+    }
+
+    const int n_b32     = K >> 5;
+    const int b_in_w    = lane >> 1;
+    const int half16    = lane & 1;
+    const int sub       = b_in_w & 3;
+    const int sup_q_off = sub * 32 + half16 * 16;
+
+    const super_q8_0_x4 * w_sup = W_up   + int64_t(row) * (K >> 7) + (b_in_w >> 2);
+    const super_q8_0_x4 * g_sup = W_gate + int64_t(row) * (K >> 7) + (b_in_w >> 2);
+    const half2  * yh_p  = Yh_ptr  + (b_in_w << 4) + (half16 << 3);
+    const float2 * yds_p = Yds_ptr + (b_in_w << 1) + half16;
+
+    float acc_u = 0.0f;
+    float acc_g = 0.0f;
+
+    auto dot_q4 = [&](const uint32_t q4[4], float dw, const half2 yh[8], const float2 yds) -> float {
+        half2 w[8];
+        no_int8x4_to_half2x2_sub_raw(q4[0], w[0], w[1]);
+        no_int8x4_to_half2x2_sub_raw(q4[1], w[2], w[3]);
+        no_int8x4_to_half2x2_sub_raw(q4[2], w[4], w[5]);
+        no_int8x4_to_half2x2_sub_raw(q4[3], w[6], w[7]);
+        half2 ha0 = __hmul2(w[0], yh[0]);
+        half2 ha1 = __hmul2(w[1], yh[1]);
+        ha0 = __hfma2(w[2], yh[2], ha0);
+        ha1 = __hfma2(w[3], yh[3], ha1);
+        ha0 = __hfma2(w[4], yh[4], ha0);
+        ha1 = __hfma2(w[5], yh[5], ha1);
+        ha0 = __hfma2(w[6], yh[6], ha0);
+        ha1 = __hfma2(w[7], yh[7], ha1);
+        const half2 hs = __hadd2(ha0, ha1);
+        const float d  = __half2float(__hadd(__low2half(hs), __high2half(hs)));
+        return fmaf(d, yds.x, yds.y) * dw;
+    };
+
+    for (int b0 = 0; b0 < n_b32; b0 += 16) {
+        if (b0 + b_in_w < n_b32) {
+            half2 yh[8];
+            const uint4 * src = reinterpret_cast<const uint4 *>(yh_p);
+            reinterpret_cast<uint4 *>(yh)[0] = __ldg(&src[0]);
+            reinterpret_cast<uint4 *>(yh)[1] = __ldg(&src[1]);
+            const float2 yds = __ldg(yds_p);
+
+            const uint2 * up2 = reinterpret_cast<const uint2 *>(w_sup->qs + sup_q_off);
+            const float d_u   = __half2float(__ldcs(&w_sup->d[sub]));
+            const uint2 ua    = __ldcs(&up2[0]);
+            const uint2 ub    = __ldcs(&up2[1]);
+            const uint32_t uq[4] = { ua.x, ua.y, ub.x, ub.y };
+            acc_u += dot_q4(uq, d_u, yh, yds);
+
+            const uint2 * gp2 = reinterpret_cast<const uint2 *>(g_sup->qs + sup_q_off);
+            const float d_g   = __half2float(__ldcs(&g_sup->d[sub]));
+            const uint2 ga    = __ldcs(&gp2[0]);
+            const uint2 gb    = __ldcs(&gp2[1]);
+            const uint32_t gq[4] = { ga.x, ga.y, gb.x, gb.y };
+            acc_g += dot_q4(gq, d_g, yh, yds);
+        }
+        w_sup += 4;
+        g_sup += 4;
+        yh_p  += 256;
+        yds_p += 32;
+    }
+
+    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, 16);
+    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, 8);
+    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, 4);
+    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, 2);
+    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, 1);
+
+    acc_g += __shfl_xor_sync(0xffffffffu, acc_g, 16);
+    acc_g += __shfl_xor_sync(0xffffffffu, acc_g, 8);
+    acc_g += __shfl_xor_sync(0xffffffffu, acc_g, 4);
+    acc_g += __shfl_xor_sync(0xffffffffu, acc_g, 2);
+    acc_g += __shfl_xor_sync(0xffffffffu, acc_g, 1);
+
+    if (lane == 0) {
+        shexp_h_dst[row] = acc_u * ggml_cuda_op_silu_single(acc_g);
+    }
+#else
+    GGML_UNUSED_VARS(W_up, W_gate, Yh_ptr, Yds_ptr, w_shexp_gate, x_f32, shexp_h_dst, gate_scalar_dst, M_sh, K);
+#endif
+}
+
+// NV130 (sm_60): Fused K=256 Q8_0 shexp_down (8 lanes/row, 0 idle lanes) + inline SMEM Y pack
+// + deterministic MoE weighted reduction + gated residual add.
+// Replaces q8_0_pack_y_h2_sm60 + shexp_down + moe_weighted_reduction_f32 + shexp_gate_tail_f32.
+static __global__ void __launch_bounds__(128, 8) q8_0_shexp_down_8l_moe_tail_sm60(
+        const super_q8_0_x4 * __restrict__ W_down,
+        const float         * __restrict__ shexp_h,
+        const float         * __restrict__ gate_scalar,
+        const float         * __restrict__ experts,
+        const float         * __restrict__ expert_scale,
+        const float         * __restrict__ weights,
+        float               * __restrict__ dst,
+        const int M_out,
+        const int n_exp) {
+#if NV130
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int lane_k = lane & 7;
+    const int r_in_w = lane >> 3;
+    const int row    = blockIdx.x * 16 + warp * 4 + r_in_w;
+
+    __shared__ alignas(16) uint4 sYh[32];
+    __shared__ float2 sYds[16];
+    __shared__ float  s_sh[16];
+
+    // Pack K=256 (16x 16-elem blocks) once into SMEM, eliminating standalone q8_0_pack_y_h2_sm60.
+    if (tid < 16) {
+        const float4 * f4 = reinterpret_cast<const float4 *>(shexp_h + tid * 16);
+        const float4 a = __ldg(&f4[0]);
+        const float4 b = __ldg(&f4[1]);
+        const float4 c = __ldg(&f4[2]);
+        const float4 d = __ldg(&f4[3]);
+        float amax = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(c.x), fabsf(c.y)), fmaxf(fabsf(c.z), fabsf(c.w))));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(d.x), fabsf(d.y)), fmaxf(fabsf(d.z), fabsf(d.w))));
+        const float ysum = ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w))
+                         + ((c.x + c.y) + (c.z + c.w)) + ((d.x + d.y) + (d.z + d.w));
+        const float inv = (amax > 0.0f) ? __fdividef(2048.0f, amax) : 0.0f;
+        uint4 u0, u1;
+        half2 * h0 = reinterpret_cast<half2 *>(&u0);
+        half2 * h1 = reinterpret_cast<half2 *>(&u1);
+        h0[0] = __float22half2_rn(make_float2(a.x * inv, a.z * inv));
+        h0[1] = __float22half2_rn(make_float2(a.y * inv, a.w * inv));
+        h0[2] = __float22half2_rn(make_float2(b.x * inv, b.z * inv));
+        h0[3] = __float22half2_rn(make_float2(b.y * inv, b.w * inv));
+        h1[0] = __float22half2_rn(make_float2(c.x * inv, c.z * inv));
+        h1[1] = __float22half2_rn(make_float2(c.y * inv, c.w * inv));
+        h1[2] = __float22half2_rn(make_float2(d.x * inv, d.z * inv));
+        h1[3] = __float22half2_rn(make_float2(d.y * inv, d.w * inv));
+        sYh[tid * 2 + 0] = u0;
+        sYh[tid * 2 + 1] = u1;
+        sYds[tid] = make_float2(amax * 2048.0f, -128.0f * ysum);
+    }
+    __syncthreads();
+
+    const int sp_i = lane_k >> 2;
+    const int blk  = lane_k & 3;
+    const super_q8_0_x4 * sp = W_down + int64_t(row) * 2 + sp_i;
+    const uint2 * qp = reinterpret_cast<const uint2 *>(sp->qs + blk * 32);
+    const uint2 q0 = __ldcs(&qp[0]);
+    const uint2 q1 = __ldcs(&qp[1]);
+    const uint2 q2 = __ldcs(&qp[2]);
+    const uint2 q3 = __ldcs(&qp[3]);
+    const float dw = __half2float(__ldcs(&sp->d[blk]));
+
+    const int b16 = lane_k << 1;
+    const uint4 y0a = sYh[b16 * 2 + 0];
+    const uint4 y0b = sYh[b16 * 2 + 1];
+    const uint4 y1a = sYh[b16 * 2 + 2];
+    const uint4 y1b = sYh[b16 * 2 + 3];
+    const float2 ds0 = sYds[b16 + 0];
+    const float2 ds1 = sYds[b16 + 1];
+    const half2 * h0a = reinterpret_cast<const half2 *>(&y0a);
+    const half2 * h0b = reinterpret_cast<const half2 *>(&y0b);
+    const half2 * h1a = reinterpret_cast<const half2 *>(&y1a);
+    const half2 * h1b = reinterpret_cast<const half2 *>(&y1b);
+
+    half2 we, wo;
+    no_int8x4_to_half2x2_sub_raw(q0.x, we, wo);
+    half2 a0 = __hfma2(wo, h0a[1], __hmul2(we, h0a[0]));
+    no_int8x4_to_half2x2_sub_raw(q0.y, we, wo);
+    a0 = __hfma2(we, h0a[2], a0);
+    a0 = __hfma2(wo, h0a[3], a0);
+    no_int8x4_to_half2x2_sub_raw(q1.x, we, wo);
+    a0 = __hfma2(we, h0b[0], a0);
+    a0 = __hfma2(wo, h0b[1], a0);
+    no_int8x4_to_half2x2_sub_raw(q1.y, we, wo);
+    a0 = __hfma2(we, h0b[2], a0);
+    a0 = __hfma2(wo, h0b[3], a0);
+
+    no_int8x4_to_half2x2_sub_raw(q2.x, we, wo);
+    half2 a1 = __hfma2(wo, h1a[1], __hmul2(we, h1a[0]));
+    no_int8x4_to_half2x2_sub_raw(q2.y, we, wo);
+    a1 = __hfma2(we, h1a[2], a1);
+    a1 = __hfma2(wo, h1a[3], a1);
+    no_int8x4_to_half2x2_sub_raw(q3.x, we, wo);
+    a1 = __hfma2(we, h1b[0], a1);
+    a1 = __hfma2(wo, h1b[1], a1);
+    no_int8x4_to_half2x2_sub_raw(q3.y, we, wo);
+    a1 = __hfma2(we, h1b[2], a1);
+    a1 = __hfma2(wo, h1b[3], a1);
+
+    const float2 f0 = __half22float2(a0);
+    const float2 f1 = __half22float2(a1);
+    float acc = (((f0.x + f0.y) * ds0.x + ds0.y) + ((f1.x + f1.y) * ds1.x + ds1.y)) * dw;
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+
+    if (lane_k == 0) {
+        s_sh[warp * 4 + r_in_w] = acc;
+    }
+    __syncthreads();
+
+    // 16 contiguous rows -> coalesced 64B load per expert across the half-warp.
+    if (tid < 16) {
+        const int out_row = blockIdx.x * 16 + tid;
+        const float g = __ldg(gate_scalar);
+        float moe_sum = 0.0f;
+        for (int e = 0; e < n_exp; ++e) {
+            const float es = expert_scale ? __ldg(&expert_scale[e]) : 1.0f;
+            moe_sum += (__ldg(&experts[int64_t(e) * M_out + out_row]) * es) * __ldg(&weights[e]);
+        }
+        dst[out_row] = fmaf(g, s_sh[tid], moe_sum);
+    }
+#else
+    GGML_UNUSED_VARS(W_down, shexp_h, gate_scalar, experts, expert_scale, weights, dst, M_out, n_exp);
+#endif
+}
+
+int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
+                                       const ggml_cgraph *         cgraph,
+                                       int                         i,
+                                       int                         moe_node_count,
+                                       const ggml_tensor *         experts,
+                                       const ggml_tensor *         expert_scale,
+                                       const ggml_tensor *         weights,
+                                       const ggml_tensor *         moe_dst) {
+    static const bool opt_shexp_moe = nv_opt_global() && nv_opt_q() &&
+                                      nv_env_enabled("NV_OPT_SHEXP_TAIL") &&
+                                      nv_env_enabled("NV_OPT_SHEXP_MOE");
+    if (!opt_shexp_moe || ctx.curr_stream_no != 0) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!nv_is_130(cc)) {
+        return 0;
+    }
+    const int j0 = i + moe_node_count;
+    if (j0 + 7 >= cgraph->n_nodes || moe_node_count + 8 > 31) {
+        return 0;
+    }
+    const ggml_tensor * mm_a  = cgraph->nodes[j0 + 0];
+    const ggml_tensor * mm_b  = cgraph->nodes[j0 + 1];
+    const ggml_tensor * glu   = cgraph->nodes[j0 + 2];
+    const ggml_tensor * mm_dn = cgraph->nodes[j0 + 3];
+    const ggml_tensor * mm_g  = cgraph->nodes[j0 + 4];
+    const ggml_tensor * sig   = cgraph->nodes[j0 + 5];
+    const ggml_tensor * mul   = cgraph->nodes[j0 + 6];
+    const ggml_tensor * add   = cgraph->nodes[j0 + 7];
+
+    if (mm_a->op != GGML_OP_MUL_MAT || mm_b->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+            mm_dn->op != GGML_OP_MUL_MAT || mm_g->op != GGML_OP_MUL_MAT ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return 0;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || sig->src[0] != mm_g) {
+        return 0;
+    }
+    const ggml_tensor * mm_gate = nullptr;
+    const ggml_tensor * mm_up   = nullptr;
+    if      (glu->src[0] == mm_a && glu->src[1] == mm_b) { mm_gate = mm_a; mm_up = mm_b; }
+    else if (glu->src[0] == mm_b && glu->src[1] == mm_a) { mm_gate = mm_b; mm_up = mm_a; }
+    else { return 0; }
+
+    if (mm_dn->src[1] != glu) {
+        return 0;
+    }
+    if (!((mul->src[0] == mm_dn && mul->src[1] == sig) || (mul->src[1] == mm_dn && mul->src[0] == sig))) {
+        return 0;
+    }
+    if (!((add->src[0] == moe_dst && add->src[1] == mul) || (add->src[1] == moe_dst && add->src[0] == mul))) {
+        return 0;
+    }
+
+    const ggml_tensor * cur    = mm_up->src[1];
+    const ggml_tensor * w_up   = mm_up->src[0];
+    const ggml_tensor * w_gate = mm_gate->src[0];
+    const ggml_tensor * w_down = mm_dn->src[0];
+    const ggml_tensor * w_sg   = mm_g->src[0];
+    const int64_t K     = cur->ne[0];
+    const int64_t M_sh  = w_up->ne[1];
+    const int64_t M_out = w_down->ne[1];
+    const int64_t n_exp = experts->ne[1];
+
+    if (cur->ne[1] != 1 || cur->ne[2] != 1 || cur->ne[3] != 1 || cur->type != GGML_TYPE_F32 ||
+            mm_gate->src[1] != cur || mm_g->src[1] != cur ||
+            w_up->type != GGML_TYPE_Q8_0 || w_gate->type != GGML_TYPE_Q8_0 || w_down->type != GGML_TYPE_Q8_0 ||
+            w_sg->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+            mm_g->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+            experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
+            (expert_scale && expert_scale->type != GGML_TYPE_F32)) {
+        return 0;
+    }
+    if (M_sh != 256 || w_down->ne[0] != 256 || (K & 127) != 0 || K < 256 ||
+            M_out <= 0 || (M_out & 15) != 0 || n_exp < 2 || n_exp > 15 ||
+            experts->ne[0] != M_out || experts->ne[2] != 1 || experts->ne[3] != 1 ||
+            !ggml_are_same_shape(w_up, w_gate) || !ggml_are_same_stride(w_up, w_gate) ||
+            w_sg->ne[0] != K || w_sg->ne[1] != 1 || w_sg->ne[2] != 1 || w_sg->ne[3] != 1 ||
+            !ggml_are_same_shape(add, moe_dst) || !ggml_is_contiguous(add) ||
+            !ggml_is_contiguous(cur) || !ggml_is_contiguous(w_sg) ||
+            !ggml_is_contiguous(glu) || !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights) ||
+            (expert_scale && !ggml_is_contiguous(expert_scale)) ||
+            !ggml_cuda_is_aligned(cur, 16) || !ggml_cuda_is_aligned(w_sg, 16) ||
+            !ggml_cuda_is_aligned(glu, 16) || !ggml_cuda_is_aligned(experts, 16) || !ggml_cuda_is_aligned(add, 16)) {
+        return 0;
+    }
+
+    // Verify zero external consumers across all moe_node_count + 8 nodes except final add.
+    const int total_n = moe_node_count + 8;
+    ggml_op ops[31];
+    for (int k = 0; k < total_n; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int out_idx = i + total_n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, total_n, ops, &out_idx, 1)) {
+        return 0;
+    }
+
+    // Require non-overlapping live inputs/intermediates with dst and Kernel-1 outputs.
+    if (shexp_tail_overlaps(add, experts) || shexp_tail_overlaps(add, weights) ||
+            (expert_scale && shexp_tail_overlaps(add, expert_scale)) ||
+            shexp_tail_overlaps(add, cur) || shexp_tail_overlaps(add, w_sg) ||
+            shexp_tail_overlaps(add, glu) || shexp_tail_overlaps(add, mm_g) ||
+            shexp_tail_overlaps(glu, experts) || shexp_tail_overlaps(glu, weights) ||
+            (expert_scale && shexp_tail_overlaps(glu, expert_scale)) ||
+            shexp_tail_overlaps(glu, cur) || shexp_tail_overlaps(glu, w_sg) ||
+            shexp_tail_overlaps(glu, mm_g) ||
+            shexp_tail_overlaps(mm_g, experts) || shexp_tail_overlaps(mm_g, weights) ||
+            (expert_scale && shexp_tail_overlaps(mm_g, expert_scale)) ||
+            shexp_tail_overlaps(mm_g, cur) || shexp_tail_overlaps(mm_g, w_sg)) {
+        return 0;
+    }
+
+    // Require cached Q8_0_H2 activation pack for cur (populated by preceding hc_up on Qwen4) and super4 weights.
+    const void   * cached_yh = nullptr;
+    const float2 * yds_ptr   = nullptr;
+    if (!ctx.y_pack_cache_find(cur->data, ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2,
+            K, 1, 1, cur->nb[1], 0, cached_yh, yds_ptr)) {
+        return 0;
+    }
+    bool up_pad = false, gate_pad = false, down_pad = false;
+    const void * w_up_p   = ggml_cuda_get_padded_weight(w_up,   ctx.stream(), &up_pad);
+    const void * w_gate_p = ggml_cuda_get_padded_weight(w_gate, ctx.stream(), &gate_pad);
+    const void * w_down_p = ggml_cuda_get_padded_weight(w_down, ctx.stream(), &down_pad);
+    if (!up_pad || !gate_pad || !down_pad) {
+        return 0;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    q8_0_shexp_gu_and_gate_sm60<<<(unsigned int) ((M_sh >> 2) + 1), 128, 0, stream>>>(
+        reinterpret_cast<const super_q8_0_x4 *>(w_up_p),
+        reinterpret_cast<const super_q8_0_x4 *>(w_gate_p),
+        reinterpret_cast<const half2 *>(cached_yh),
+        yds_ptr,
+        (const float *) w_sg->data,
+        (const float *) cur->data,
+        (float *) glu->data,
+        (float *) mm_g->data,
+        (int) M_sh, (int) K);
+
+    q8_0_shexp_down_8l_moe_tail_sm60<<<(unsigned int) (M_out >> 4), 128, 0, stream>>>(
+        reinterpret_cast<const super_q8_0_x4 *>(w_down_p),
+        (const float *) glu->data,
+        (const float *) mm_g->data,
+        (const float *) experts->data,
+        expert_scale ? (const float *) expert_scale->data : nullptr,
+        (const float *) weights->data,
+        (float *) add->data,
+        (int) M_out, (int) n_exp);
+
+    return total_n - 1;
+}
+
 // ---------------------------------------------------------------------------
 // Pack C -- Phase 1A: Fused [SCALE ->] [UNARY(SIGMOID) -> SCALE ->]
 //   DSV4_HC_POST + RMS_NORM + MUL (+ optional Q8_1 into ctx.q8_1_cache).
@@ -6179,6 +6597,18 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
                                    const ggml_cgraph *         cgraph,
                                    int                         i) {
     GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
+}
+
+int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
+                                       const ggml_cgraph *         cgraph,
+                                       int                         i,
+                                       int                         moe_node_count,
+                                       const ggml_tensor *         experts,
+                                       const ggml_tensor *         expert_scale,
+                                       const ggml_tensor *         weights,
+                                       const ggml_tensor *         moe_dst) {
+    GGML_UNUSED_VARS(ctx, cgraph, i, moe_node_count, experts, expert_scale, weights, moe_dst);
     return 0;
 }
 
