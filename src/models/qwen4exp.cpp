@@ -894,6 +894,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // When all k-pools fit within indexer_top_k, QSA selects every causal cell: bypass indexer Q/score/top-k
+    // and fall back to dense causal attention while keeping kpool_cache populated for future growth.
+    static const bool opt_qsa_dense = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * v = std::getenv("NV_OPT_QSA_DENSE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    if (opt_qsa_dense && n_pool <= hparams.indexer_top_k / kpool) {
+        return nullptr;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);

@@ -1020,7 +1020,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
 
         const char * K_cur = K_thr;
+#if NV130
+#pragma unroll (fast_hfma2_kv ? 1 : 32)
+#else
 #pragma unroll
+#endif
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0, K_cur += nb11_u32) {
             const int i_KQ_in_warp = (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const int i_KQ = threadIdx.y*WARP_SIZE + i_KQ_in_warp;
@@ -1203,7 +1207,11 @@ static __global__ void flash_attn_ext_vec_hfma2(
         }
 
         const char * V_cur = V_thr;
+#if NV130
+#pragma unroll (fast_hfma2_kv ? 1 : 32)
+#else
 #pragma unroll
+#endif
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter, V_cur += V_cols_per_iter*nb21_u32) {
             const int k_in_warp = k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
             half2 KQ_k_reg_h2[active_regkq_h2 ? ncols : 1];
