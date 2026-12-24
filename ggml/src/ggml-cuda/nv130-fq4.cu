@@ -906,7 +906,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #endif
 }
 
-template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false>
+template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_bt2_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -956,7 +956,11 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
             const int mask = (1 << sh) - 1;
             if (tid < BN * n_u4) {
                 const int c = tid >> sh, rem = tid & mask;
-                sY[0][c][rem] = __ldg(&yh[(c * n_blk) * 32 + rem]);
+                if constexpr (CHECK_N) {
+                    sY[0][c][rem] = (c < N) ? __ldg(&yh[(c * n_blk) * 32 + rem]) : make_uint4(0, 0, 0, 0);
+                } else {
+                    sY[0][c][rem] = __ldg(&yh[(c * n_blk) * 32 + rem]);
+                }
             }
         } else {
             const int yr  = tid & 63;
@@ -965,13 +969,19 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 #pragma unroll
                 for (int yi = 0; yi < Y_ITERS; ++yi) {
                     const int c = yc0 + yi * 4;
-                    if (c < BN) sY[0][c][yr] = __ldg(&yh[(c * n_blk) * 32 + yr]);
+                    if (c < BN) {
+                        if constexpr (CHECK_N) {
+                            sY[0][c][yr] = (c < N) ? __ldg(&yh[(c * n_blk) * 32 + yr]) : make_uint4(0, 0, 0, 0);
+                        } else {
+                            sY[0][c][yr] = __ldg(&yh[(c * n_blk) * 32 + yr]);
+                        }
+                    }
                 }
             }
         }
         if (tid < BN * 2) {
             const int c = tid >> 1, lb = tid & 1;
-            if (lb < nb_tile) {
+            if (lb < nb_tile && (!CHECK_N || c < N)) {
                 const float2 ds = __ldg(&yds[c * n_blk + lb]);
                 sDSx[0][c][lb] = __float2half2_rn(ds.x);
                 sDSy[0][c][lb] = __floats2half2_rn(ds.y, 0.0f);
@@ -1005,7 +1015,11 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
                 if (tid < BN * n_u4) {
                     next_c = tid >> sh;
                     next_rem = tid & mask;
-                    next_y_val[0] = __ldg(&yh[(next_c * n_blk + next_b0) * 32 + next_rem]);
+                    if constexpr (CHECK_N) {
+                        next_y_val[0] = (next_c < N) ? __ldg(&yh[(next_c * n_blk + next_b0) * 32 + next_rem]) : make_uint4(0, 0, 0, 0);
+                    } else {
+                        next_y_val[0] = __ldg(&yh[(next_c * n_blk + next_b0) * 32 + next_rem]);
+                    }
                     fetch_y = true;
                 }
             } else {
@@ -1015,7 +1029,13 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 #pragma unroll
                     for (int yi = 0; yi < Y_ITERS; ++yi) {
                         const int c = yc0 + yi * 4;
-                        if (c < BN) next_y_val[yi] = __ldg(&yh[(c * n_blk + next_b0) * 32 + yr]);
+                        if (c < BN) {
+                            if constexpr (CHECK_N) {
+                                next_y_val[yi] = (c < N) ? __ldg(&yh[(c * n_blk + next_b0) * 32 + yr]) : make_uint4(0, 0, 0, 0);
+                            } else {
+                                next_y_val[yi] = __ldg(&yh[(c * n_blk + next_b0) * 32 + yr]);
+                            }
+                        }
                     }
                     fetch_y = true;
                 }
@@ -1023,7 +1043,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
             if (tid < BN * 2) {
                 next_ds_c = tid >> 1;
                 next_ds_lb = tid & 1;
-                if (next_ds_lb < next_nb) {
+                if (next_ds_lb < next_nb && (!CHECK_N || next_ds_c < N)) {
                     next_ds_val = __ldg(&yds[next_ds_c * n_blk + next_b0 + next_ds_lb]);
                     fetch_ds = true;
                 }
@@ -1107,7 +1127,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
                 v += __shfl_xor_sync(0xffffffffu, v, off);
             }
             const float other = __shfl_xor_sync(0xffffffffu, v, 16);
-            if (lane == 0) {
+            if (lane == 0 && (!CHECK_N || c < N)) {
                 // lane 0 has is_B=0 (Up=v), other has is_B=1 (Gate=other)
                 if constexpr (FAST_SWIGLU) {
                     D[(int64_t) c * nbd1_f + r] = (other / (1.0f + __expf(-other))) * v;
@@ -1695,6 +1715,23 @@ static __global__ void fq4_gemm_regy_sm60(
                             }
                             __syncthreads();
                         }
+                    } else if constexpr (MODE_SUB == 1 && K_PER_LANE == 4) {
+                        uint2 nr0 = make_uint2(0, 0), nr1 = make_uint2(0, 0);
+                        if (ti + 1 < TPC) {
+                            load_w(kt0 + ti + 1);
+                            const int koff = (kt0 + ti + 1) * BK;
+                            if (Yp0) nr0 = __ldg(reinterpret_cast<const uint2 *>(Yp0 + koff));
+                            if (Yp1) nr1 = __ldg(reinterpret_cast<const uint2 *>(Yp1 + koff));
+                        }
+                        comp(st);
+                        if (ti + 1 < TPC) {
+                            store_w(nst);
+                            y_reg[0] = __byte_perm(nr0.x, nr1.x, 0x5410u);
+                            y_reg[1] = __byte_perm(nr0.x, nr1.x, 0x7632u);
+                            y_reg[2] = __byte_perm(nr0.y, nr1.y, 0x5410u);
+                            y_reg[3] = __byte_perm(nr0.y, nr1.y, 0x7632u);
+                            __syncthreads();
+                        }
                     } else {
                         if (ti + 1 < TPC) load_w(kt0 + ti + 1);
                         comp(st);
@@ -2034,10 +2071,10 @@ static void fq4_launch_regy_single(
         const int tiles_n = (N + 15) / 16;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
+            fq4_gemm_regy_sm60<64, 16, 64, 32, 1, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
                 W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, n_ctas);
         } else {
-            fq4_gemm_regy_sm60<64, 16, 64, 32, 0, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
+            fq4_gemm_regy_sm60<64, 16, 64, 32, 1, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
                 W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, 0);
         }
         return;
@@ -2047,10 +2084,10 @@ static void fq4_launch_regy_single(
         const int tiles_n = (N + 31) / 32;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);
-            fq4_gemm_regy_sm60<64, 32, 64, 32, 0, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
+            fq4_gemm_regy_sm60<64, 32, 64, 32, 1, 256, true, 1, 6><<<n_ctas, 64, 0, stream>>>(
                 W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, n_ctas);
         } else {
-            fq4_gemm_regy_sm60<64, 32, 64, 32, 0, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
+            fq4_gemm_regy_sm60<64, 32, 64, 32, 1, 256, false, 1, 6><<<dim3(tiles_m, tiles_n), 64, 0, stream>>>(
                 W_qs, W_do, Yh, nullptr, Yds, D_ptr, M, N, K, ldc, 0);
         }
         return;
@@ -2367,6 +2404,16 @@ bool ggml_cuda_mul_mat_fq4(
                             W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
                             D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
                     }
+                } else if (!exact_n4 && (M % 32 == 0)) {
+                    if (glu_op == GGML_GLU_OP_SWIGLU) {
+                        fq4_smalln_pair_bt2_sm60<4, 8, 4, 2, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                            W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                            D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                    } else {
+                        fq4_smalln_pair_bt2_sm60<4, 8, 4, 2, false, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                            W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                            D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                    }
                 } else if (exact_n4 && (M % 16 == 0)) {
                     fq4_smalln_pair_db_sm60<4, 8, 2, true, 2, false, false, true, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
                         W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
@@ -2388,13 +2435,17 @@ bool ggml_cuda_mul_mat_fq4(
                 fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, false, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (M % 32 == 0) {
+                fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else {
                 fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, true, true, true, true><<<(unsigned int) ((M + 31) / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             }
         } else {
-            // N in 5..8 -> single-buffered 16 KB sY BN=8 (no-bank-conflict yh: 366 us GU / 182 us S)
+            // N in 5..8 -> double-buffered 16 KB sY BN=8
             const bool exact_n8 = (N == 8);
             if (has_gate) {
                 if (exact_n8 && (M % 16 == 0)) {
@@ -2407,6 +2458,16 @@ bool ggml_cuda_mul_mat_fq4(
                             W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
                             D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
                     }
+                } else if (!exact_n8 && (M % 16 == 0)) {
+                    if (glu_op == GGML_GLU_OP_SWIGLU) {
+                        fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, true, true><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                            W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                            D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                    } else {
+                        fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, true><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                            W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                            D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                    }
                 } else {
                     fq4_smalln_pair_db_sm60<8, 8, 2, true, 2, true, true, false, false><<<(unsigned int) ((M + 15) / 16), 256, 0, stream>>>(
                         W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
@@ -2414,6 +2475,10 @@ bool ggml_cuda_mul_mat_fq4(
                 }
             } else if (exact_n8 && (M % 32 == 0)) {
                 fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, false, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (M % 32 == 0) {
+                fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, false, true, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else {
