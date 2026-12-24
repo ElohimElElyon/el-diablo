@@ -6176,6 +6176,271 @@ static bool q8_0_try_gemm_small_n_sm60(
     return true;
 }
 
+template <int BN, int RPW, int WARPS, int NM>
+__launch_bounds__(WARPS * 32, (WARPS == 2) ? ((BN <= 2) ? 12 : (BN == 3 ? 8 : 6)) : 6)
+static __global__ void q8_0_gemm_multi_hfma2_sm60(
+        const uint8_t * __restrict__ W0, float * __restrict__ D0, int M0, int nb01_0, int ldc0, int g0,
+        const uint8_t * __restrict__ W1, float * __restrict__ D1, int M1, int nb01_1, int ldc1, int g1,
+        const uint8_t * __restrict__ W2, float * __restrict__ D2, int M2, int nb01_2, int ldc2,
+        const half2 * __restrict__ Yh_ptr, const float2 * __restrict__ Yds_ptr, int K) {
+#if NV130
+    const int bx = blockIdx.x;
+    const uint8_t * W_cur = W0;
+    float * D_cur = D0;
+    int M_cur = M0, nb01_cur = nb01_0, ldc_cur = ldc0, local_bx = bx;
+    if (bx >= g0) {
+        if constexpr (NM == 3) {
+            if (bx >= g1) {
+                W_cur = W2; D_cur = D2; M_cur = M2; nb01_cur = nb01_2; ldc_cur = ldc2; local_bx = bx - g1;
+            } else {
+                W_cur = W1; D_cur = D1; M_cur = M1; nb01_cur = nb01_1; ldc_cur = ldc1; local_bx = bx - g0;
+            }
+        } else {
+            W_cur = W1; D_cur = D1; M_cur = M1; nb01_cur = nb01_1; ldc_cur = ldc1; local_bx = bx - g0;
+        }
+    }
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int row0    = (local_bx * WARPS + warp_id) * RPW;
+    if (row0 >= M_cur) return;
+
+    const int n_b32     = K >> 5;
+    const int b_in_w    = lane_id >> 1;
+    const int half16    = lane_id & 1;
+    const int K2        = K >> 1;
+    const int n_b16     = K >> 4;
+    const int sub       = b_in_w & 3;
+    const int sup_q_off = sub * 32 + half16 * 16;
+
+    float acc[RPW][BN];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        #pragma unroll
+        for (int j = 0; j < BN; ++j) acc[r][j] = 0.0f;
+    }
+
+    const super_q8_0_x4 * w_sup[RPW];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        const int rr = min(row0 + r, M_cur - 1);
+        w_sup[r] = reinterpret_cast<const super_q8_0_x4 *>(W_cur + int64_t(rr) * nb01_cur) + (b_in_w >> 2);
+    }
+
+    const half2  * yh_p  = Yh_ptr  + (b_in_w << 4) + (half16 << 3);
+    const float2 * yds_p = Yds_ptr + (b_in_w << 1) + half16;
+
+    for (int b0 = 0; b0 < n_b32; b0 += 16) {
+        if (b0 + b_in_w < n_b32) {
+            half2 yh[BN][8];
+            float2 yds[BN];
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                uint4 * dst_u = reinterpret_cast<uint4 *>(yh[j]);
+                const uint4 * src_u = reinterpret_cast<const uint4 *>(yh_p + int64_t(j) * K2);
+                dst_u[0] = __ldg(&src_u[0]);
+                dst_u[1] = __ldg(&src_u[1]);
+                yds[j] = __ldg(&yds_p[int64_t(j) * n_b16]);
+            }
+            #pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint2 * qp2 = reinterpret_cast<const uint2 *>(w_sup[r]->qs + sup_q_off);
+                const float dw = __half2float(__ldcs(&w_sup[r]->d[sub]));
+                const uint2 a = __ldcs(&qp2[0]), b = __ldcs(&qp2[1]);
+                half2 w[8];
+                no_int8x4_to_half2x2_sub_raw(a.x, w[0], w[1]);
+                no_int8x4_to_half2x2_sub_raw(a.y, w[2], w[3]);
+                no_int8x4_to_half2x2_sub_raw(b.x, w[4], w[5]);
+                no_int8x4_to_half2x2_sub_raw(b.y, w[6], w[7]);
+                if constexpr (BN >= 3) {
+                    #pragma unroll
+                    for (int j = 0; j < BN; ++j) {
+                        half2 ha = __hmul2(w[0], yh[j][0]);
+                        ha = __hfma2(w[1], yh[j][1], ha);
+                        ha = __hfma2(w[2], yh[j][2], ha);
+                        ha = __hfma2(w[3], yh[j][3], ha);
+                        ha = __hfma2(w[4], yh[j][4], ha);
+                        ha = __hfma2(w[5], yh[j][5], ha);
+                        ha = __hfma2(w[6], yh[j][6], ha);
+                        ha = __hfma2(w[7], yh[j][7], ha);
+                        const float dot = __half2float(__hadd(__low2half(ha), __high2half(ha)));
+                        acc[r][j] = fmaf(fmaf(dot, yds[j].x, yds[j].y), dw, acc[r][j]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < BN; ++j) {
+                        half2 ha0 = __hmul2(w[0], yh[j][0]), ha1 = __hmul2(w[1], yh[j][1]);
+                        ha0 = __hfma2(w[2], yh[j][2], ha0);
+                        ha1 = __hfma2(w[3], yh[j][3], ha1);
+                        ha0 = __hfma2(w[4], yh[j][4], ha0);
+                        ha1 = __hfma2(w[5], yh[j][5], ha1);
+                        ha0 = __hfma2(w[6], yh[j][6], ha0);
+                        ha1 = __hfma2(w[7], yh[j][7], ha1);
+                        const half2 hs = __hadd2(ha0, ha1);
+                        const float dot = __half2float(__hadd(__low2half(hs), __high2half(hs)));
+                        acc[r][j] = fmaf(fmaf(dot, yds[j].x, yds[j].y), dw, acc[r][j]);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) w_sup[r] += 4;
+        yh_p  += 256;
+        yds_p += 32;
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        #pragma unroll
+        for (int j = 0; j < BN; ++j) acc[r][j] = warp_reduce_sum<32>(acc[r][j]);
+        if (lane_id == 0 && row0 + r < M_cur) {
+            float * p = D_cur + (row0 + r);
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                *p = acc[r][j];
+                p += ldc_cur;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W0, D0, M0, nb01_0, ldc0, g0, W1, D1, M1, nb01_1, ldc1, g1, W2, D2, M2, nb01_2, ldc2, Yh_ptr, Yds_ptr, K);
+#endif
+}
+
+bool ggml_cuda_mul_mat_q8_multi(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm0, const ggml_tensor * mm1, const ggml_tensor * mm2) {
+    if (!nv_opt_q() || !nv_is_130(ggml_cuda_info().devices[ctx.device].cc) ||
+            mm0 == nullptr || mm1 == nullptr) {
+        return false;
+    }
+    const ggml_tensor * mms[3] = { mm0, mm1, mm2 };
+    const int nm = (mm2 != nullptr) ? 3 : 2;
+    const ggml_tensor * src1 = mm0->src[1];
+    if (src1 == nullptr || src1->type != GGML_TYPE_F32 ||
+            src1->ne[2] != 1 || src1->ne[3] != 1 || !ggml_is_contiguous(src1)) {
+        return false;
+    }
+    const int64_t K = src1->ne[0];
+    const int64_t N = src1->ne[1];
+    if (N < 1 || N > 4 || (K % 128) != 0 || mm0->src[0]->ne[1] < 1024) {
+        return false;
+    }
+
+    auto tensors_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const uintptr_t a0 = (uintptr_t) a->data;
+        const uintptr_t b0 = (uintptr_t) b->data;
+        const uintptr_t a1 = a0 + ggml_nbytes(a);
+        const uintptr_t b1 = b0 + ggml_nbytes(b);
+        return a0 < b1 && b0 < a1;
+    };
+    cudaStream_t stream = ctx.stream();
+    const void * w_ptrs[3] = { nullptr, nullptr, nullptr };
+    for (int m = 0; m < nm; ++m) {
+        const ggml_tensor * mm = mms[m];
+        if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[1] != src1) {
+            return false;
+        }
+        const ggml_tensor * w = mm->src[0];
+        if (w == nullptr || w->type != GGML_TYPE_Q8_0 || w->ne[0] != K || w->ne[1] <= 0 ||
+                w->ne[2] != 1 || w->ne[3] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+                !ggml_is_contiguous(w) || !ggml_is_contiguous(mm) || ggml_get_src_scale(mm, 0) != nullptr) {
+            return false;
+        }
+        if (tensors_overlap(mm, src1)) {
+            return false;
+        }
+        for (int p = 0; p < m; ++p) {
+            if (tensors_overlap(mm, mms[p])) {
+                return false;
+            }
+        }
+        bool x_padded = false;
+        w_ptrs[m] = ggml_cuda_get_padded_weight(w, stream, &x_padded);
+        if (!x_padded) {
+            return false;
+        }
+    }
+
+    const int n_b32  = (int) (K >> 5);
+    const int nb11_f = (int) (src1->nb[1] / sizeof(float));
+    ggml_cuda_pool_alloc<half2>  yh_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_buf(ctx.pool());
+    const half2  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    const void   * cached_yh = nullptr;
+    if (ctx.y_pack_cache_find(src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2,
+            K, N, N, src1->nb[1], 0, cached_yh, yds_ptr)) {
+        yh_ptr = reinterpret_cast<const half2 *>(cached_yh);
+    } else {
+        const size_t yh_sz  = (size_t) N * (size_t) (K >> 1) * sizeof(half2);
+        const size_t yds_sz = (size_t) N * (size_t) (K >> 4) * sizeof(float2);
+        int slot_idx = -1;
+        void * dst_yh = nullptr;
+        float2 * dst_yds = nullptr;
+        if (ctx.y_pack_cache_reserve(src1, src1->data, ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2,
+                K, N, N, src1->nb[1], 0, yh_sz, yds_sz, slot_idx, dst_yh, dst_yds)) {
+            yh_ptr  = reinterpret_cast<const half2 *>(dst_yh);
+            yds_ptr = dst_yds;
+        } else {
+            yh_buf.alloc((size_t) N * (size_t) (K >> 1));
+            yds_buf.alloc((size_t) N * (size_t) (K >> 4));
+            dst_yh  = yh_buf.get();
+            dst_yds = yds_buf.get();
+            yh_ptr  = yh_buf.get();
+            yds_ptr = yds_buf.get();
+        }
+        const int pack_blocks = ((int) N * n_b32 + 3) / 4;
+        q8_0_pack_y_h2_sm60<<<pack_blocks, 128, 0, stream>>>(
+            (const float *) src1->data, reinterpret_cast<half2 *>(dst_yh), dst_yds, (int) N, n_b32, nb11_f);
+    }
+
+    const int M0     = (int) mm0->src[0]->ne[1];
+    const int nb01_0 = (int) mm0->src[0]->nb[1];
+    const int ldc0   = (int) (mm0->nb[1] / sizeof(float));
+    const int M1     = (int) mm1->src[0]->ne[1];
+    const int nb01_1 = (int) mm1->src[0]->nb[1];
+    const int ldc1   = (int) (mm1->nb[1] / sizeof(float));
+    const int M2     = mm2 ? (int) mm2->src[0]->ne[1] : 0;
+    const int nb01_2 = mm2 ? (int) mm2->src[0]->nb[1] : 0;
+    const int ldc2   = mm2 ? (int) (mm2->nb[1] / sizeof(float)) : 0;
+
+    auto launch_cfg = [&](auto bn_tag, auto rpw_tag, auto warps_tag, auto nm_tag) {
+        constexpr int BN    = decltype(bn_tag)::value;
+        constexpr int RPW   = decltype(rpw_tag)::value;
+        constexpr int WARPS = decltype(warps_tag)::value;
+        constexpr int NM    = decltype(nm_tag)::value;
+        constexpr int RPC   = RPW * WARPS;
+        const int c0 = (M0 + RPC - 1) / RPC;
+        const int c1 = (M1 + RPC - 1) / RPC;
+        const int c2 = (NM == 3) ? ((M2 + RPC - 1) / RPC) : 0;
+        const int g0 = c0;
+        const int g1 = c0 + c1;
+        const int gx = c0 + c1 + c2;
+        q8_0_gemm_multi_hfma2_sm60<BN, RPW, WARPS, NM><<<gx, WARPS * 32, 0, stream>>>(
+            (const uint8_t *) w_ptrs[0], (float *) mm0->data, M0, nb01_0, ldc0, g0,
+            (const uint8_t *) w_ptrs[1], (float *) mm1->data, M1, nb01_1, ldc1, g1,
+            (const uint8_t *) w_ptrs[2], mm2 ? (float *) mm2->data : nullptr, M2, nb01_2, ldc2,
+            yh_ptr, yds_ptr, (int) K);
+    };
+    auto disp_nm = [&](auto bn_tag, auto rpw_tag, auto warps_tag) {
+        if (nm == 3) launch_cfg(bn_tag, rpw_tag, warps_tag, std::integral_constant<int, 3>{});
+        else         launch_cfg(bn_tag, rpw_tag, warps_tag, std::integral_constant<int, 2>{});
+    };
+
+    if (N == 1) {
+        if (M0 >= 6144) disp_nm(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+        else            disp_nm(std::integral_constant<int, 1>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    } else if (N == 2) {
+        disp_nm(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    } else if (N == 3) {
+        disp_nm(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    } else {
+        disp_nm(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    }
+    return true;
+}
+
 // Fused sibling small-M F16/BF16 GEMV pair (e.g. GDN ssm_alpha + ssm_beta) on NV130:
 // halves launches and doubles CTA wave fill on 56 SMs with 128-bit vectorized loads.
 template <int BN, bool IS_BF16>
@@ -9744,6 +10009,8 @@ bool ggml_cuda_try_iq4_q8_smem_sm60(
 #else
 
 bool ggml_cuda_mul_mat_f16_pair(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, ggml_tensor *) { return false; }
+
+bool ggml_cuda_mul_mat_q8_multi(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) { return false; }
 
 bool ggml_cuda_mul_mat_f16_regy_sm60(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *) { return false; }
 

@@ -3822,6 +3822,59 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             i += 1;
             continue;
         }
+        // Gather sibling Q8_0 projections sharing src1 (e.g. wqkv_z + ssm_beta_alpha, Q + K + V).
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i]->src[0]->ne[1] >= 1024 && (cgraph->nodes[i]->src[0]->ne[0] % 128) == 0 &&
+                cgraph->nodes[i]->src[0]->ne[2] == 1 && cgraph->nodes[i]->src[0]->ne[3] == 1 &&
+                cgraph->nodes[i]->src[1]->ne[2] == 1 && cgraph->nodes[i]->src[1]->ne[3] == 1 &&
+                !(i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                  (cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i] || cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i]))) {
+            ggml_tensor * mm0 = cgraph->nodes[i];
+            const ggml_tensor * x_root = meta_view_root(mm0->src[1]);
+            int n_gathered = 1;
+            const int max_k = std::min(i + 48, cgraph->n_nodes);
+            for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
+                ggml_tensor * cand = cgraph->nodes[k];
+                if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
+                        cand->src[0]->type != GGML_TYPE_Q8_0 || cand->src[1] != mm0->src[1] ||
+                        cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
+                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1) {
+                    continue;
+                }
+                if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&
+                        (cgraph->nodes[k + 1]->src[0] == cand || cgraph->nodes[k + 1]->src[1] == cand)) ||
+                    (k + 2 < cgraph->n_nodes && cgraph->nodes[k + 2]->op == GGML_OP_GLU &&
+                        (cgraph->nodes[k + 2]->src[0] == cand || cgraph->nodes[k + 2]->src[1] == cand))) {
+                    continue;
+                }
+                const int dest = i + n_gathered;
+                const ggml_tensor * w_root = meta_view_root(cand->src[0]);
+                bool safe = true;
+                for (int m = dest; m < k && safe; ++m) {
+                    const ggml_tensor * t = cgraph->nodes[m];
+                    if (t == cand->src[0] || t == w_root || t == x_root || meta_view_root(t) == x_root) {
+                        safe = false;
+                        break;
+                    }
+                    if ((t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
+                            (meta_view_root(t->src[1]) == x_root || meta_view_root(t->view_src) == x_root ||
+                             meta_view_root(t->src[1]) == w_root || meta_view_root(t->view_src) == w_root)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe) {
+                    std::rotate(cgraph->nodes + dest, cgraph->nodes + k, cgraph->nodes + k + 1);
+                    ++n_gathered;
+                }
+            }
+            if (n_gathered > 1) {
+                add_alloc_deps(i, i + n_gathered - 1);
+                i += n_gathered - 1;
+                continue;
+            }
+        }
         // Fused MoE shared-expert tail: [UNARY(SIGMOID) [1,N]] -> MUL -> ADD
         if (i + 2 < cgraph->n_nodes &&
                 cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&

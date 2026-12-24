@@ -3484,6 +3484,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
         }
+        // Sibling Q8_0 multi-projection fusion on NV130: 2 or 3 adjacent MUL_MAT(Q8_0, x) sharing src[1].
+        if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                !scaled_mm && node->src[0]->type == GGML_TYPE_Q8_0 && node->src[1]->type == GGML_TYPE_F32) {
+            if (i + 2 < cgraph->n_nodes) {
+                const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out3[] = { i, i + 1, i + 2 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 3) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 3) &&
+                        ggml_cuda_mul_mat_q8_multi(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                    return 2;
+                }
+            }
+            if (i + 1 < cgraph->n_nodes) {
+                const ggml_op ops2[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out2[] = { i, i + 1 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2) &&
+                        ggml_cuda_mul_mat_q8_multi(*cuda_ctx, node, cgraph->nodes[i + 1], nullptr)) {
+                    return 1;
+                }
+            }
+        }
     }
 
     // mul_mat + add
@@ -3707,6 +3729,64 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             params->add_alloc_dep(params->user_data, up->src[2], cgraph->nodes[i + 5]);
             i += 5;
             break;
+        }
+    }
+    if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * mm0 = cgraph->nodes[i];
+            if (mm0->op != GGML_OP_MUL_MAT || mm0->type != GGML_TYPE_F32 ||
+                    mm0->src[0]->type != GGML_TYPE_Q8_0 || mm0->src[1]->type != GGML_TYPE_F32 ||
+                    mm0->src[0]->ne[1] < 1024 || (mm0->src[0]->ne[0] % 128) != 0 ||
+                    mm0->src[0]->ne[2] != 1 || mm0->src[0]->ne[3] != 1 ||
+                    mm0->src[1]->ne[2] != 1 || mm0->src[1]->ne[3] != 1 ||
+                    ggml_get_src_scale(mm0, 0) != nullptr ||
+                    (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                     (cgraph->nodes[i + 2]->src[0] == mm0 || cgraph->nodes[i + 2]->src[1] == mm0))) {
+                continue;
+            }
+            const ggml_tensor * x_root = ggml_cuda_view_root(mm0->src[1]);
+            int n_gathered = 1;
+            const int max_k = std::min(i + 48, cgraph->n_nodes);
+            for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
+                ggml_tensor * cand = cgraph->nodes[k];
+                if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
+                        cand->src[0]->type != GGML_TYPE_Q8_0 || cand->src[1] != mm0->src[1] ||
+                        cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
+                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1 ||
+                        ggml_get_src_scale(cand, 0) != nullptr) {
+                    continue;
+                }
+                if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&
+                        (cgraph->nodes[k + 1]->src[0] == cand || cgraph->nodes[k + 1]->src[1] == cand)) ||
+                    (k + 2 < cgraph->n_nodes && cgraph->nodes[k + 2]->op == GGML_OP_GLU &&
+                        (cgraph->nodes[k + 2]->src[0] == cand || cgraph->nodes[k + 2]->src[1] == cand))) {
+                    continue;
+                }
+                const int dest = i + n_gathered;
+                const ggml_tensor * w_root = ggml_cuda_view_root(cand->src[0]);
+                bool safe = true;
+                for (int m = dest; m < k && safe; ++m) {
+                    const ggml_tensor * t = cgraph->nodes[m];
+                    if (t == cand->src[0] || t == w_root || t == x_root || ggml_cuda_view_root(t) == x_root) {
+                        safe = false;
+                        break;
+                    }
+                    if ((t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
+                            (ggml_cuda_view_root(t->src[1]) == x_root || ggml_cuda_view_root(t->view_src) == x_root ||
+                             ggml_cuda_view_root(t->src[1]) == w_root || ggml_cuda_view_root(t->view_src) == w_root)) {
+                        safe = false;
+                        break;
+                    }
+                }
+                if (safe) {
+                    std::rotate(cgraph->nodes + dest, cgraph->nodes + k, cgraph->nodes + k + 1);
+                    ++n_gathered;
+                }
+            }
+            if (n_gathered > 1) {
+                add_alloc_deps(i, i + n_gathered - 1);
+                i += n_gathered - 1;
+            }
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
