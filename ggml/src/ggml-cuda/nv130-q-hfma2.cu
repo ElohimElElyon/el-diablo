@@ -7927,6 +7927,15 @@ struct q_hfma2_sb_cache {
             if ((b_in_sb & 1) == 0) {
                 qs_v = __ldg(reinterpret_cast<const uint4 *>(blk->qs + 32 * il + w_h * 16));
             }
+        } else if constexpr (TYPE == GGML_TYPE_Q2_0) {
+            const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
+            const int ib       = b32 >> 1;
+            const int iqs_half = b32 & 1;
+            const block_q2_0 * blk = reinterpret_cast<const block_q2_0 *>(row_ptr) + ib;
+            if (iqs_half == 0) {
+                d_raw = __ldg(&blk->d);
+            }
+            iq_q32 = q_hfma2_load_u32_b2(blk->qs + iqs_half * 8 + w_h * 4);
         } else if constexpr (TYPE == GGML_TYPE_IQ4_XS) {
             const uint8_t * __restrict__ row_ptr = mat_ptr + int64_t(row) * nb01;
             const int sb = b32 >> 3;
@@ -7993,17 +8002,10 @@ struct q_hfma2_sb_cache {
             const int sb = b32 >> 3;
             const int ib = b32 & 7;
             const block_iq1_m * blk = reinterpret_cast<const block_iq1_m *>(row_ptr) + sb;
-            const uint16_t * sc = reinterpret_cast<const uint16_t *>(blk->scales);
             if (ib == 0) {
-                const uint16_t sc0 = __ldg(&sc[0]);
-                const uint16_t sc1 = __ldg(&sc[1]);
-                const uint16_t sc2 = __ldg(&sc[2]);
-                const uint16_t sc3 = __ldg(&sc[3]);
-                iq1m_scale_t scale;
-                scale.u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000);
-                d_raw = scale.f16;
+                // Single 8-byte aligned LDG.E.CI.64; unpack deferred to dequant_to_smem (no SB5 stall).
+                iq4_q2 = __ldg(reinterpret_cast<const uint2 *>(blk->scales));
             }
-            iq4_sh = __ldg(&sc[ib >> 1]);
             iq_qh8 = __ldg(&blk->qh[2 * ib + w_h]);
             iq_q32 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(blk->qs + 4 * ib + w_h * 2));
         } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
@@ -8118,6 +8120,19 @@ struct q_hfma2_sb_cache {
                     sW_row[w_h * 8 + k * 2 + 1] = __hfma2(b, h_d, h_m);
                 }
             }
+        } else if constexpr (TYPE == GGML_TYPE_Q2_0) {
+            const half2 h_dw    = __half2half2(d_raw);
+            const half2 h_m1025 = make_half2(-1025.0f, -1025.0f);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t b = (iq_q32 >> (k * 8)) & 0xFFu;
+                const uint32_t ev_bits = (b & 3u) | (((b >> 4) & 3u) << 16);
+                const uint32_t od_bits = ((b >> 2) & 3u) | (((b >> 6) & 3u) << 16);
+                const half2 ev = q_hfma2_u16_bias1024_to_h2(ev_bits, h_m1025);
+                const half2 od = q_hfma2_u16_bias1024_to_h2(od_bits, h_m1025);
+                sW_row[w_h * 8 + k * 2 + 0] = __hmul2(ev, h_dw);
+                sW_row[w_h * 8 + k * 2 + 1] = __hmul2(od, h_dw);
+            }
         } else if constexpr (TYPE == GGML_TYPE_IQ4_XS || TYPE == GGML_TYPE_IQ4_NL) {
             half2 h_dw;
             if constexpr (TYPE == GGML_TYPE_IQ4_NL) {
@@ -8153,7 +8168,8 @@ struct q_hfma2_sb_cache {
             const half2 h_dw    = __float2half2_rn(d_sb * (float) ls);
             const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
             const int qh = (int) iq_qh8;
-            const uint32_t * lut = s_lut ? s_lut : iq3s_grid;
+            // Direct __shared__ LDS.U.32 (eliminates generic 64-bit LD.E + null-check + MEMBAR.CTA).
+            const uint32_t * lut = s_lut;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int il = w_h * 2 + t;
@@ -8179,8 +8195,8 @@ struct q_hfma2_sb_cache {
             const float d = d_sb * (0.5f + (float) (iq_aux >> 28)) * 0.5f;
             const half2 h_dw    = __float2half2_rn(d);
             const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
-            const uint32_t * lut = s_lut  ? s_lut  : iq3xxs_grid;
-            const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+            const uint32_t * lut = s_lut;
+            const uint8_t  * ks  = s_ksgn;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int il = w_h * 2 + t;
@@ -8231,7 +8247,7 @@ struct q_hfma2_sb_cache {
             const half2 h_m1024 = make_half2(-1024.0f, -1024.0f);
             const half2 h_dw    = __float2half2_rn(d);
             const half2 h_off   = __float2half2_rn(d * delta);
-            const uint32_t * lut = s_lut ? s_lut : iq1s_grid_gpu;
+            const uint32_t * lut = s_lut;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int il = w_h * 2 + t;
@@ -8247,14 +8263,21 @@ struct q_hfma2_sb_cache {
         } else if constexpr (TYPE == GGML_TYPE_IQ1_M) {
             const int ib = b32 & 7;
             if (ib == 0) {
-                d_sb = __half2float(d_raw);
+                iq1m_scale_t scale;
+                scale.u16 = (uint16_t)(((iq4_q2.x >> 12) & 0x000Fu) |
+                                       ((iq4_q2.x >> 24) & 0x00F0u) |
+                                       ((iq4_q2.y >>  4) & 0x0F00u) |
+                                       ((iq4_q2.y >> 16) & 0xF000u));
+                d_sb = __half2float(scale.f16);
             }
+            const uint32_t sc_word = (ib & 4) ? iq4_q2.y : iq4_q2.x;
+            const uint32_t sc16    = (ib & 2) ? (sc_word >> 16) : sc_word;
             const int ib16 = 2 * ib + w_h;
-            const float d = d_sb * (float) (2 * ((iq4_sh >> (3 * (ib16 & 3))) & 0x7) + 1);
+            const float d = d_sb * (float) (2 * ((sc16 >> (3 * (ib16 & 3))) & 0x7u) + 1);
             const half2 h_m1024 = make_half2(-1024.0f, -1024.0f);
             const half2 h_dw    = __float2half2_rn(d);
             const uint32_t qhb  = (uint32_t) iq_qh8;
-            const uint32_t * lut = s_lut ? s_lut : iq1s_grid_gpu;
+            const uint32_t * lut = s_lut;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int sh = 4 * t;
@@ -8277,8 +8300,8 @@ struct q_hfma2_sb_cache {
             const float d = d_sb * (0.5f + (float) (iq_aux >> 28)) * 0.25f;
             const half2 h_dw    = __float2half2_rn(d);
             const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
-            const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xxs_grid;
-            const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+            const uint64_t * lut = reinterpret_cast<const uint64_t *>(s_lut);
+            const uint8_t  * ks  = s_ksgn;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const int il = w_h * 2 + t;
@@ -8301,8 +8324,8 @@ struct q_hfma2_sb_cache {
             const float d = d_sb * (0.5f + (float) ((iq_sc8 >> (4 * w_h)) & 0xF)) * 0.25f;
             const half2 h_dw    = __float2half2_rn(d);
             const half2 h_m1152 = make_half2(-1152.0f, -1152.0f);
-            const uint64_t * lut = s_lut  ? reinterpret_cast<const uint64_t *>(s_lut) : iq2xs_grid;
-            const uint8_t  * ks  = s_ksgn ? s_ksgn : ksigns_iq2xs;
+            const uint64_t * lut = reinterpret_cast<const uint64_t *>(s_lut);
+            const uint8_t  * ks  = s_ksgn;
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 const uint32_t qw   = (iq_q32 >> (16 * t)) & 0xFFFFu;
