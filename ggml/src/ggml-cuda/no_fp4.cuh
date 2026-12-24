@@ -38,16 +38,16 @@ __device__ __forceinline__ half2 scale16384_h2() {
 // (each byte holds the exact FP16 high byte [s:0:0:0:e1:e0:m0:0]), then repack.
 // ----------------------------------------------------------------------------
 
-// 13-ALU zero-PRMT even/odd lane unpack for E2M1x8 (u32 = [b3:b2:b1:b0], each byte = [hi:lo]):
+// 11-ALU PRMT even/odd lane unpack for E2M1x8 (u32 = [b3:b2:b1:b0], each byte = [hi:lo]):
 //   lo_e = half2(b0_lo, b2_lo) * 2^-14,  lo_o = half2(b1_lo, b3_lo) * 2^-14
 //   hi_e = half2(b0_hi, b2_hi) * 2^-14,  hi_o = half2(b1_hi, b3_hi) * 2^-14
 __device__ __forceinline__ void no_fp4_e2m1x8_to_half2x4_eo_raw(
         uint32_t u, half2 & lo_e, half2 & lo_o, half2 & hi_e, half2 & hi_o) {
     const uint32_t u_hi = (u & 0x80808080u) | ((u >> 3) & 0x0E0E0E0Eu);
     const uint32_t u_lo = ((u << 4) & 0x80808080u) | ((u << 1) & 0x0E0E0E0Eu);
-    const uint32_t r_le = (u_lo << 8) & 0xFF00FF00u;
+    const uint32_t r_le = __byte_perm(u_lo, 0u, 0x2404u);
     const uint32_t r_lo =  u_lo       & 0xFF00FF00u;
-    const uint32_t r_he = (u_hi << 8) & 0xFF00FF00u;
+    const uint32_t r_he = __byte_perm(u_hi, 0u, 0x2404u);
     const uint32_t r_ho =  u_hi       & 0xFF00FF00u;
     lo_e = *reinterpret_cast<const half2 *>(&r_le);
     hi_e = *reinterpret_cast<const half2 *>(&r_he);

@@ -875,6 +875,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
 #if NV130
     static_assert(!PACK_GLU || (8 * RPW == 16 && BN <= 8 && !SPLIT_K), "PACK_GLU requires 16 rows/CTA, BN <= 8, !SPLIT_K");
     constexpr bool SINGLE_SB    = (BN > 8);
+    constexpr bool DB_Y         = (NO_YD && !SINGLE_SB && BN <= 4);
     constexpr int BLOCK_THREADS = 256;
     constexpr int Y_ITERS       = SINGLE_SB
         ? ((BN * 32 + BLOCK_THREADS - 1) / BLOCK_THREADS)
@@ -891,8 +892,8 @@ static __global__ void fp4_gemm_pair_h2_sm60(
     const int s0          = SPLIT_K ? ((total_steps * sk) / split_k) : 0;
     const int s1          = SPLIT_K ? ((total_steps * (sk + 1)) / split_k) : total_steps;
 
-    __shared__ uint4 sYa[SINGLE_SB ? 1 : 2][BN][32];
-    __shared__ uint4 sYb[SINGLE_SB ? 1 : 2][BN][32];
+    // Unified sY[buf][ab][sb][j][p]: ab=0 -> Ya, ab=1 -> Yb (fixed +0x1000 offset for BN=4).
+    __shared__ uint4 sY[DB_Y ? 2 : 1][2][SINGLE_SB ? 1 : 2][BN][32];
     __shared__ half2 sYd[NO_YD ? 1 : (SINGLE_SB ? 1 : 2)][NO_YD ? 1 : BN][NO_YD ? 1 : 32];
 
     half2 acc[RPW][BN];
@@ -906,14 +907,11 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         }
     }
 
-    const float ws        = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
-    const float ws_f16    = fp4_safe_ws_f16_sm(ws);
-    const float ws_rem    = (ws / ws_f16) * 4.0f;
-    const float gs        = (HAS_GATE && g_scale_ptr) ? __ldg(g_scale_ptr) : 1.0f;
-    const float gs_f16    = HAS_GATE ? fp4_safe_ws_f16_sm(gs) : 1.0f;
-    const float gs_rem    = HAS_GATE ? ((gs / gs_f16) * 4.0f) : 1.0f;
-    const half2 ws_256_h2 = __float2half2_rn(ws_f16 * 256.0f);
-    const half2 sb_256_h2 = __float2half2_rn((HAS_GATE ? gs_f16 : ws_f16) * 256.0f);
+    const float ws_0      = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float ws_f16_0  = fp4_safe_ws_f16_sm(ws_0);
+    const float gs_0      = (HAS_GATE && g_scale_ptr) ? __ldg(g_scale_ptr) : 1.0f;
+    const float gs_f16_0  = HAS_GATE ? fp4_safe_ws_f16_sm(gs_0) : ws_f16_0;
+    const half2 wsg_256   = __floats2half2_rn(ws_f16_0 * 256.0f, gs_f16_0 * 256.0f);
 
     const int      sup_lane = lane_id >> 3;
     const int      k_grp    = lane_id & 7;
@@ -941,7 +939,69 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         }
     }
 
+    auto load_y_full = [&](int buf, int st_step) {
+        const int step_sub0 = st_step << 6;
+        #pragma unroll
+        for (int it = 0; it < Y_ITERS; ++it) {
+            const int idx = threadIdx.x + it * BLOCK_THREADS;
+            if (((BN * 64) % BLOCK_THREADS == 0) || idx < BN * 64) {
+                const int j     = idx >> 6;
+                const int sb    = (idx >> 5) & 1;
+                const int p     = idx & 31;
+                const int s64   = (p << 1) | sb;
+                const int y_idx = y_idx_it[it];
+                if (j < N && (step_sub0 + s64) < n_sub) {
+                    sY[buf][0][sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
+                    sY[buf][1][sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
+                    if constexpr (!NO_YD) {
+                        sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
+                    }
+                } else {
+                    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                    sY[buf][0][sb][j][p] = z4;
+                    sY[buf][1][sb][j][p] = z4;
+                    if constexpr (!NO_YD) {
+                        sYd[sb][j][p] = make_half2(0.0f, 0.0f);
+                    }
+                }
+                y_idx_it[it] = y_idx + 64;
+            }
+        }
+    };
+
+    auto load_pair_at = [&](int p_idx, bool valid_sup, const uint8_t * base_w,
+                            uint4 & qA, uint32_t & dpA, uint4 & qB, uint32_t & dpB) {
+        const int rA_off = HAS_GATE ? p_idx : (p_idx * 2);
+        const int rB_off = HAS_GATE ? p_idx : (p_idx * 2 + 1);
+        if (valid_sup && (row0 + rA_off) < M) {
+            const uint8_t * pA = base_w + uint32_t(rA_off) * u_nb01;
+            const super_nvfp4_x4 * supA = reinterpret_cast<const super_nvfp4_x4 *>(pA);
+            qA  = __ldg(reinterpret_cast<const uint4 *>(supA->qs) + k_grp);
+            dpA = __ldg(&supA->d[k_grp >> 1]);
+            if (HAS_GATE || (row0 + rB_off) < M) {
+                const uint8_t * pB = HAS_GATE ? (pA + g_diff) : (pA + u_nb01);
+                const super_nvfp4_x4 * supB = reinterpret_cast<const super_nvfp4_x4 *>(pB);
+                qB  = __ldg(reinterpret_cast<const uint4 *>(supB->qs) + k_grp);
+                dpB = __ldg(&supB->d[k_grp >> 1]);
+            }
+        }
+    };
+
+    uint4    qA_cur, qB_cur;
+    uint32_t dpA_cur, dpB_cur;
+    if constexpr (DB_Y) {
+        if (s0 < s1) {
+            load_y_full(0, s0);
+            if constexpr (PF_MODE >= 1) {
+                load_pair_at(0, ((s0 << 2) + sup_lane) < n_sup, w_sup0, qA_cur, dpA_cur, qB_cur, dpB_cur);
+            }
+            __syncthreads();
+        }
+    }
+
     for (int step = s0; step < s1; ++step) {
+        const int buf = DB_Y ? ((step - s0) & 1) : 0;
+        const int nbuf = DB_Y ? (buf ^ 1) : 0;
         const int step_sub0 = step << 6;
         auto load_y_single_sb = [&](int sb_off) {
             #pragma unroll
@@ -953,15 +1013,15 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     const int s64   = (p << 1) | sb_off;
                     const int y_idx = y_idx_it[it] + sb_off;
                     if (j < N && (step_sub0 + s64) < n_sub) {
-                        sYa[0][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
-                        sYb[0][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
+                        sY[0][0][0][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
+                        sY[0][1][0][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
                         if constexpr (!NO_YD) {
                             sYd[0][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
                         }
                     } else {
                         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-                        sYa[0][j][p] = z4;
-                        sYb[0][j][p] = z4;
+                        sY[0][0][0][j][p] = z4;
+                        sY[0][1][0][j][p] = z4;
                         if constexpr (!NO_YD) {
                             sYd[0][j][p] = make_half2(0.0f, 0.0f);
                         }
@@ -972,67 +1032,21 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 }
             }
         };
-        if constexpr (SINGLE_SB) {
-            load_y_single_sb(0);
-        } else {
-            #pragma unroll
-            for (int it = 0; it < Y_ITERS; ++it) {
-                const int idx = threadIdx.x + it * BLOCK_THREADS;
-                if (((BN * 64) % BLOCK_THREADS == 0) || idx < BN * 64) {
-                    const int j     = idx >> 6;
-                    const int sb    = (idx >> 5) & 1;
-                    const int p     = idx & 31;
-                    const int s64   = (p << 1) | sb;
-                    const int y_idx = y_idx_it[it];
-                    if (j < N && (step_sub0 + s64) < n_sub) {
-                        sYa[sb][j][p] = __ldg(&y_q[y_idx * 2 + 0]);
-                        sYb[sb][j][p] = __ldg(&y_q[y_idx * 2 + 1]);
-                        if constexpr (!NO_YD) {
-                            sYd[sb][j][p] = __float2half2_rn(__ldg(&y_d[y_idx]) * 0.25f);
-                        }
-                    } else {
-                        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-                        sYa[sb][j][p] = z4;
-                        sYb[sb][j][p] = z4;
-                        if constexpr (!NO_YD) {
-                            sYd[sb][j][p] = make_half2(0.0f, 0.0f);
-                        }
-                    }
-                    y_idx_it[it] = y_idx + 64;
-                }
-            }
-        }
 
         const int  sup_idx   = (step << 2) + sup_lane;
         const bool sup_valid = (sup_idx < n_sup);
 
-        auto load_pair = [&](int p_idx, uint4 & qA, uint32_t & dpA, uint4 & qB, uint32_t & dpB) {
-            qA = make_uint4(0u, 0u, 0u, 0u);
-            qB = make_uint4(0u, 0u, 0u, 0u);
-            dpA = 0u;
-            dpB = 0u;
-            const int rA_off = HAS_GATE ? p_idx : (p_idx * 2);
-            const int rB_off = HAS_GATE ? p_idx : (p_idx * 2 + 1);
-            if (sup_valid && (row0 + rA_off) < M) {
-                const uint8_t * pA = w_sup0 + uint32_t(rA_off) * u_nb01;
-                const super_nvfp4_x4 * supA = reinterpret_cast<const super_nvfp4_x4 *>(pA);
-                qA  = __ldg(reinterpret_cast<const uint4 *>(supA->qs) + k_grp);
-                dpA = __ldg(&supA->d[k_grp >> 1]);
-                if (HAS_GATE || (row0 + rB_off) < M) {
-                    const uint8_t * pB = HAS_GATE ? (pA + g_diff) : (pA + u_nb01);
-                    const super_nvfp4_x4 * supB = reinterpret_cast<const super_nvfp4_x4 *>(pB);
-                    qB  = __ldg(reinterpret_cast<const uint4 *>(supB->qs) + k_grp);
-                    dpB = __ldg(&supB->d[k_grp >> 1]);
-                }
+        if constexpr (!DB_Y) {
+            if constexpr (SINGLE_SB) {
+                load_y_single_sb(0);
+            } else {
+                load_y_full(0, step);
             }
-        };
-
-        uint4    qA_cur = make_uint4(0u, 0u, 0u, 0u), qB_cur = make_uint4(0u, 0u, 0u, 0u);
-        uint32_t dpA_cur = 0u, dpB_cur = 0u;
-        if constexpr (PF_MODE >= 1) {
-            load_pair(0, qA_cur, dpA_cur, qB_cur, dpB_cur);
+            if constexpr (PF_MODE >= 1) {
+                load_pair_at(0, sup_valid, w_sup0, qA_cur, dpA_cur, qB_cur, dpB_cur);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         auto dot_sub_pair = [&](uint32_t uA0, uint32_t uA1, uint32_t uB0, uint32_t uB1,
                                 half2 dwA, half2 dwB, int sb, half2 (&aA)[BN], half2 (&aB)[BN]) {
@@ -1043,7 +1057,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 no_fp4_e2m1x8_to_half2x4_eo_raw(uB0, wB[0], wB[1], wB[2], wB[3]);
                 #pragma unroll
                 for (int j = 0; j < BN; ++j) {
-                    const uint4 yv = sYa[sb][j][lane_id];
+                    const uint4 yv = sY[buf][0][sb][j][lane_id];
                     const half2 * yh = reinterpret_cast<const half2 *>(&yv);
                     half2 tA = __hmul2(wA[0], yh[0]);
                     half2 tB = __hmul2(wB[0], yh[0]);
@@ -1059,7 +1073,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 no_fp4_e2m1x8_to_half2x4_eo_raw(uB1, wB[0], wB[1], wB[2], wB[3]);
                 #pragma unroll
                 for (int j = 0; j < BN; ++j) {
-                    const uint4 yv = sYb[sb][j][lane_id];
+                    const uint4 yv = sY[buf][1][sb][j][lane_id];
                     const half2 * yh = reinterpret_cast<const half2 *>(&yv);
                     half2 tA = haA[j], tB = haB[j];
                     tA = __hfma2(wA[0], yh[0], tA); tB = __hfma2(wB[0], yh[0], tB);
@@ -1081,15 +1095,15 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         if constexpr (SINGLE_SB) {
             static_assert(PAIRS == 1, "SINGLE_SB expects PAIRS == 1");
             if constexpr (PF_MODE == 0) {
-                load_pair(0, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                load_pair_at(0, sup_valid, w_sup0, qA_cur, dpA_cur, qB_cur, dpB_cur);
             }
             const bool active = sup_valid && (row0 < M);
             half2 dwA0 = make_half2(0.0f, 0.0f), dwA1 = make_half2(0.0f, 0.0f);
             half2 dwB0 = make_half2(0.0f, 0.0f), dwB1 = make_half2(0.0f, 0.0f);
             if (active) {
-                const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, ws_256_h2);
+                const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, __low2half2(wsg_256));
                 const half2 dwB01 = (HAS_GATE || (row0 + 1) < M)
-                    ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, sb_256_h2)
+                    ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, __high2half2(wsg_256))
                     : make_half2(0.0f, 0.0f);
                 dwA0 = __low2half2(dwA01);
                 dwA1 = __high2half2(dwA01);
@@ -1112,17 +1126,22 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 }
             }
         } else {
+            if constexpr (DB_Y) {
+                if (step + 1 < s1) {
+                    load_y_full(nbuf, step + 1);
+                }
+            }
             #pragma unroll
             for (int p = 0; p < PAIRS; ++p) {
                 if constexpr (PF_MODE == 0) {
-                    load_pair(p, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                    load_pair_at(p, sup_valid, w_sup0, qA_cur, dpA_cur, qB_cur, dpB_cur);
                 }
                 const int rA_off = HAS_GATE ? p : (p * 2);
                 const int rB_off = HAS_GATE ? p : (p * 2 + 1);
                 if (sup_valid && (row0 + rA_off) < M) {
-                    const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, ws_256_h2);
+                    const half2 dwA01 = fp4_ue4m3x2_to_h2_sel(dpA_cur, perm_sel, __low2half2(wsg_256));
                     const half2 dwB01 = (HAS_GATE || (row0 + rB_off) < M)
-                        ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, sb_256_h2)
+                        ? fp4_ue4m3x2_to_h2_sel(dpB_cur, perm_sel, __high2half2(wsg_256))
                         : make_half2(0.0f, 0.0f);
                     const half2 dwA0 = __low2half2(dwA01);
                     const half2 dwA1 = __high2half2(dwA01);
@@ -1139,17 +1158,31 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 }
                 if constexpr (PF_MODE == 1) {
                     if (p + 1 < PAIRS) {
-                        load_pair(p + 1, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                        load_pair_at(p + 1, sup_valid, w_sup0, qA_cur, dpA_cur, qB_cur, dpB_cur);
+                    } else if constexpr (DB_Y) {
+                        if (step + 1 < s1) {
+                            load_pair_at(0, (((step + 1) << 2) + sup_lane) < n_sup,
+                                         w_sup0 + 4 * sizeof(super_nvfp4_x4), qA_cur, dpA_cur, qB_cur, dpB_cur);
+                        }
                     }
                 }
             }
         }
         w_sup0 += 4 * sizeof(super_nvfp4_x4);
-        __syncthreads();
+        if constexpr (DB_Y && !PACK_GLU) {
+            if (step + 1 < s1) __syncthreads();
+        } else {
+            __syncthreads();
+        }
     }
 
+    const float ws_ep     = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
+    const float ws_rem    = (ws_ep / fp4_safe_ws_f16_sm(ws_ep)) * 4.0f;
+    const float gs_ep     = (HAS_GATE && g_scale_ptr) ? __ldg(g_scale_ptr) : 1.0f;
+    const float gs_rem    = HAS_GATE ? ((gs_ep / fp4_safe_ws_f16_sm(gs_ep)) * 4.0f) : 1.0f;
+
     auto hsum = [](half2 h) { return __low2float(h) + __high2float(h); };
-    float (*s_glu_out)[16] = reinterpret_cast<float (*)[16]>(sYa);
+    float (*s_glu_out)[16] = reinterpret_cast<float (*)[16]>(sY);
     #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if constexpr (BN == 2) {
