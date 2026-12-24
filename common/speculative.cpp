@@ -231,6 +231,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     std::vector<common_params_sampling> smpls_cfg;
 
+    // backend sampler chain per seq, attached to ctx_dft
+    std::vector<llama_sampler *> backend_chains;
+
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -297,6 +300,36 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             throw std::runtime_error("the draft model number of sequences is incompatible with the speculative n_seq");
         }
+
+        // offload draft sampling to the backend (top_k=10 matches CPU sampler, preserves p_min & probabilistic)
+        backend_chains.assign(n_seq, nullptr);
+        if (this->params.backend_sampling) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+
+                if (!llama_set_sampler(ctx_dft, seq_id, chain)) {
+                    SPC_WRN("backend offload failed for seq_id=%d; using CPU sampler\n", (int) seq_id);
+                    llama_sampler_free(chain);
+                    chain = nullptr;
+                }
+                backend_chains[seq_id] = chain;
+            }
+        }
+    }
+
+    ~common_speculative_impl_draft_simple() override {
+        auto * ctx_dft = this->params.ctx_dft;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
+            if (backend_chains[seq_id] == nullptr) {
+                continue;
+            }
+            if (ctx_dft) {
+                llama_set_sampler(ctx_dft, seq_id, nullptr);
+            }
+            llama_sampler_free(backend_chains[seq_id]);
+        }
+        backend_chains.clear();
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
@@ -470,6 +503,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -916,6 +952,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -2598,6 +2637,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -3442,6 +3484,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
+    const bool has_simple_draft = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+        });
+    static const bool opt_simple_single_gpu = []() {
+        const char * v = std::getenv("NV_OPT_DRAFT_SIMPLE_SINGLE_GPU");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
     if (has_block_draft) {
         // Keep tiny block drafts on main_gpu when target uses -sm tensor or TP device groups unless -devd overrides.
         if (has_draft && params_spec.devices.empty() && (result.split_mode == LLAMA_SPLIT_MODE_TENSOR || !result.device_group_sizes.empty())) {
@@ -3453,6 +3504,24 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
+        }
+    } else if (has_simple_draft && opt_simple_single_gpu) {
+        // Avoid slicing small external draft-simple models (<= 1.6 GiB, e.g. 0.8B/1B) across -sm tensor GPUs;
+        // larger drafts (4B+) stay split for aggregate HBM2 bandwidth unless -devd overrides.
+        if (has_draft && params_spec.devices.empty() && (result.split_mode == LLAMA_SPLIT_MODE_TENSOR || !result.device_group_sizes.empty())) {
+            uint64_t total_bytes = 0;
+            bool size_ok = true;
+            for (const auto & p : params.speculative.draft.mparams.get_paths()) {
+                std::ifstream f(p, std::ios::binary | std::ios::ate);
+                if (!f) { size_ok = false; break; }
+                const auto sz = f.tellg();
+                if (sz <= 0) { size_ok = false; break; }
+                total_bytes += (uint64_t) sz;
+            }
+            if (size_ok && total_bytes <= 1600ULL * 1024 * 1024) {
+                result.split_mode = LLAMA_SPLIT_MODE_NONE;
+                result.device_group_sizes.clear();
+            }
         }
     }
 
@@ -3508,7 +3577,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
-            LOG_ERR("%s: failed to create MTP context\n", __func__);
+            LOG_ERR("%s: failed to create draft context\n", __func__);
             return;
         }
 
