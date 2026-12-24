@@ -18,6 +18,15 @@ static __device__ __forceinline__ float fp4_apply_glu(float val, float gate_val,
     }
 }
 
+template <bool FAST_SWIGLU>
+static __device__ __forceinline__ float fp4_apply_glu_t(float val, float gate_val, ggml_glu_op op, float limit) {
+    if constexpr (FAST_SWIGLU) {
+        return val * ggml_cuda_op_silu_single(gate_val);
+    } else {
+        return fp4_apply_glu(val, gate_val, op, limit);
+    }
+}
+
 static __device__ __forceinline__ void fp4_unpack16_eo(uint32_t u0, uint32_t u1, half2 w[8]) {
     no_fp4_e2m1x8_to_half2x4_eo_raw(u0, w[0], w[1], w[2], w[3]);
     no_fp4_e2m1x8_to_half2x4_eo_raw(u1, w[4], w[5], w[6], w[7]);
@@ -849,7 +858,7 @@ static __global__ void fp4_gemm_smem_y_sm60(
 // conflict-free SMEM Y store, aliased s_glu_out, 8-lane warp-shuffle PACK_GLU,
 // and optional fire-and-forget RED.E.ADD.F32 Split-K.
 // ---------------------------------------------------------------------------
-template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false, bool NO_YD = false>
+template <int BN, int RPW, bool HAS_GATE, int PF_MODE, bool PACK_GLU = false, bool SPLIT_K = false, bool NO_YD = false, bool FAST_SWIGLU = false>
 __launch_bounds__(256, (BN <= 4 || (!HAS_GATE && BN <= 5) || (HAS_GATE && RPW == 1 && BN <= 5)) ? 4 : 2)
 static __global__ void fp4_gemm_pair_h2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -1149,7 +1158,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
             if (lane_id < 2 && row0 + r < M && lane_id < N) {
                 const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(lane_id) * n_sub]) * 0.25f) : 1.0f;
                 float val = v * ws_rem * yd_j;
-                if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem * yd_j, glu_op, glu_limit);
+                if constexpr (HAS_GATE) val = fp4_apply_glu_t<FAST_SWIGLU>(val, gv * gs_rem * yd_j, glu_op, glu_limit);
                 if constexpr (SPLIT_K) {
                     if (s0 < s1) atomicAdd(&D_ptr[int64_t(lane_id) * ldc + row0 + r], val);
                 } else {
@@ -1176,7 +1185,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                 if (lane_id < 4 && row0 + r < M && j < N) {
                     const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(j) * n_sub]) * 0.25f) : 1.0f;
                     float val = v * ws_rem * yd_j;
-                    if constexpr (HAS_GATE) val = fp4_apply_glu(val, gv * gs_rem * yd_j, glu_op, glu_limit);
+                    if constexpr (HAS_GATE) val = fp4_apply_glu_t<FAST_SWIGLU>(val, gv * gs_rem * yd_j, glu_op, glu_limit);
                     if constexpr (SPLIT_K) {
                         if (s0 < s1) atomicAdd(&D_ptr[int64_t(j) * ldc + row0 + r], val);
                     } else {
@@ -1209,7 +1218,7 @@ static __global__ void fp4_gemm_pair_h2_sm60(
 //   - HAS_GATE=true,  MPAIR=1: 16 rows/CTA, MIN_BLK=6 (BN<=6) / 4 (BN>=7), optional PACK_GLU
 //   - HAS_GATE=false, MPAIR=2: 32 rows/CTA, MIN_BLK=4 (2x Y register reuse)
 // ---------------------------------------------------------------------------
-template <int BN, bool HAS_GATE, int MPAIR, bool PACK_GLU = false, bool NO_YD = false>
+template <int BN, bool HAS_GATE, int MPAIR, bool PACK_GLU = false, bool NO_YD = false, bool FAST_SWIGLU = false>
 __launch_bounds__(128, (HAS_GATE && BN <= 6) ? 6 : 4)
 static __global__ void fp4_gemm_r1k8_sy_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -1382,7 +1391,7 @@ static __global__ void fp4_gemm_r1k8_sy_sm60(
                     const float yd_j = NO_YD ? (__ldg(&y_d[int64_t(j) * n_sub]) * 0.25f) : 1.0f;
                     float val = v * ws_rem * yd_j;
                     if constexpr (HAS_GATE) {
-                        val = fp4_apply_glu(val, g * gs_rem * yd_j, glu_op, glu_limit);
+                        val = fp4_apply_glu_t<FAST_SWIGLU>(val, g * gs_rem * yd_j, glu_op, glu_limit);
                     }
                     D_ptr[int64_t(j) * ldc + row0 + r] = val;
                     if constexpr (PACK_GLU) {
@@ -3138,14 +3147,35 @@ bool ggml_cuda_mul_mat_fp4(
                     constexpr bool GT    = decltype(gate_tag)::value;
                     constexpr int  MP    = decltype(mpair_tag)::value;
                     constexpr bool PG    = decltype(pack_tag)::value;
+                    const bool fast_sw = GT && (glu_op == GGML_GLU_OP_SWIGLU);
                     if (use_no_yd) {
-                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, true><<<grid_sy, 128, 0, stream>>>(
+                        if constexpr (GT) {
+                            if (fast_sw) {
+                                fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, true, true><<<grid_sy, 128, 0, stream>>>(
+                                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                                    y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                                    w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                                    (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
+                                return;
+                            }
+                        }
+                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, true, false><<<grid_sy, 128, 0, stream>>>(
                             (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                             y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                             w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
                             (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
                     } else {
-                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, false><<<grid_sy, 128, 0, stream>>>(
+                        if constexpr (GT) {
+                            if (fast_sw) {
+                                fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, false, true><<<grid_sy, 128, 0, stream>>>(
+                                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                                    y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                                    w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                                    (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit);
+                                return;
+                            }
+                        }
+                        fp4_gemm_r1k8_sy_sm60<BN_S, GT, MP, PG, false, false><<<grid_sy, 128, 0, stream>>>(
                             (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                             y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                             w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
@@ -3206,9 +3236,20 @@ bool ggml_cuda_mul_mat_fp4(
                 constexpr int  PF   = decltype(pf_tag)::value;
                 constexpr bool PG   = decltype(pack_tag)::value;
                 constexpr bool SK   = decltype(sk_tag)::value;
+                const bool fast_sw = GT && (glu_op == GGML_GLU_OP_SWIGLU);
                 if constexpr (!SK) {
                     if (use_no_yd) {
-                        fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, false, true><<<grid_h2, 256, 0, stream>>>(
+                        if constexpr (GT) {
+                            if (fast_sw) {
+                                fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, false, true, true><<<grid_h2, 256, 0, stream>>>(
+                                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                                    y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                                    w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                                    (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
+                                return;
+                            }
+                        }
+                        fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, false, true, false><<<grid_h2, 256, 0, stream>>>(
                             (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                             y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                             w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
@@ -3216,7 +3257,17 @@ bool ggml_cuda_mul_mat_fp4(
                         return;
                     }
                 }
-                fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, SK, false><<<grid_h2, 256, 0, stream>>>(
+                if constexpr (GT) {
+                    if (fast_sw) {
+                        fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, SK, false, true><<<grid_h2, 256, 0, stream>>>(
+                            (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                            y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
+                            w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
+                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
+                        return;
+                    }
+                }
+                fp4_gemm_pair_h2_sm60<BN_H, RPW, GT, PF, PG, SK, false, false><<<grid_h2, 256, 0, stream>>>(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                     y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                     w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
