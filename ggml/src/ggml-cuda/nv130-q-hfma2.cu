@@ -1883,7 +1883,8 @@ static __global__ void q6k_gemv_sb1_r2_hfma2_sm60(
         const float amax2 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w)));
         const float amax3 = fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w)));
         const float amax16 = fmaxf(fmaxf(amax0, amax1), fmaxf(amax2, amax3));
-        const float inv = (amax16 > 1e-30f) ? __fdividef(32768.0f, amax16) : 0.0f;
+        const float num = (threadIdx.x & 4) ? 2048.0f : 32768.0f;
+        const float inv = (amax16 > 1e-30f) ? __fdividef(num, amax16) : 0.0f;
         const float sum16 = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w))
                           + ((f2.x + f2.y) + (f2.z + f2.w)) + ((f3.x + f3.y) + (f3.z + f3.w));
         uint4 u0, u1;
@@ -1899,7 +1900,7 @@ static __global__ void q6k_gemv_sb1_r2_hfma2_sm60(
         h1[3] = __float22half2_rn(make_float2(f3.y * inv, f3.w * inv));
         sYh[threadIdx.x * 2 + 0] = u0;
         sYh[threadIdx.x * 2 + 1] = u1;
-        sYds[threadIdx.x] = make_float2(amax16, sum16);
+        sYds[threadIdx.x] = make_float2(amax16 * 512.0f, sum16 * 32.0f);
     }
     __syncthreads();
     if (row0 >= M) return;
@@ -1946,42 +1947,50 @@ static __global__ void q6k_gemv_sb1_r2_hfma2_sm60(
     const uint2 sc1_2 = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub1] + sc_u2_off));
     const float d1    = __half2float(__ldg(&sup->d[sub1]));
 
-    auto eval_loaded = [&](uint2 ql_a, uint2 ql_b, uint2 qh_a, uint2 qh_b, uint2 sc2, float d) -> float {
-        const float sc0 = s2f_nocvt((int)(int8_t)(sc2.x >> (sc_byte << 3)));
-        const float sc1 = s2f_nocvt((int)(int8_t)(sc2.y >> (sc_byte << 3)));
-        auto unpack_dot = [&](uint32_t ql, uint32_t qh,
-                              half2 y0_ev, half2 y0_od, half2 y1_ev, half2 y1_od,
-                              half2 & h0, half2 & h1, bool first) {
-            const uint32_t h = qh >> qh_shift;
-            const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-            const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-            const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-            const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
-            const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
-            const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
-            const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
-            const half2 w1_od = *reinterpret_cast<const half2 *>(&r1_od);
-            if (first) {
-                h0 = __hmul2(w0_ev, y0_ev);
-                h1 = __hmul2(w1_ev, y1_ev);
-            } else {
-                h0 = __hfma2(w0_ev, y0_ev, h0);
-                h1 = __hfma2(w1_ev, y1_ev, h1);
-            }
-            h0 = __hfma2(w0_od, y0_od, h0);
-            h1 = __hfma2(w1_od, y1_od, h1);
-        };
-        half2 h0, h1;
-        unpack_dot(ql_a.x, qh_a.x, yh0_0[0], yh0_0[1], yh1_0[0], yh1_0[1], h0, h1, true);
-        unpack_dot(ql_a.y, qh_a.y, yh0_0[2], yh0_0[3], yh1_0[2], yh1_0[3], h0, h1, false);
-        unpack_dot(ql_b.x, qh_b.x, yh0_1[0], yh0_1[1], yh1_1[0], yh1_1[1], h0, h1, false);
-        unpack_dot(ql_b.y, qh_b.y, yh0_1[2], yh0_1[3], yh1_1[2], yh1_1[3], h0, h1, false);
-        const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
-        return d * 32.0f * (sc0 * (ds0.x * dd.x - ds0.y) + sc1 * (ds1.x * dd.y - ds1.y));
+    const int sh_e = 4 - qh_shift;
+    const int sh_o = 4 + qh_shift;
+    half2 h0a, h1a, h0b, h1b;
+    auto unpack_dot = [&](uint32_t ql, uint32_t qh,
+                          half2 y0_ev, half2 y0_od, half2 y1_ev, half2 y1_od,
+                          half2 & h0, half2 & h1, bool first) {
+        const uint32_t t  = ql >> 8;
+        const uint32_t he = qh << sh_e;
+        const uint32_t ho = qh >> sh_o;
+        const uint32_t r0_ev = no_lop3_or_and(he, 0x00300030u, ql & 0x000F000Fu);
+        const uint32_t r0_od = no_lop3_or_and(ho, 0x00300030u, t  & 0x000F000Fu);
+        const uint32_t r1_ev = no_lop3_or_and(he, 0x03000300u, ql & 0x00F000F0u);
+        const uint32_t r1_od = no_lop3_or_and(ho, 0x03000300u, t  & 0x00F000F0u);
+        const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
+        const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
+        const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
+        const half2 w1_od = *reinterpret_cast<const half2 *>(&r1_od);
+        if (first) {
+            h0 = __hmul2(w0_ev, y0_ev);
+            h1 = __hmul2(w1_ev, y1_ev);
+        } else {
+            h0 = __hfma2(w0_ev, y0_ev, h0);
+            h1 = __hfma2(w1_ev, y1_ev, h1);
+        }
+        h0 = __hfma2(w0_od, y0_od, h0);
+        h1 = __hfma2(w1_od, y1_od, h1);
     };
+    unpack_dot(ql0_a.x, qh0_a.x, yh0_0[0], yh0_0[1], yh1_0[0], yh1_0[1], h0a, h1a, true);
+    unpack_dot(ql1_a.x, qh1_a.x, yh0_0[0], yh0_0[1], yh1_0[0], yh1_0[1], h0b, h1b, true);
+    unpack_dot(ql0_a.y, qh0_a.y, yh0_0[2], yh0_0[3], yh1_0[2], yh1_0[3], h0a, h1a, false);
+    unpack_dot(ql1_a.y, qh1_a.y, yh0_0[2], yh0_0[3], yh1_0[2], yh1_0[3], h0b, h1b, false);
+    unpack_dot(ql0_b.x, qh0_b.x, yh0_1[0], yh0_1[1], yh1_1[0], yh1_1[1], h0a, h1a, false);
+    unpack_dot(ql1_b.x, qh1_b.x, yh0_1[0], yh0_1[1], yh1_1[0], yh1_1[1], h0b, h1b, false);
+    unpack_dot(ql0_b.y, qh0_b.y, yh0_1[2], yh0_1[3], yh1_1[2], yh1_1[3], h0a, h1a, false);
+    unpack_dot(ql1_b.y, qh1_b.y, yh0_1[2], yh0_1[3], yh1_1[2], yh1_1[3], h0b, h1b, false);
 
-    const float v0 = warp_reduce_sum<8>(eval_loaded(ql0_a, ql0_b, qh0_a, qh0_b, sc0_2, d0));
-    const float v1 = warp_reduce_sum<8>(eval_loaded(ql1_a, ql1_b, qh1_a, qh1_b, sc1_2, d1));
+    const float2 dda = __half22float2(__hadd2(__lows2half2(h0a, h1a), __highs2half2(h0a, h1a)));
+    const float2 ddb = __half22float2(__hadd2(__lows2half2(h0b, h1b), __highs2half2(h0b, h1b)));
+    const float sc0a = s2f_nocvt((int)(int8_t)(sc0_2.x >> (sc_byte << 3)));
+    const float sc1a = s2f_nocvt((int)(int8_t)(sc0_2.y >> (sc_byte << 3)));
+    const float sc0b = s2f_nocvt((int)(int8_t)(sc1_2.x >> (sc_byte << 3)));
+    const float sc1b = s2f_nocvt((int)(int8_t)(sc1_2.y >> (sc_byte << 3)));
+    const float v0 = warp_reduce_sum<8>(d0 * (sc0a * (ds0.x * dda.x - ds0.y) + sc1a * (ds1.x * dda.y - ds1.y)));
+    const float v1 = warp_reduce_sum<8>(d1 * (sc0b * (ds0.x * ddb.x - ds0.y) + sc1b * (ds1.x * ddb.y - ds1.y)));
     if (t8 == 0) {
         D_exp[row0] = v0;
         if (row0 + 1 < M) D_exp[row0 + 1] = v1;
@@ -2672,22 +2681,44 @@ static bool q6k_try_gemv_n1_sm60(
 }
 
 #if NV130
+template <bool FAST = true>
 static __device__ __forceinline__ void qk_decode_hdr_sm60(
         uint4 hdr, int il, float & d, float & dmin, float & sc0, float & m0, float & sc1, float & m1) {
     const float2 dmf = __half22float2(*reinterpret_cast<const half2 *>(&hdr.x));
     d    = dmf.x;
     dmin = dmf.y;
 
-    const int sh16 = (il & 1) << 4;
-    const uint32_t sy = hdr.y >> sh16;
-    const uint32_t sz = hdr.z >> sh16;
-    const uint32_t sw = hdr.w >> sh16;
-    const uint32_t hi = -static_cast<uint32_t>(il >> 1);
-    const uint32_t lo = ~hi;
-    sc0 = u2f_nocvt((lo & ( sy       & 63u)) | (hi & (( sw        & 0xFu) | ((sy >>  2) & 0x30u))));
-    sc1 = u2f_nocvt((lo & ((sy >> 8) & 63u)) | (hi & (((sw >>  8) & 0xFu) | ((sy >> 10) & 0x30u))));
-    m0  = u2f_nocvt((lo & ( sz       & 63u)) | (hi & (((sw >>  4) & 0xFu) | ((sz >>  2) & 0x30u))));
-    m1  = u2f_nocvt((lo & ((sz >> 8) & 63u)) | (hi & (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u))));
+    if constexpr (FAST) {
+        const uint32_t s_lo  = hdr.y;
+        const uint32_t m_lo  = hdr.z;
+        const uint32_t sm_hi = hdr.w;
+        uint32_t s_p, m_p;
+        if (il < 2) {
+            s_p = s_lo & 0x3F3F3F3Fu;
+            m_p = m_lo & 0x3F3F3F3Fu;
+        } else {
+            s_p = no_lop3_or_and(s_lo >> 2, 0x30303030u, sm_hi & 0x0F0F0F0Fu);
+            m_p = no_lop3_or_and(m_lo >> 2, 0x30303030u, (sm_hi >> 4) & 0x0F0F0F0Fu);
+        }
+        const int sh = (il & 1) << 4;
+        const uint32_t sp = s_p >> sh;
+        const uint32_t mp = m_p >> sh;
+        sc0 = (float) (sp & 0xFFu);
+        sc1 = (float) ((sp >> 8) & 0xFFu);
+        m0  = (float) (mp & 0xFFu);
+        m1  = (float) ((mp >> 8) & 0xFFu);
+    } else {
+        const int sh16 = (il & 1) << 4;
+        const uint32_t sy = hdr.y >> sh16;
+        const uint32_t sz = hdr.z >> sh16;
+        const uint32_t sw = hdr.w >> sh16;
+        const uint32_t hi = -static_cast<uint32_t>(il >> 1);
+        const uint32_t lo = ~hi;
+        sc0 = u2f_nocvt((lo & ( sy       & 63u)) | (hi & (( sw        & 0xFu) | ((sy >>  2) & 0x30u))));
+        sc1 = u2f_nocvt((lo & ((sy >> 8) & 63u)) | (hi & (((sw >>  8) & 0xFu) | ((sy >> 10) & 0x30u))));
+        m0  = u2f_nocvt((lo & ( sz       & 63u)) | (hi & (((sw >>  4) & 0xFu) | ((sz >>  2) & 0x30u))));
+        m1  = u2f_nocvt((lo & ((sz >> 8) & 63u)) | (hi & (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u))));
+    }
 }
 
 static __device__ __forceinline__ void qk_load_y_sb_sm60(
@@ -2925,7 +2956,8 @@ static __global__ void q5k_gemv_sb1_r4_hfma2_sm60(
         const float amax2 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f2.z), fabsf(f2.w)));
         const float amax3 = fmaxf(fmaxf(fabsf(f3.x), fabsf(f3.y)), fmaxf(fabsf(f3.z), fabsf(f3.w)));
         const float amax16 = fmaxf(fmaxf(amax0, amax1), fmaxf(amax2, amax3));
-        const float inv = (amax16 > 1e-30f) ? __fdividef(32768.0f, amax16) : 0.0f;
+        const float num = (threadIdx.x & 2) ? 2048.0f : 32768.0f;
+        const float inv = (amax16 > 1e-30f) ? __fdividef(num, amax16) : 0.0f;
         const float sum16 = ((f0.x + f0.y) + (f0.z + f0.w)) + ((f1.x + f1.y) + (f1.z + f1.w))
                           + ((f2.x + f2.y) + (f2.z + f2.w)) + ((f3.x + f3.y) + (f3.z + f3.w));
         uint4 u0, u1;
@@ -2941,7 +2973,7 @@ static __global__ void q5k_gemv_sb1_r4_hfma2_sm60(
         h1[3] = __float22half2_rn(make_float2(f3.y * inv, f3.w * inv));
         sYh[threadIdx.x * 2 + 0] = u0;
         sYh[threadIdx.x * 2 + 1] = u1;
-        sYds[threadIdx.x] = make_float2(amax16, sum16);
+        sYds[threadIdx.x] = make_float2(amax16 * 512.0f, sum16);
     }
     __syncthreads();
     if (row0 >= M) return;
@@ -2987,30 +3019,30 @@ static __global__ void q5k_gemv_sb1_r4_hfma2_sm60(
         qk_decode_hdr_sm60(h_c, il, d, dmin, sc0, m0, sc1, m1);
 
         half2 le, lo, he, ho;
-        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.x, g_c.x >> h_shift, le, lo, he, ho);
+        no_uint5x8_q5k_to_half2x4_sub_v1_raw(q_c.x, g_c.x >> h_shift, le, lo, he, ho);
         half2 h0 = __hfma2(lo, yh0_0[1], __hmul2(le, yh0_0[0]));
         half2 h1 = __hfma2(ho, yh1_0[1], __hmul2(he, yh1_0[0]));
 
-        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.y, g_c.y >> h_shift, le, lo, he, ho);
+        no_uint5x8_q5k_to_half2x4_sub_v1_raw(q_c.y, g_c.y >> h_shift, le, lo, he, ho);
         h0 = __hfma2(le, yh0_0[2], h0);
         h1 = __hfma2(he, yh1_0[2], h1);
         h0 = __hfma2(lo, yh0_0[3], h0);
         h1 = __hfma2(ho, yh1_0[3], h1);
 
-        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.z, g_c.z >> h_shift, le, lo, he, ho);
+        no_uint5x8_q5k_to_half2x4_sub_v1_raw(q_c.z, g_c.z >> h_shift, le, lo, he, ho);
         h0 = __hfma2(le, yh0_1[0], h0);
         h1 = __hfma2(he, yh1_1[0], h1);
         h0 = __hfma2(lo, yh0_1[1], h0);
         h1 = __hfma2(ho, yh1_1[1], h1);
 
-        no_uint5x8_q5k_to_half2x4_sub_raw(q_c.w, g_c.w >> h_shift, le, lo, he, ho);
+        no_uint5x8_q5k_to_half2x4_sub_v1_raw(q_c.w, g_c.w >> h_shift, le, lo, he, ho);
         h0 = __hfma2(le, yh0_1[2], h0);
         h1 = __hfma2(he, yh1_1[2], h1);
         h0 = __hfma2(lo, yh0_1[3], h0);
         h1 = __hfma2(ho, yh1_1[3], h1);
 
         const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
-        const float v = warp_reduce_sum<8>(d * 16.0f * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y));
+        const float v = warp_reduce_sum<8>(d * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y));
         if (t8 == 0 && row0 + r < M) {
             D_exp[row0 + r] = v;
         }
@@ -3065,7 +3097,6 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
     const int n_b16 = n_sb << 4;
 
     using blk_t = std::conditional_t<IS_Q4_K, block_q4_K, block_q5_K>;
-    constexpr float y_scale = IS_Q4_K ? 8.0f : 16.0f;
 
     const blk_t * W_exp = reinterpret_cast<const blk_t *>(W_ptr + int64_t(expert_id) * nb02);
     const uintptr_t g_diff = HAS_GATE
@@ -3134,9 +3165,9 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
 
         auto unpack4 = [&](uint32_t qs_u, uint32_t qh_u, half2 & le, half2 & lo, half2 & he, half2 & ho) {
             if constexpr (IS_Q4_K) {
-                no_int4x8_to_half2x4_sub_raw(qs_u, le, lo, he, ho);
+                no_int4x8_to_half2x4_sub_v1_raw(qs_u, le, lo, he, ho);
             } else {
-                no_uint5x8_q5k_to_half2x4_sub_raw(qs_u, qh_u >> h_shift, le, lo, he, ho);
+                no_uint5x8_q5k_to_half2x4_sub_v1_raw(qs_u, qh_u >> h_shift, le, lo, he, ho);
             }
         };
 
@@ -3168,7 +3199,8 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
             h1 = __hfma2(ho, yh1_1[3], h1);
 
             const float2 dd = __half22float2(__hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1)));
-            dst_acc += d * y_scale * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
+            // sub_v1 scales: le/lo at 2^-24 (x512 with Y*32768), he/ho at 2^-20 (x32 with Y*32768).
+            dst_acc += d * (sc0 * ds0.x * (dd.x * 512.0f) + sc1 * ds1.x * (dd.y * 32.0f)) - dmin * (m0 * ds0.y + m1 * ds1.y);
         };
 
         #pragma unroll
@@ -3212,6 +3244,7 @@ static __global__ void q5k_gemm_small_n_hfma2_sm60(
     const int row0    = (blockIdx.x * 4 + warp_id) * ROWS;
 
     using blk_t = std::conditional_t<IS_Q4_K, block_q4_K, block_q5_K>;
+    constexpr bool  USE_V1  = (BN <= 6);
     constexpr float y_scale = IS_Q4_K ? 8.0f : 16.0f;
 
     const blk_t * W_exp = reinterpret_cast<const blk_t *>(W_ptr);
@@ -3270,7 +3303,7 @@ static __global__ void q5k_gemm_small_n_hfma2_sm60(
                     qh4 = __ldg(reinterpret_cast<const uint4 *>(blk->qh + qh_byte_off));
                 }
                 float d, dmin, sc0, m0, sc1, m1;
-                qk_decode_hdr_sm60(hdr, il, d, dmin, sc0, m0, sc1, m1);
+                qk_decode_hdr_sm60<USE_V1>(hdr, il, d, dmin, sc0, m0, sc1, m1);
 
                 half2 h0[BN], h1[BN];
                 const uint32_t qss[4] = {qs4.x, qs4.y, qs4.z, qs4.w};
@@ -3279,9 +3312,11 @@ static __global__ void q5k_gemm_small_n_hfma2_sm60(
                 for (int w = 0; w < 4; ++w) {
                     half2 le, lo, he, ho;
                     if constexpr (IS_Q4_K) {
-                        no_int4x8_to_half2x4_sub_raw(qss[w], le, lo, he, ho);
+                        if constexpr (USE_V1) no_int4x8_to_half2x4_sub_v1_raw(qss[w], le, lo, he, ho);
+                        else                  no_int4x8_to_half2x4_sub_raw(qss[w], le, lo, he, ho);
                     } else {
-                        no_uint5x8_q5k_to_half2x4_sub_raw(qss[w], qhs[w] >> h_shift, le, lo, he, ho);
+                        if constexpr (USE_V1) no_uint5x8_q5k_to_half2x4_sub_v1_raw(qss[w], qhs[w] >> h_shift, le, lo, he, ho);
+                        else                  no_uint5x8_q5k_to_half2x4_sub_raw(qss[w], qhs[w] >> h_shift, le, lo, he, ho);
                     }
                     #pragma unroll
                     for (int c = 0; c < BN; ++c) {
@@ -3306,7 +3341,11 @@ static __global__ void q5k_gemm_small_n_hfma2_sm60(
                     const float2 ds0 = sYds[c][b16_loc0];
                     const float2 ds1 = sYds[c][b16_loc1];
                     const float2 dd  = __half22float2(__hadd2(__lows2half2(h0[c], h1[c]), __highs2half2(h0[c], h1[c])));
-                    dst_acc[c] += d * y_scale * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
+                    if constexpr (USE_V1) {
+                        dst_acc[c] += d * (sc0 * ds0.x * (dd.x * 512.0f) + sc1 * ds1.x * (dd.y * 32.0f)) - dmin * (m0 * ds0.y + m1 * ds1.y);
+                    } else {
+                        dst_acc[c] += d * y_scale * (sc0 * ds0.x * dd.x + sc1 * ds1.x * dd.y) - dmin * (m0 * ds0.y + m1 * ds1.y);
+                    }
                 }
             };
 

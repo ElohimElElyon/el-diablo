@@ -89,14 +89,24 @@ __device__ __forceinline__ void no_int4x4_hi_to_half2x2_sub_raw(
     ho = *reinterpret_cast<const half2 *>(&r_ho);
 }
 
+__device__ __forceinline__ uint32_t no_lop3_or_and(uint32_t a, uint32_t b, uint32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    uint32_t r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xea;" : "=r"(r) : "r"(a), "r"(b), "r"(c)); // (a & b) | c
+    return r;
+#else
+    return (a & b) | c;
+#endif
+}
+
 // UINT5 (Q5_K, 0..31 at bits[9..5], value = q5 * 2^-19)
 // Given ql (4 bytes of qs) and h = qh_u32 >> (2 * il)
 __device__ __forceinline__ void no_uint5x4_q5k_lo_to_half2x2_sub_raw(
         uint32_t ql, uint32_t h, half2 & le, half2 & lo) {
     constexpr uint32_t M_LO = 0x01E001E0u;
     constexpr uint32_t M_HI = 0x02000200u;
-    const uint32_t r_le = ((ql << 5) & M_LO) | ((h << 9) & M_HI);
-    const uint32_t r_lo = ((ql >> 3) & M_LO) | ((h << 1) & M_HI);
+    const uint32_t r_le = no_lop3_or_and(h << 9, M_HI, (ql << 5) & M_LO);
+    const uint32_t r_lo = no_lop3_or_and(h << 1, M_HI, (ql >> 3) & M_LO);
     le = *reinterpret_cast<const half2 *>(&r_le);
     lo = *reinterpret_cast<const half2 *>(&r_lo);
 }
@@ -105,8 +115,25 @@ __device__ __forceinline__ void no_uint5x4_q5k_hi_to_half2x2_sub_raw(
         uint32_t ql, uint32_t h, half2 & he, half2 & ho) {
     constexpr uint32_t M_LO = 0x01E001E0u;
     constexpr uint32_t M_HI = 0x02000200u;
-    const uint32_t r_he = ((ql << 1) & M_LO) | ((h << 8) & M_HI);
-    const uint32_t r_ho = ((ql >> 7) & M_LO) | ( h       & M_HI);
+    const uint32_t r_he = no_lop3_or_and(h << 8, M_HI, (ql << 1) & M_LO);
+    const uint32_t r_ho = no_lop3_or_and(h,      M_HI, (ql >> 7) & M_LO);
+    he = *reinterpret_cast<const half2 *>(&r_he);
+    ho = *reinterpret_cast<const half2 *>(&r_ho);
+}
+
+// 1-shift+LOP3 Q5_K unpack into split subnormal scales:
+//   le/lo at 0x001F001F (q5 * 2^-24, pair with Y*32768/amax)
+//   he/ho at 0x01F001F0 (q5 * 2^-20, pair with Y*2048/amax)
+// Caller scales final dot by 512.0f (both yield q5*y/amax * 2^-9).
+__device__ __forceinline__ void no_uint5x8_q5k_to_half2x4_sub_v1_raw(
+        uint32_t ql, uint32_t h, half2 & le, half2 & lo, half2 & he, half2 & ho) {
+    const uint32_t t    = ql >> 8;
+    const uint32_t r_le = no_lop3_or_and(h << 4, 0x00100010u, ql & 0x000F000Fu);
+    const uint32_t r_lo = no_lop3_or_and(h >> 4, 0x00100010u, t  & 0x000F000Fu);
+    const uint32_t r_he = no_lop3_or_and(h << 7, 0x01000100u, ql & 0x00F000F0u);
+    const uint32_t r_ho = no_lop3_or_and(h >> 1, 0x01000100u, t  & 0x00F000F0u);
+    le = *reinterpret_cast<const half2 *>(&r_le);
+    lo = *reinterpret_cast<const half2 *>(&r_lo);
     he = *reinterpret_cast<const half2 *>(&r_he);
     ho = *reinterpret_cast<const half2 *>(&r_ho);
 }
