@@ -4454,21 +4454,26 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
     const int tid    = threadIdx.x;
     const int hw     = tid >> 4;
     const int lane16 = tid & 15;
-    const int row_base = (blockIdx.x * 8 + hw) * 2;
+    const int row_step = gridDim.x * 16;
 
     if (exp_id < 0) {
         if (lane16 == 0) {
             const int tok0 = toks[0];
             const int slot0 = dsts[0] - tok0 * n_used;
             float * D0 = D_ptr + int64_t(slot0) * s1 + int64_t(tok0) * s2;
-            if (row_base + 0 < M) D0[row_base + 0] = 0.0f;
-            if (row_base + 1 < M) D0[row_base + 1] = 0.0f;
+            float * D1 = nullptr;
             if (n_toks > 1) {
                 const int tok1 = toks[1];
                 const int slot1 = dsts[1] - tok1 * n_used;
-                float * D1 = D_ptr + int64_t(slot1) * s1 + int64_t(tok1) * s2;
-                if (row_base + 0 < M) D1[row_base + 0] = 0.0f;
-                if (row_base + 1 < M) D1[row_base + 1] = 0.0f;
+                D1 = D_ptr + int64_t(slot1) * s1 + int64_t(tok1) * s2;
+            }
+            for (int row_base = (blockIdx.x * 8 + hw) * 2; row_base < M; row_base += row_step) {
+                if (row_base + 0 < M) D0[row_base + 0] = 0.0f;
+                if (row_base + 1 < M) D0[row_base + 1] = 0.0f;
+                if (D1 != nullptr) {
+                    if (row_base + 0 < M) D1[row_base + 0] = 0.0f;
+                    if (row_base + 1 < M) D1[row_base + 1] = 0.0f;
+                }
             }
         }
         return;
@@ -4509,6 +4514,7 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
 
     auto run_bn = [&](auto bn_tag) {
         constexpr int B = decltype(bn_tag)::value;
+        for (int row_base = (blockIdx.x * 8 + hw) * 2; row_base < M; row_base += row_step) {
         float ga[2][B] = {}, ua[2][B] = {};
         for (int kbx = sb_off; kbx < n_sb; kbx += 2) {
             const int y_b0 = kbx * 16 + sub * 2;
@@ -4536,9 +4542,9 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
                         const block_iq2_s * blk = reinterpret_cast<const block_iq2_s *>(rp) + kbx;
                         const uint32_t qs32 = q_hfma2_load_u32_b2(blk->qs + 4 * sub);
                         const uint32_t sg32 = q_hfma2_load_u32_b2(blk->qs + QK_K / 8 + 4 * sub);
-                        const int qh = __ldg(&blk->qh[sub]);
-                        const int sc = __ldg(&blk->scales[sub]);
-                        const float d = __half2float(__ldg(&blk->d));
+                        const int qh = __ldcs(&blk->qh[sub]);
+                        const int sc = __ldcs(&blk->scales[sub]);
+                        const float d = __half2float(__ldcs(&blk->d));
                         const float s0 = d * (8.0f * (0.5f + float(sc & 0x0F)));
                         const float s1 = d * (8.0f * (0.5f + float(sc >> 4)));
                         half2 h0[B], h1[B];
@@ -4658,10 +4664,11 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
                 if (lane16 == 0 && row_base + r < M) {
                     const int tok = toks[j];
                     const int slot = dsts[j] - tok * n_used;
-                    D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
-                        q_hfma2_apply_glu(uv, gv, glu_op, glu_limit);
+                        D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
+                            q_hfma2_apply_glu(uv, gv, glu_op, glu_limit);
                 }
             }
+        }
         }
     };
 
@@ -4740,7 +4747,12 @@ static bool iq_try_gemv_glu_sp2_sm60(
             (int) ne02, (int) n_used, (int) n_tok, ids_s1);
     }
 
-    const dim3 grid((unsigned int) m_blocks, (unsigned int) n_slots, 1);
+    // Keep gx=20 for small n_slots (<40) so pp2/pp3 stay full-wave; clamp to 4 for n_slots>=40
+    // (160 CTAs at n_slots=40 fits 1 wave at 3 CTA/SM, cutting 16 KB IQ2_S LUT copies 5x).
+    const int64_t gx_base = (!use_dedup && n_slots >= 40 && m_blocks >= 4)
+        ? std::min<int64_t>(m_blocks, 4)
+        : m_blocks;
+    const dim3 grid((unsigned int) gx_base, (unsigned int) n_slots, 1);
     auto launch = [&](auto type_tag) {
         constexpr ggml_type T = decltype(type_tag)::value;
         if (use_dedup) {
