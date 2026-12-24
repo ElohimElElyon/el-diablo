@@ -87,11 +87,26 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i);
 
-// All chips: Fused GDN norm_gated: RMS_NORM(head=128) * ssm_norm * SILU/SIGMOID(gate) (+ optional FP4 or Q8_1 pack).
-// Eliminates 48 launches/tok on Qwen3.8-27B and 30 launches/tok on Qwen4-35B-A3B.
-bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
-                                       const ggml_cgraph *         cgraph,
-                                       int                         i);
+// All chips: Fused GDN norm_gated: RMS_NORM(head=128) * ssm_norm * SILU/SIGMOID(gate)
+// (+ optional FP4, Q8_1, Y16, or Q8_0_H2 pack; allows optional VIEW before UNARY).
+// Returns nodes_to_skip (3 or 4) on hit, or 0 on fallback.
+int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
+                                      const ggml_cgraph *         cgraph,
+                                      int                         i);
+
+// All chips: Fused strided CONT(3D view) + UNARY(SIGMOID) + MUL (+ optional pack).
+// Eliminates standalone cpy_scalar for interleaved [q|gate] attention output gating.
+// Returns nodes_to_skip (2) on hit, or 0 on fallback.
+int ggml_cuda_try_cont_unary_mul_fused_q8_1(ggml_backend_cuda_context & ctx,
+                                            const ggml_cgraph *         cgraph,
+                                            int                         i);
+
+// All chips: Fused QSA kpool repooling (GET_ROWS + 4-way mean + SCALE + RMS_NORM + MUL + ROPE + SET_ROWS).
+// Replaces 8 tiny kernels/layer (16-17 cgraph nodes) with 1 warp-cooperative kernel.
+// Returns nodes_to_skip (15 or 16) on hit, or 0 on fallback.
+int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
+                                     const ggml_cgraph *         cgraph,
+                                     int                         i);
 
 // All chips: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1..4 on NV130 / N=1 on NV134/NV168)
 // + DSV4_HC_PRE (gated) (+ optional Q8_1 and/or NVFP4 scratch pack).

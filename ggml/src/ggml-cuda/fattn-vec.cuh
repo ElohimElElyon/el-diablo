@@ -1627,7 +1627,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
             !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
             (!f8_kv || ggml_cuda_fattn_tile_f8_aligned(dst->src[1], dst->src[2])) &&
             (!fast_kv || f8_k_aligned)) {
-        const bool can_gqa_f8 = fast_kv && can_gqa;
+        const bool can_gqa_f8 = fast_kv && can_gqa &&
+            q8_gqa_blocks >= int64_t(nv_thresh::fa_q8_gqa_min_blk_per_sm) * nsm;
         auto dispatch_hfma2_n1 = [&](auto ncols2_tag) {
             constexpr int ncols2 = decltype(ncols2_tag)::value;
             if (logit_softcap == 0.0f) ggml_cuda_flash_attn_ext_vec_case_impl_hfma2<D, 1, type_K, type_V, false, ncols2>(ctx, dst);

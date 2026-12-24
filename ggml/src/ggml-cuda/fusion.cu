@@ -3574,9 +3574,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
-    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
-        ggml_cuda_try_gdn_norm_gated_pack(*cuda_ctx, cgraph, i)) {
-        return 3;
+    if (node->op == GGML_OP_GET_ROWS) {
+        const int skip = ggml_cuda_try_kpool_repool_fused(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
+    if (node->op == GGML_OP_CONT) {
+        const int skip = ggml_cuda_try_cont_unary_mul_fused_q8_1(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes) {
+        const int skip = ggml_cuda_try_gdn_norm_gated_pack(*cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {

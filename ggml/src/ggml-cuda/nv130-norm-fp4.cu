@@ -1,4 +1,5 @@
 #include "nv130-norm-fp4.cuh"
+#include "convert.cuh"
 #include "nv-pad.cuh"
 #include "no_int_hfma2.cuh"
 #include "unary.cuh"
@@ -4636,7 +4637,8 @@ static __global__ void q8_0_hc_up_pre_q8_1(
 }
 
 // ---------------------------------------------------------------------------
-// Fused GDN norm_gated: RMS_NORM(ne0=128) * ssm_norm * (SILU|SIGMOID)(gate) (+ optional FP4 or Q8_1 pack).
+// Fused GDN norm_gated: RMS_NORM(ne0=128) * ssm_norm * (SILU|SIGMOID)(gate)
+// (+ optional FP4, Q8_1, Q8_0_H2, or Y16 pack).
 // 1 warp (32 lanes x float4) = 1 head of 128 floats, 0 SMEM, STACK:0.
 // ---------------------------------------------------------------------------
 template <int ACT_MODE, int PACK_MODE>
@@ -4647,8 +4649,10 @@ static __global__ void gdn_norm_gated_pack_f32(
         const float * __restrict__ gate,
         float       * __restrict__ dst,
         void        * __restrict__ pack_q,
-        float       * __restrict__ pack_d,
+        void        * __restrict__ pack_d,
         const int                  n_heads_total,
+        const int                  n_heads_per_tok,
+        const int64_t              gate_tok_stride4,
         const float                eps) {
     const int h    = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
@@ -4657,9 +4661,12 @@ static __global__ void gdn_norm_gated_pack_f32(
     }
 
     const int64_t idx4 = int64_t(h) * 32 + lane;
+    const int tok = h / n_heads_per_tok;
+    const int ih  = h - tok * n_heads_per_tok;
+    const int64_t gidx4 = int64_t(tok) * gate_tok_stride4 + int64_t(ih) * 32 + lane;
     const float4 xv = reinterpret_cast<const float4 *>(x)[idx4];
     const float4 wv = reinterpret_cast<const float4 *>(w)[lane];
-    const float4 gv = reinterpret_cast<const float4 *>(gate)[idx4];
+    const float4 gv = reinterpret_cast<const float4 *>(gate)[gidx4];
 
     float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
     ss += __shfl_xor_sync(0xffffffffu, ss, 16);
@@ -4697,8 +4704,10 @@ static __global__ void gdn_norm_gated_pack_f32(
         const int slot = (g == 1) ? 2 : ((g == 2) ? 1 : g);
         reinterpret_cast<uint2 *>(pack_q)[sub * 4 + slot] = *reinterpret_cast<const uint2 *>(hh);
         if (g == 0) {
-            pack_d[sub] = amax * 2.0f;
+            reinterpret_cast<float *>(pack_d)[sub] = amax * 2.0f;
         }
+#else
+        GGML_UNUSED_VARS(pack_q, pack_d);
 #endif
     } else if constexpr (PACK_MODE == 2) {
         const int g = lane & 7;
@@ -4726,31 +4735,72 @@ static __global__ void gdn_norm_gated_pack_f32(
         if (g == 0) {
             y_q8[ib].ds = make_half2(d, d * sum);
         }
+    } else if constexpr (PACK_MODE == 3 || PACK_MODE == 4) {
+#if NV130
+        const int g = lane & 3;
+        const int64_t sub = int64_t(h) * 8 + (lane >> 2);
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        float sum16 = (r.x + r.y) + (r.z + r.w);
+        sum16 += __shfl_xor_sync(0xffffffffu, sum16, 1);
+        sum16 += __shfl_xor_sync(0xffffffffu, sum16, 2);
+        const float inv = (PACK_MODE == 3)
+            ? ((amax > 0.0f) ? (2048.0f / amax) : 0.0f)
+            : ((amax > 1e-30f) ? __fdividef(32768.0f, amax) : 0.0f);
+        const half2 h0 = __float22half2_rn(make_float2(r.x * inv, r.z * inv));
+        const half2 h1 = __float22half2_rn(make_float2(r.y * inv, r.w * inv));
+        uint32_t u0, u1;
+        memcpy(&u0, &h0, sizeof(uint32_t));
+        memcpy(&u1, &h1, sizeof(uint32_t));
+        reinterpret_cast<uint2 *>(pack_q)[sub * 4 + g] = make_uint2(u0, u1);
+        if (g == 0) {
+            reinterpret_cast<float2 *>(pack_d)[sub] = (PACK_MODE == 3)
+                ? make_float2(amax * 2048.0f, -128.0f * sum16)
+                : make_float2(amax, sum16);
+        }
+#else
+        GGML_UNUSED_VARS(pack_q, pack_d);
+#endif
     }
 }
 
-bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
-                                       const ggml_cgraph *         cgraph,
-                                       int                         i) {
+int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
+                                      const ggml_cgraph *         cgraph,
+                                      int                         i) {
     if (!nv_opt_norm()) {
-        return false;
+        return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
-        return false;
+        return 0;
     }
     if (i + 3 >= cgraph->n_nodes) {
-        return false;
+        return 0;
     }
     static const ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
-    const int out_idx = i + 3;
-    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
-        return false;
+    static const ggml_op ops5[5] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+    int out_idx = i + 3;
+    int n_skip  = 3;
+    const ggml_tensor * un = nullptr;
+    if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
+        un = cgraph->nodes[i + 2];
+    } else if (i + 4 < cgraph->n_nodes) {
+        out_idx = i + 4;
+        if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops5, &out_idx, 1)) {
+            return 0;
+        }
+        un = cgraph->nodes[i + 3];
+        if (un->src[0] != cgraph->nodes[i + 2]) {
+            return 0;
+        }
+        n_skip = 4;
+    } else {
+        return 0;
     }
     const ggml_tensor * rms  = cgraph->nodes[i];
     const ggml_tensor * mulw = cgraph->nodes[i + 1];
-    const ggml_tensor * un   = cgraph->nodes[i + 2];
-    const ggml_tensor * out  = cgraph->nodes[i + 3];
+    const ggml_tensor * out  = cgraph->nodes[out_idx];
 
     const ggml_unary_op uop = ggml_get_unary_op(un);
     int act_mode = 0;
@@ -4759,47 +4809,52 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
     } else if (uop == GGML_UNARY_OP_SIGMOID) {
         act_mode = 2;
     } else {
-        return false;
+        return 0;
     }
 
     const ggml_tensor * x    = rms->src[0];
     const ggml_tensor * w    = (mulw->src[0] == rms) ? mulw->src[1] : (mulw->src[1] == rms ? mulw->src[0] : nullptr);
     const ggml_tensor * gate = un->src[0];
     if (w == nullptr || !((out->src[0] == mulw && out->src[1] == un) || (out->src[1] == mulw && out->src[0] == un))) {
-        return false;
+        return 0;
     }
     if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || out->type != GGML_TYPE_F32) {
-        return false;
+        return 0;
     }
+    const bool gate_contig = ggml_is_contiguous(gate);
+    const bool gate_strided = !gate_contig && ggml_is_contiguous_2(gate) && gate->ne[3] == 1 && ((gate->nb[2] & 15) == 0);
     if (x->ne[0] != 128 || w->ne[0] != 128 || ggml_nelements(w) != 128 ||
             !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, out) ||
-            !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(gate) || !ggml_is_contiguous(out)) {
-        return false;
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(w) || (!gate_contig && !gate_strided) || !ggml_is_contiguous(out)) {
+        return 0;
     }
     if ((((uintptr_t) x->data | (uintptr_t) w->data | (uintptr_t) gate->data | (uintptr_t) out->data) & 15) != 0) {
-        return false;
+        return 0;
     }
     if (hc_span_overlaps(out, w) ||
             (out->data != x->data && hc_span_overlaps(out, x)) ||
-            (out->data != gate->data && hc_span_overlaps(out, gate))) {
-        return false;
+            (gate_strided ? hc_span_overlaps(out, gate) : (out->data != gate->data && hc_span_overlaps(out, gate)))) {
+        return 0;
     }
 
-    const int64_t total_elems   = ggml_nelements(out);
-    const int64_t n_heads_total = total_elems / 128;
+    const int64_t total_elems     = ggml_nelements(out);
+    const int64_t n_heads_total   = total_elems / 128;
+    const int     n_heads_per_tok = (int) x->ne[1];
+    const int64_t gate_tok_str4   = (gate->ne[2] > 1) ? (int64_t) (gate->nb[2] >> 4) : (int64_t) n_heads_per_tok * 32;
 
-    // Look ahead for a downstream NVFP4 or quantized MMVQ consumer of out (e.g. ssm_out).
+    // Look ahead for a downstream NVFP4, Q8_0_H2, Y16, or Q8_1 MMVQ consumer of out (e.g. ssm_out).
     const ggml_tensor * consumer_src1 = nullptr;
     int pack_mode = 0;
-    const bool can_fp4 = nv_is_130(cc) && nv_opt_fp4() && ctx.fp4_yq_scratch != nullptr && ctx.curr_stream_no == 0 &&
-                         (size_t) (total_elems >> 4) <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
-    const bool can_q8  = nv_opt_q() && ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
-                         (size_t) (total_elems / QK8_1) * sizeof(block_q8_1) <= ctx.Q8_1_CACHE_SLOT_BYTES;
-    if (can_fp4 || can_q8) {
+    const bool can_fp4   = nv_is_130(cc) && nv_opt_fp4() && ctx.fp4_yq_scratch != nullptr && ctx.curr_stream_no == 0 &&
+                           (size_t) (total_elems >> 4) <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    const bool can_ypack = nv_is_130(cc) && nv_opt_q() && ctx.curr_stream_no == 0;
+    const bool can_q8    = nv_opt_q() && ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
+                           (size_t) (total_elems / QK8_1) * sizeof(block_q8_1) <= ctx.Q8_1_CACHE_SLOT_BYTES;
+    if (can_fp4 || can_ypack || can_q8) {
         const uintptr_t out_lo = (uintptr_t) out->data;
         const uintptr_t out_hi = out_lo + ggml_nbytes(out);
-        const int scan_end = (i + 12 < cgraph->n_nodes) ? (i + 12) : cgraph->n_nodes;
-        for (int k = i + 4; k < scan_end; ++k) {
+        const int scan_end = (out_idx + 9 < cgraph->n_nodes) ? (out_idx + 9) : cgraph->n_nodes;
+        for (int k = out_idx + 1; k < scan_end; ++k) {
             const ggml_tensor * cand = cgraph->nodes[k];
             if (cand->op == GGML_OP_MUL_MAT) {
                 const ggml_type wt = cand->src[0]->type;
@@ -4809,6 +4864,18 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
                     if (can_fp4 && wt == GGML_TYPE_NVFP4 && s1->ne[1] <= 8 && (s1->ne[0] & 15) == 0) {
                         consumer_src1 = s1;
                         pack_mode = 1;
+                        break;
+                    }
+                    if (can_ypack && wt == GGML_TYPE_Q8_0 && s1->ne[1] <= 8 && (s1->ne[0] & 15) == 0) {
+                        consumer_src1 = s1;
+                        pack_mode = 3;
+                        break;
+                    }
+                    if (can_ypack && (wt == GGML_TYPE_Q4_K || wt == GGML_TYPE_Q5_K || wt == GGML_TYPE_Q6_K ||
+                                      wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q5_0) &&
+                            s1->ne[1] <= 8 && (s1->ne[0] & 15) == 0) {
+                        consumer_src1 = s1;
+                        pack_mode = 4;
                         break;
                     }
                     if (can_q8 && ggml_is_quantized(wt) &&
@@ -4831,14 +4898,16 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
         }
     }
 
-    void  * pack_q = nullptr;
-    float * pack_d = nullptr;
+    ctx.q8_1_cache_invalidate_tensor(out);
+    ctx.y_pack_cache_invalidate_tensor(out);
+
+    void * pack_q = nullptr;
+    void * pack_d = nullptr;
     int lru = -1;
     if (pack_mode == 1) {
         pack_q = ctx.fp4_yq_scratch;
         pack_d = ctx.fp4_yd_scratch;
     } else if (pack_mode == 2) {
-        ctx.q8_1_cache_invalidate_tensor(out);
         for (int s = 0; s < ctx.Q8_1_CACHE_SLOTS; ++s) {
             const auto & slot = ctx.q8_1_cache[s];
             if (lru < 0 || slot.src_data == nullptr ||
@@ -4847,6 +4916,25 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
             }
         }
         pack_q = ctx.q8_1_cache_buf + (size_t) lru * ctx.Q8_1_CACHE_SLOT_BYTES;
+    } else if (pack_mode == 3 || pack_mode == 4) {
+        const int64_t ne10   = consumer_src1->ne[0];
+        const int64_t n_rows = consumer_src1->ne[1];
+        const size_t  n_b16  = (size_t) (ne10 >> 4);
+        const size_t  yh_sz  = (pack_mode == 4)
+            ? ((size_t) n_rows * n_b16 * 2 * sizeof(uint4))
+            : ((size_t) n_rows * (size_t) (ne10 >> 1) * sizeof(half2));
+        const size_t  yds_sz = (size_t) n_rows * n_b16 * sizeof(float2);
+        const auto    pfmt   = (pack_mode == 4)
+            ? ggml_backend_cuda_context::Y_PACK_FMT_Y16
+            : ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2;
+        float2 * yds_ptr = nullptr;
+        if (ctx.y_pack_cache_reserve(out, consumer_src1->data, pfmt,
+                ne10, n_rows, consumer_src1->ne[1], consumer_src1->nb[1], 0,
+                yh_sz, yds_sz, lru, pack_q, yds_ptr)) {
+            pack_d = yds_ptr;
+        } else {
+            pack_mode = 0;
+        }
     }
 
     float eps = 0.0f;
@@ -4858,11 +4946,14 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
         constexpr int PM = decltype(pm_tag)::value;
         gdn_norm_gated_pack_f32<AM, PM><<<grid, 128, 0, ctx.stream()>>>(
             (const float *) x->data, (const float *) w->data, (const float *) gate->data,
-            (float *) out->data, pack_q, pack_d, (int) n_heads_total, eps);
+            (float *) out->data, pack_q, pack_d,
+            (int) n_heads_total, n_heads_per_tok, gate_tok_str4, eps);
     };
     auto dispatch_pm = [&](auto am_tag) {
         if      (pack_mode == 1) launch(am_tag, std::integral_constant<int, 1>{});
         else if (pack_mode == 2) launch(am_tag, std::integral_constant<int, 2>{});
+        else if (pack_mode == 3) launch(am_tag, std::integral_constant<int, 3>{});
+        else if (pack_mode == 4) launch(am_tag, std::integral_constant<int, 4>{});
         else                     launch(am_tag, std::integral_constant<int, 0>{});
     };
     if (act_mode == 1) dispatch_pm(std::integral_constant<int, 1>{});
@@ -4881,7 +4972,668 @@ bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
         slot.n_rows     = consumer_src1->ne[1] * consumer_src1->ne[2] * consumer_src1->ne[3];
         slot.tick       = ++ctx.q8_1_cache_tick;
     }
-    return true;
+    return n_skip;
+}
+
+// ---------------------------------------------------------------------------
+// Fused strided CONT(3D view) + UNARY(SIGMOID) + MUL (+ optional pack).
+// Eliminates standalone cpy_scalar on interleaved [q|gate] attention gating.
+// Y_FMT: -1 = F32 only, 0 = Q8_1, 1 = Y16, 2 = Q8_0_H2, 4 = NVFP4 scratch.
+// ---------------------------------------------------------------------------
+template <int Y_FMT>
+__launch_bounds__(256, 4)
+static __global__ void act_strided_gate_f32(
+        const float * __restrict__ gate_base,
+        const float * __restrict__ cur,
+        float       * __restrict__ dst,
+        void        * __restrict__ pack_q,
+        void        * __restrict__ pack_d,
+        const int                  ncols,
+        const int                  hd4_shift,
+        const int                  hd4_mask,
+        const int64_t              gate_nb1_4,
+        const int64_t              gate_nb2_4) {
+    const int col4   = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row    = blockIdx.y;
+    const int ncols4 = ncols >> 2;
+    if (col4 >= ncols4) {
+        return;
+    }
+
+    const int h = col4 >> hd4_shift;
+    const int c = col4 & hd4_mask;
+    const float4 gv = reinterpret_cast<const float4 *>(gate_base)[int64_t(row) * gate_nb2_4 + int64_t(h) * gate_nb1_4 + c];
+    const float4 mv = reinterpret_cast<const float4 *>(cur + int64_t(row) * ncols)[col4];
+    const float4 r = make_float4(
+        nv_act_q8_sigmoid(gv.x) * mv.x,
+        nv_act_q8_sigmoid(gv.y) * mv.y,
+        nv_act_q8_sigmoid(gv.z) * mv.z,
+        nv_act_q8_sigmoid(gv.w) * mv.w);
+    reinterpret_cast<float4 *>(dst + int64_t(row) * ncols)[col4] = r;
+
+    if constexpr (Y_FMT == 0) {
+        const int lane_g = col4 & 7;
+        const int ib     = row * (ncols4 >> 3) + (col4 >> 3);
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        const float d = amax / 127.0f;
+        const int8_t q0 = (amax == 0.0f) ? 0 : (int8_t) roundf(r.x / d);
+        const int8_t q1 = (amax == 0.0f) ? 0 : (int8_t) roundf(r.y / d);
+        const int8_t q2 = (amax == 0.0f) ? 0 : (int8_t) roundf(r.z / d);
+        const int8_t q3 = (amax == 0.0f) ? 0 : (int8_t) roundf(r.w / d);
+        int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        const uint32_t q4 =
+            ((uint32_t) (uint8_t) q0) |
+            (((uint32_t) (uint8_t) q1) << 8) |
+            (((uint32_t) (uint8_t) q2) << 16) |
+            (((uint32_t) (uint8_t) q3) << 24);
+        block_q8_1 * y_q8 = reinterpret_cast<block_q8_1 *>(pack_q);
+        reinterpret_cast<uint32_t *>(y_q8[ib].qs)[lane_g] = q4;
+        if (lane_g == 0) {
+            y_q8[ib].ds = make_half2(d, d * sum);
+        }
+    } else if constexpr (Y_FMT == 1 || Y_FMT == 2) {
+#if NV130
+        const int g4  = col4 & 3;
+        const int b16 = row * (ncols4 >> 2) + (col4 >> 2);
+        float amax16 = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax16 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 1));
+        amax16 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 2));
+        float sum16 = (r.x + r.y) + (r.z + r.w);
+        sum16 += __shfl_xor_sync(0xffffffffu, sum16, 1);
+        sum16 += __shfl_xor_sync(0xffffffffu, sum16, 2);
+        const float inv = (Y_FMT == 2)
+            ? ((amax16 > 0.0f) ? (2048.0f / amax16) : 0.0f)
+            : ((amax16 > 1e-30f) ? __fdividef(32768.0f, amax16) : 0.0f);
+        const half2 h0 = __float22half2_rn(make_float2(r.x * inv, r.z * inv));
+        const half2 h1 = __float22half2_rn(make_float2(r.y * inv, r.w * inv));
+        uint32_t u0, u1;
+        memcpy(&u0, &h0, sizeof(uint32_t));
+        memcpy(&u1, &h1, sizeof(uint32_t));
+        reinterpret_cast<uint2 *>(pack_q)[int64_t(b16) * 4 + g4] = make_uint2(u0, u1);
+        if (g4 == 0) {
+            reinterpret_cast<float2 *>(pack_d)[b16] = (Y_FMT == 2)
+                ? make_float2(amax16 * 2048.0f, -128.0f * sum16)
+                : make_float2(amax16, sum16);
+        }
+#else
+        GGML_UNUSED_VARS(pack_q, pack_d);
+#endif
+    } else if constexpr (Y_FMT == 4) {
+#if NV130
+        const int g4  = col4 & 3;
+        const int b16 = row * (ncols4 >> 2) + (col4 >> 2);
+        float amax16 = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax16 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 1));
+        amax16 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 2));
+        const float inv_y = (amax16 > 0.0f) ? (8192.0f / amax16) : 0.0f;
+        half2 hh[2];
+        hh[0] = __float22half2_rn(make_float2(r.x * inv_y, r.z * inv_y));
+        hh[1] = __float22half2_rn(make_float2(r.y * inv_y, r.w * inv_y));
+        const int slot = (g4 == 1) ? 2 : ((g4 == 2) ? 1 : g4);
+        reinterpret_cast<uint2 *>(pack_q)[int64_t(b16) * 4 + slot] = *reinterpret_cast<const uint2 *>(hh);
+        if (g4 == 0) {
+            reinterpret_cast<float *>(pack_d)[b16] = amax16 * 2.0f;
+        }
+#else
+        GGML_UNUSED_VARS(pack_q, pack_d);
+#endif
+    }
+}
+
+int ggml_cuda_try_cont_unary_mul_fused_q8_1(ggml_backend_cuda_context & ctx,
+                                            const ggml_cgraph *         cgraph,
+                                            int                         i) {
+    if (!nv_opt_norm()) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+        return 0;
+    }
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    static const ggml_op ops3[3] = { GGML_OP_CONT, GGML_OP_UNARY, GGML_OP_MUL };
+    const int out_idx = i + 2;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out_idx, 1)) {
+        return 0;
+    }
+    const ggml_tensor * cont_node  = cgraph->nodes[i];
+    const ggml_tensor * unary_node = cgraph->nodes[i + 1];
+    const ggml_tensor * mul_node   = cgraph->nodes[i + 2];
+    if (ggml_get_unary_op(unary_node) != GGML_UNARY_OP_SIGMOID || unary_node->src[0] != cont_node) {
+        return 0;
+    }
+    const ggml_tensor * view = cont_node->src[0];
+    const ggml_tensor * cur  = (mul_node->src[0] == unary_node) ? mul_node->src[1]
+                             : ((mul_node->src[1] == unary_node) ? mul_node->src[0] : nullptr);
+    if (view == nullptr || cur == nullptr) {
+        return 0;
+    }
+    if (view->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || mul_node->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (view->nb[0] != sizeof(float) || view->ne[3] != 1 ||
+            (view->ne[0] & 3) != 0 || (view->nb[1] & 15) != 0 || (view->nb[2] & 15) != 0) {
+        return 0;
+    }
+    const int64_t hd4 = view->ne[0] >> 2;
+    if (hd4 <= 0 || (hd4 & (hd4 - 1)) != 0) {
+        return 0;
+    }
+    const int64_t ncols = view->ne[0] * view->ne[1];
+    const int64_t nrows = view->ne[2];
+    if (cont_node->ne[0] != ncols || cont_node->ne[1] != nrows || cont_node->ne[2] != 1 || cont_node->ne[3] != 1 ||
+            !ggml_are_same_shape(cont_node, cur) || !ggml_are_same_shape(cont_node, mul_node) ||
+            !ggml_is_contiguous(cur) || !ggml_is_contiguous(mul_node)) {
+        return 0;
+    }
+    if ((ncols & 31) != 0 || (((uintptr_t) view->data | (uintptr_t) cur->data | (uintptr_t) mul_node->data) & 15) != 0) {
+        return 0;
+    }
+    // Alias check: mul_node must not overlap strided view span; cur may alias mul_node only identically.
+    const uintptr_t out_lo  = (uintptr_t) mul_node->data;
+    const uintptr_t out_hi  = out_lo + ggml_nbytes(mul_node);
+    const uintptr_t view_lo = (uintptr_t) view->data;
+    const size_t    view_span = (nrows > 0 && view->ne[1] > 0)
+        ? ((size_t) (nrows - 1) * view->nb[2] + (size_t) (view->ne[1] - 1) * view->nb[1] + (size_t) view->ne[0] * sizeof(float))
+        : 0;
+    if (view_lo < out_hi && out_lo < view_lo + view_span) {
+        return 0;
+    }
+    if (mul_node->data != cur->data && hc_span_overlaps(mul_node, cur)) {
+        return 0;
+    }
+
+    const int64_t total_elems = ncols * nrows;
+    const ggml_tensor * consumer_src1 = nullptr;
+    int y_fmt = -1;
+    const bool can_fp4   = nv_is_130(cc) && nv_opt_fp4() && ctx.fp4_yq_scratch != nullptr && ctx.curr_stream_no == 0 &&
+                           (size_t) (total_elems >> 4) <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
+    const bool can_ypack = nv_is_130(cc) && nv_opt_q() && ctx.curr_stream_no == 0;
+    const bool can_q8    = nv_opt_q() && ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
+                           (size_t) (total_elems / QK8_1) * sizeof(block_q8_1) <= ctx.Q8_1_CACHE_SLOT_BYTES;
+    if (can_fp4 || can_ypack || can_q8) {
+        const int scan_end = (out_idx + 9 < cgraph->n_nodes) ? (out_idx + 9) : cgraph->n_nodes;
+        for (int k = out_idx + 1; k < scan_end; ++k) {
+            const ggml_tensor * cand = cgraph->nodes[k];
+            if (cand->op == GGML_OP_MUL_MAT) {
+                const ggml_type wt = cand->src[0]->type;
+                const ggml_tensor * s1 = cand->src[1];
+                if (s1->type == GGML_TYPE_F32 && s1->data == mul_node->data && ggml_is_contiguous(s1) &&
+                        s1->ne[0] == ncols && s1->ne[1] == nrows && s1->ne[2] == 1 && s1->ne[3] == 1) {
+                    if (can_fp4 && wt == GGML_TYPE_NVFP4 && nrows <= 8) {
+                        consumer_src1 = s1;
+                        y_fmt = 4;
+                        break;
+                    }
+                    if (can_ypack && wt == GGML_TYPE_Q8_0 && nrows <= 8) {
+                        consumer_src1 = s1;
+                        y_fmt = 2;
+                        break;
+                    }
+                    if (can_ypack && (wt == GGML_TYPE_Q4_K || wt == GGML_TYPE_Q5_K || wt == GGML_TYPE_Q6_K ||
+                                      wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q5_0) && nrows <= 8) {
+                        consumer_src1 = s1;
+                        y_fmt = 1;
+                        break;
+                    }
+                    if (can_q8 && ggml_is_quantized(wt) &&
+                            !(nv_is_130(cc) && (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_MXFP4 || wt == GGML_TYPE_FQ4_256)) &&
+                            nrows <= nv_thresh::q_mmvq_max_batch && (ncols % MATRIX_ROW_PADDING) == 0) {
+                        consumer_src1 = s1;
+                        y_fmt = 0;
+                        break;
+                    }
+                }
+            }
+            if (cand->op != GGML_OP_NONE && cand->op != GGML_OP_RESHAPE && cand->op != GGML_OP_VIEW &&
+                    cand->op != GGML_OP_PERMUTE && cand->op != GGML_OP_TRANSPOSE && cand->data != nullptr) {
+                const uintptr_t clo = (uintptr_t) cand->data;
+                const uintptr_t chi = clo + ggml_nbytes(cand);
+                if (clo < out_hi && out_lo < chi) {
+                    break;
+                }
+            }
+        }
+    }
+
+    ctx.q8_1_cache_invalidate_tensor(mul_node);
+    ctx.y_pack_cache_invalidate_tensor(mul_node);
+
+    void * pack_q = nullptr;
+    void * pack_d = nullptr;
+    int lru = -1;
+    if (y_fmt == 4) {
+        pack_q = ctx.fp4_yq_scratch;
+        pack_d = ctx.fp4_yd_scratch;
+    } else if (y_fmt == 0) {
+        for (int s = 0; s < ctx.Q8_1_CACHE_SLOTS; ++s) {
+            const auto & slot = ctx.q8_1_cache[s];
+            if (lru < 0 || slot.src_data == nullptr ||
+                    (ctx.q8_1_cache[lru].src_data != nullptr && slot.tick < ctx.q8_1_cache[lru].tick)) {
+                lru = s;
+            }
+        }
+        pack_q = ctx.q8_1_cache_buf + (size_t) lru * ctx.Q8_1_CACHE_SLOT_BYTES;
+    } else if (y_fmt == 1 || y_fmt == 2) {
+        const size_t n_b16  = (size_t) (ncols >> 4);
+        const size_t yh_sz  = (y_fmt == 1)
+            ? ((size_t) nrows * n_b16 * 2 * sizeof(uint4))
+            : ((size_t) nrows * (size_t) (ncols >> 1) * sizeof(half2));
+        const size_t yds_sz = (size_t) nrows * n_b16 * sizeof(float2);
+        const auto   pfmt   = (y_fmt == 1)
+            ? ggml_backend_cuda_context::Y_PACK_FMT_Y16
+            : ggml_backend_cuda_context::Y_PACK_FMT_Q8_0_H2;
+        float2 * yds_ptr = nullptr;
+        if (ctx.y_pack_cache_reserve(mul_node, consumer_src1->data, pfmt,
+                ncols, nrows, consumer_src1->ne[1], consumer_src1->nb[1], 0,
+                yh_sz, yds_sz, lru, pack_q, yds_ptr)) {
+            pack_d = yds_ptr;
+        } else {
+            y_fmt = -1;
+        }
+    }
+
+    int hd4_shift = 0;
+    while ((int64_t(1) << hd4_shift) < hd4) {
+        ++hd4_shift;
+    }
+    const int     hd4_mask   = (int) (hd4 - 1);
+    const int64_t gate_nb1_4 = (int64_t) (view->nb[1] >> 4);
+    const int64_t gate_nb2_4 = (int64_t) (view->nb[2] >> 4);
+    const int     ncols4     = (int) (ncols >> 2);
+    const int     tpb        = (ncols4 <= 128) ? 128 : 256;
+    const dim3    grid((unsigned int) ((ncols4 + tpb - 1) / tpb), (unsigned int) nrows, 1);
+
+    auto launch = [&](auto fmt_tag) {
+        constexpr int YF = decltype(fmt_tag)::value;
+        act_strided_gate_f32<YF><<<grid, tpb, 0, ctx.stream()>>>(
+            (const float *) view->data, (const float *) cur->data, (float *) mul_node->data,
+            pack_q, pack_d, (int) ncols, hd4_shift, hd4_mask, gate_nb1_4, gate_nb2_4);
+    };
+    if      (y_fmt == 0) launch(std::integral_constant<int, 0>{});
+    else if (y_fmt == 1) launch(std::integral_constant<int, 1>{});
+    else if (y_fmt == 2) launch(std::integral_constant<int, 2>{});
+    else if (y_fmt == 4) launch(std::integral_constant<int, 4>{});
+    else                 launch(std::integral_constant<int, -1>{});
+
+    if (y_fmt == 4) {
+        ctx.fp4_packed_node = consumer_src1;
+        ctx.fp4_packed_data = consumer_src1->data;
+        ctx.fp4_packed_col_scaled = false;
+    } else if (y_fmt == 0) {
+        auto & slot     = ctx.q8_1_cache[lru];
+        slot.src_data   = consumer_src1->data;
+        slot.src_nbytes = ggml_nbytes(mul_node);
+        slot.src_type   = GGML_TYPE_F32;
+        slot.ne10       = ncols;
+        slot.n_rows     = nrows;
+        slot.tick       = ++ctx.q8_1_cache_tick;
+    }
+    return 2;
+}
+
+// ---------------------------------------------------------------------------
+// Fused QSA kpool repooling:
+// GET_ROWS(kpool=4, dim=128) -> mean -> SCALE -> RMS_NORM -> MUL(w) -> ROPE -> SET_ROWS
+// 1 CTA (64 threads = 2 warps) per pooled entry: thread tid owns RoPE pair (ix0, ix1).
+// ---------------------------------------------------------------------------
+struct nv_kpool_mrope_sections {
+    int v[4];
+};
+
+static __device__ __forceinline__ int nv_kpool_mrope_pos_idx(
+        const int iw, const int channel, const int nchannels,
+        const nv_kpool_mrope_sections sections, const bool is_imrope) {
+    const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
+    const int sec_w     = sections.v[1] + sections.v[0];
+    const int sector    = (iw / 2) % sect_dims;
+    if (is_imrope) {
+        if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
+            return channel + nchannels * 1;
+        } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
+            return channel + nchannels * 2;
+        } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
+            return channel;
+        } else {
+            return channel + nchannels * 3;
+        }
+    } else {
+        if (sector < sections.v[0]) {
+            return channel;
+        } else if (sector < sec_w) {
+            return channel + nchannels * 1;
+        } else if (sector < sec_w + sections.v[2]) {
+            return channel + nchannels * 2;
+        } else {
+            return channel + nchannels * 3;
+        }
+    }
+}
+
+template <typename SrcT, typename DstT>
+__launch_bounds__(64, 4)
+static __global__ void kpool_repool_rope_set_rows_f32(
+        const SrcT * __restrict__ raw_k,
+        const int32_t * __restrict__ pool_flat,
+        const float * __restrict__ norm_w,
+        const int32_t * __restrict__ pos,
+        const float * __restrict__ freq_factors,
+        const int64_t * __restrict__ row_indices,
+        DstT * __restrict__ dst_pooled,
+        const int64_t raw_s01,
+        const int64_t dst_s01,
+        const int     n_new,
+        const float   scale_val,
+        const float   eps,
+        const int     n_dims,
+        const float   freq_scale,
+        const float   ext_factor,
+        const float   attn_factor,
+        const float   corr_lo,
+        const float   corr_hi,
+        const float   theta_scale,
+        const nv_kpool_mrope_sections sections,
+        const bool    is_neox,
+        const bool    is_mrope,
+        const bool    is_imrope) {
+    const int b   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..63
+    if (b >= n_new) {
+        return;
+    }
+
+    const int i0 = 2 * tid;
+    int ix0, ix1;
+    if ((is_neox || is_mrope) && i0 < n_dims) {
+        ix0 = tid;
+        ix1 = tid + (n_dims >> 1);
+    } else {
+        ix0 = i0;
+        ix1 = i0 + 1;
+    }
+
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int64_t ridx = (int64_t) pool_flat[b * 4 + m];
+        const SrcT * row_p = raw_k + ridx * raw_s01;
+        if constexpr (std::is_same_v<SrcT, half>) {
+            s0 += __half2float(row_p[ix0]);
+            s1 += __half2float(row_p[ix1]);
+        } else {
+            s0 += row_p[ix0];
+            s1 += row_p[ix1];
+        }
+    }
+    const float v0 = s0 * scale_val;
+    const float v1 = s1 * scale_val;
+
+    float ss = v0 * v0 + v1 * v1;
+    ss += __shfl_xor_sync(0xffffffffu, ss, 16);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 8);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 4);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 2);
+    ss += __shfl_xor_sync(0xffffffffu, ss, 1);
+
+    __shared__ float s_wsum[2];
+    if ((tid & 31) == 0) {
+        s_wsum[tid >> 5] = ss;
+    }
+    __syncthreads();
+    const float total_ss = s_wsum[0] + s_wsum[1];
+    const float rscale   = rsqrtf(total_ss * (1.0f / 128.0f) + eps);
+
+    const float x0 = rscale * v0 * norm_w[ix0];
+    const float x1 = rscale * v1 * norm_w[ix1];
+
+    float o0 = x0;
+    float o1 = x1;
+    if (i0 < n_dims) {
+        const int pos_idx = is_mrope ? nv_kpool_mrope_pos_idx(i0, b, n_new, sections, is_imrope) : b;
+        const float ff = (freq_factors != nullptr) ? freq_factors[tid] : 1.0f;
+        const float theta_extrap = ((float) pos[pos_idx] * powf(theta_scale, (float) tid)) / ff;
+        float theta_interp = freq_scale * theta_extrap;
+        float theta = theta_interp;
+        float mscale = attn_factor;
+        if (ext_factor != 0.0f) {
+            const float y = ((float) tid - corr_lo) / fmaxf(0.001f, corr_hi - corr_lo);
+            const float ramp_mix = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * ext_factor;
+            theta = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
+        }
+        const float cos_t = cosf(theta) * mscale;
+        const float sin_t = sinf(theta) * mscale;
+        o0 = x0 * cos_t - x1 * sin_t;
+        o1 = x0 * sin_t + x1 * cos_t;
+    }
+
+    DstT * dst_row = dst_pooled + row_indices[b] * dst_s01;
+    if constexpr (std::is_same_v<DstT, uint8_t>) {
+        dst_row[ix0] = ggml_cuda_fp32_to_f8_e4m3(o0);
+        dst_row[ix1] = ggml_cuda_fp32_to_f8_e4m3(o1);
+    } else if constexpr (std::is_same_v<DstT, half>) {
+        dst_row[ix0] = __float2half(o0);
+        dst_row[ix1] = __float2half(o1);
+    } else {
+        dst_row[ix0] = o0;
+        dst_row[ix1] = o1;
+    }
+}
+
+static bool nv_opt_kpool_fuse() {
+    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_KPOOL_FUSE");
+    return v;
+}
+
+int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
+                                     const ggml_cgraph *         cgraph,
+                                     int                         i) {
+    if (!nv_opt_norm() || !nv_opt_kpool_fuse()) {
+        return 0;
+    }
+    if (i + 15 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    static const ggml_op ops16[16] = {
+        GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
+        GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD,
+        GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_ADD,
+        GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_MUL,
+        GGML_OP_RESHAPE, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS
+    };
+    static const ggml_op ops17[17] = {
+        GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
+        GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_VIEW, GGML_OP_ADD,
+        GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_ADD,
+        GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_MUL,
+        GGML_OP_RESHAPE, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_SET_ROWS
+    };
+
+    bool has_cont = false;
+    int out_idx = i + 15;
+    if (ggml_can_fuse_subgraph(cgraph, i, 16, ops16, &out_idx, 1)) {
+        has_cont = false;
+    } else if (i + 16 < cgraph->n_nodes) {
+        out_idx = i + 16;
+        if (!ggml_can_fuse_subgraph(cgraph, i, 17, ops17, &out_idx, 1)) {
+            return 0;
+        }
+        has_cont = true;
+    } else {
+        return 0;
+    }
+
+    const int d = has_cont ? 1 : 0;
+    const ggml_tensor * get_rows = cgraph->nodes[i + 0];
+    const ggml_tensor * reshape1 = cgraph->nodes[i + 1];
+    const ggml_tensor * slice0   = cgraph->nodes[i + 2];
+    const ggml_tensor * p0       = has_cont ? cgraph->nodes[i + 3] : slice0;
+    const ggml_tensor * slice1   = cgraph->nodes[i + 3 + d];
+    const ggml_tensor * add1     = cgraph->nodes[i + 4 + d];
+    const ggml_tensor * slice2   = cgraph->nodes[i + 5 + d];
+    const ggml_tensor * add2     = cgraph->nodes[i + 6 + d];
+    const ggml_tensor * slice3   = cgraph->nodes[i + 7 + d];
+    const ggml_tensor * add3     = cgraph->nodes[i + 8 + d];
+    const ggml_tensor * scale_n  = cgraph->nodes[i + 9 + d];
+    const ggml_tensor * rms_n    = cgraph->nodes[i + 10 + d];
+    const ggml_tensor * mul_n    = cgraph->nodes[i + 11 + d];
+    const ggml_tensor * reshape2 = cgraph->nodes[i + 12 + d];
+    const ggml_tensor * rope_n   = cgraph->nodes[i + 13 + d];
+    const ggml_tensor * reshape3 = cgraph->nodes[i + 14 + d];
+    const ggml_tensor * set_rows = cgraph->nodes[i + 15 + d];
+
+    const ggml_tensor * raw_k     = get_rows->src[0];
+    const ggml_tensor * pool_flat = get_rows->src[1];
+    if (raw_k == nullptr || pool_flat == nullptr) {
+        return 0;
+    }
+    if ((raw_k->type != GGML_TYPE_F16 && raw_k->type != GGML_TYPE_F32) ||
+            raw_k->ne[0] != 128 || raw_k->ne[2] != 1 || raw_k->ne[3] != 1 ||
+            raw_k->nb[0] != ggml_type_size(raw_k->type)) {
+        return 0;
+    }
+    if (pool_flat->type != GGML_TYPE_I32 || !ggml_is_contiguous(pool_flat) ||
+            pool_flat->ne[1] != 1 || pool_flat->ne[2] != 1 || pool_flat->ne[3] != 1 ||
+            (pool_flat->ne[0] & 3) != 0 || pool_flat->ne[0] <= 0) {
+        return 0;
+    }
+    const int64_t n_new = pool_flat->ne[0] >> 2;
+    if (reshape1->src[0] != get_rows || reshape1->ne[0] != 128 || reshape1->ne[1] != 4 ||
+            reshape1->ne[2] != n_new || reshape1->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * slices[4] = { slice0, slice1, slice2, slice3 };
+    for (int m = 0; m < 4; ++m) {
+        if (slices[m]->src[0] != reshape1 || slices[m]->ne[0] != 128 || slices[m]->ne[1] != n_new ||
+                slices[m]->ne[2] != 1 || slices[m]->ne[3] != 1 || slices[m]->nb[1] != reshape1->nb[2] ||
+                (uintptr_t) slices[m]->data != (uintptr_t) reshape1->data + (size_t) m * reshape1->nb[1]) {
+            return 0;
+        }
+    }
+    if (has_cont && p0->src[0] != slice0) {
+        return 0;
+    }
+    auto is_pair = [](const ggml_tensor * n, const ggml_tensor * a, const ggml_tensor * b) {
+        return (n->src[0] == a && n->src[1] == b) || (n->src[0] == b && n->src[1] == a);
+    };
+    if (!is_pair(add1, p0, slice1) || !is_pair(add2, add1, slice2) || !is_pair(add3, add2, slice3)) {
+        return 0;
+    }
+    if (scale_n->src[0] != add3) {
+        return 0;
+    }
+    float scale_val = 0.0f;
+    float scale_bias = 0.0f;
+    memcpy(&scale_val,  scale_n->op_params, sizeof(float));
+    memcpy(&scale_bias, (const float *) scale_n->op_params + 1, sizeof(float));
+    if (scale_bias != 0.0f) {
+        return 0;
+    }
+    if (rms_n->src[0] != scale_n) {
+        return 0;
+    }
+    const ggml_tensor * norm_w = (mul_n->src[0] == rms_n) ? mul_n->src[1]
+                               : ((mul_n->src[1] == rms_n) ? mul_n->src[0] : nullptr);
+    if (norm_w == nullptr || norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
+            norm_w->ne[0] != 128 || ggml_nelements(norm_w) != 128) {
+        return 0;
+    }
+    if (reshape2->src[0] != mul_n || reshape2->ne[0] != 128 || reshape2->ne[1] != 1 ||
+            reshape2->ne[2] != n_new || reshape2->ne[3] != 1) {
+        return 0;
+    }
+    if (rope_n->src[0] != reshape2 || rope_n->src[1] == nullptr ||
+            rope_n->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope_n->src[1])) {
+        return 0;
+    }
+    if (rope_n->src[2] != nullptr && (rope_n->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope_n->src[2]))) {
+        return 0;
+    }
+    const int n_dims     = ((const int32_t *) rope_n->op_params)[1];
+    const int mode       = ((const int32_t *) rope_n->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope_n->op_params)[4];
+    if (n_dims <= 0 || n_dims > 128 || (n_dims & 1) != 0) {
+        return 0;
+    }
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+            mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return 0;
+    }
+    if (reshape3->src[0] != rope_n || reshape3->ne[0] != 128 || reshape3->ne[1] != n_new ||
+            reshape3->ne[2] != 1 || reshape3->ne[3] != 1) {
+        return 0;
+    }
+    if (set_rows->src[0] != reshape3 || set_rows->src[1] == nullptr ||
+            set_rows->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(set_rows->src[1]) ||
+            set_rows->src[1]->ne[0] != n_new || set_rows->ne[0] != 128 ||
+            set_rows->nb[0] != ggml_type_size(set_rows->type)) {
+        return 0;
+    }
+    if (set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F8_E4M3 && set_rows->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (raw_k->data == set_rows->data) {
+        return 0;
+    }
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_n->op_params, sizeof(float));
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    nv_kpool_mrope_sections sections;
+    memcpy(&freq_base,   (const int32_t *) rope_n->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope_n->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope_n->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope_n->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope_n->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope_n->op_params + 10, sizeof(float));
+    memcpy(&sections.v,  (const int32_t *) rope_n->op_params + 11, sizeof(int) * 4);
+
+    float corr_dims[2];
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope_n), corr_dims);
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+    const bool  is_neox     = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    const bool  is_mrope    = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const bool  is_imrope   = (mode == GGML_ROPE_TYPE_IMROPE);
+
+    const int64_t raw_s01 = (int64_t) (raw_k->nb[1] / ggml_type_size(raw_k->type));
+    const int64_t dst_s01 = (int64_t) (set_rows->nb[1] / ggml_type_size(set_rows->type));
+    const int32_t * pool_flat_d = (const int32_t *) pool_flat->data;
+    const float   * norm_w_d    = (const float *) norm_w->data;
+    const int32_t * pos_d       = (const int32_t *) rope_n->src[1]->data;
+    const float   * ff_d        = rope_n->src[2] ? (const float *) rope_n->src[2]->data : nullptr;
+    const int64_t * rep_d       = (const int64_t *) set_rows->src[1]->data;
+
+    const dim3 grid((unsigned int) n_new, 1, 1);
+    auto launch = [&](auto src_tag, auto dst_tag) {
+        using SrcT = decltype(src_tag);
+        using DstT = decltype(dst_tag);
+        kpool_repool_rope_set_rows_f32<SrcT, DstT><<<grid, 64, 0, ctx.stream()>>>(
+            (const SrcT *) raw_k->data, pool_flat_d, norm_w_d, pos_d, ff_d, rep_d,
+            (DstT *) set_rows->data, raw_s01, dst_s01, (int) n_new,
+            scale_val, eps, n_dims, freq_scale, ext_factor, attn_factor,
+            corr_dims[0], corr_dims[1], theta_scale, sections,
+            is_neox, is_mrope, is_imrope);
+    };
+    auto dispatch_dst = [&](auto src_tag) {
+        if      (set_rows->type == GGML_TYPE_F8_E4M3) launch(src_tag, uint8_t{});
+        else if (set_rows->type == GGML_TYPE_F16)     launch(src_tag, half{});
+        else                                          launch(src_tag, float{});
+    };
+    if (raw_k->type == GGML_TYPE_F16) dispatch_dst(half{});
+    else                              dispatch_dst(float{});
+
+    return out_idx - i;
 }
 
 int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
@@ -5337,11 +6089,25 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
 
 #else
 
-bool ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
-                                       const ggml_cgraph *         cgraph,
-                                       int                         i) {
+int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
+                                      const ggml_cgraph *         cgraph,
+                                      int                         i) {
     GGML_UNUSED_VARS(ctx, cgraph, i);
-    return false;
+    return 0;
+}
+
+int ggml_cuda_try_cont_unary_mul_fused_q8_1(ggml_backend_cuda_context & ctx,
+                                            const ggml_cgraph *         cgraph,
+                                            int                         i) {
+    GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
+}
+
+int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
+                                     const ggml_cgraph *         cgraph,
+                                     int                         i) {
+    GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
 }
 
 bool ggml_cuda_try_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
