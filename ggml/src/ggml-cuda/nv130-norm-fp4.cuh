@@ -63,6 +63,9 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
                                    const ggml_cgraph *         cgraph,
                                    int                         i);
 
+// NV130 (sm_60): Optional cached FP16 copy of F32 MoE router weight tensor (freed with buffer).
+const void * ggml_cuda_get_router_f16_weight(const ggml_tensor * t, cudaStream_t stream);
+
 // NV130 (sm_60): Fused MoE weighted reduction + shared-expert gate/up/SwiGLU/down/gate-tail (5 -> 2 kernels).
 // Replaces moe_weighted_reduction, shexp_gate_up, q8_0_pack_y_h2, shexp_down (fixing 50% dead lanes at K=256),
 // and 1-CTA shexp_gate_tail_f32 with two deterministic launches (zero atomicAdd).

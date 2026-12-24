@@ -1102,6 +1102,7 @@ struct ggml_backend_cuda_buffer_context {
     std::mutex pad_mutex;
     std::unordered_set<const void *> inplace_padded;
     std::unordered_set<const void *> never_pad;
+    std::unordered_map<const void *, void *> router_f16_cache;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1109,6 +1110,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        for (auto & kv : router_f16_cache) {
+            CUDA_CHECK(cudaFree(kv.second));
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1257,6 +1261,65 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
         *out_is_padded = true;
     }
     return t->data;
+}
+
+static __global__ void nv_router_f32_to_f16_kernel(
+        const float * __restrict__ src,
+        half        * __restrict__ dst,
+        int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    const float4 f = reinterpret_cast<const float4 *>(src)[i];
+    half2 h0 = __float22half2_rn(make_float2(f.x, f.y));
+    half2 h1 = __float22half2_rn(make_float2(f.z, f.w));
+    uint4 out;
+    out.x = *reinterpret_cast<const uint32_t *>(&h0);
+    out.y = *reinterpret_cast<const uint32_t *>(&h1);
+    reinterpret_cast<uint2 *>(dst)[i] = make_uint2(out.x, out.y);
+}
+
+const void * ggml_cuda_get_router_f16_weight(const ggml_tensor * t, cudaStream_t stream) {
+    if (t == nullptr || t->view_src != nullptr || t->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const ggml_backend_buffer_t buf = t->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf) ||
+        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+    const int64_t n_el = ggml_nelements(t);
+    if (n_el <= 0 || (n_el & 7) != 0 || (((uintptr_t) t->data) & 15) != 0) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (!nv_is_130(cc)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+    auto it = ctx->router_f16_cache.find(t->data);
+    if (it != ctx->router_f16_cache.end()) {
+        return it->second;
+    }
+    ggml_cuda_set_device(ctx->device);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (256ULL << 20)) {
+        return nullptr;
+    }
+    const size_t bytes = (size_t) n_el * sizeof(half);
+    void * f16_ptr = nullptr;
+    if (cudaMalloc(&f16_ptr, bytes) != cudaSuccess) {
+        return nullptr;
+    }
+    const int64_t n4 = n_el >> 2;
+    const int bs = 256;
+    nv_router_f32_to_f16_kernel<<<(int) ((n4 + bs - 1) / bs), bs, 0, stream>>>(
+        (const float *) t->data, (half *) f16_ptr, n4);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ctx->router_f16_cache.emplace(t->data, f16_ptr);
+    return f16_ptr;
 }
 
 bool ggml_cuda_is_padded_weight(const ggml_tensor * t) {

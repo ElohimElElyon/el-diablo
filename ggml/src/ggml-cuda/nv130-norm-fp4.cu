@@ -2189,8 +2189,9 @@ static __global__ void __launch_bounds__(512, 1) shexp_gate_tail_f32(
 // NV130 (sm_60): Cooperative fused F32 MoE router GEMV (M=256, N=1) + fast 1-warp ballot top-k.
 // 128 CTAs x 2 rows/CTA (2.29 waves on 56 SMs, 2x X reuse) + exact FMNMX/ballot/__ffs top-k
 // (skips expf on non-top-k logits when with_norm && norm_bias==0 && s_top >= 256*clamp_val).
+template <bool W_F16>
 static __global__ void __launch_bounds__(128, 8) f32_router_topk_moe_sm60(
-        const float * __restrict__ W,
+        const void  * __restrict__ W,
         const float * __restrict__ X,
         float       * __restrict__ ws_logits,
         int         * __restrict__ retire_ptr,
@@ -2208,19 +2209,42 @@ static __global__ void __launch_bounds__(128, 8) f32_router_topk_moe_sm60(
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int K4   = K >> 2;
 
-    const float4 * x4  = reinterpret_cast<const float4 *>(X);
-    const float4 * w40 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 0) * K);
-    const float4 * w41 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 1) * K);
-
+    const float4 * x4 = reinterpret_cast<const float4 *>(X);
     float s0 = 0.0f, s1 = 0.0f;
-    for (int j = tid; j < K4; j += 128) {
-        const float4 xv = __ldg(&x4[j]);
-        const float4 a0 = __ldg(&w40[j]);
-        const float4 a1 = __ldg(&w41[j]);
-        s0 = fmaf(a0.x, xv.x, fmaf(a0.y, xv.y, fmaf(a0.z, xv.z, fmaf(a0.w, xv.w, s0))));
-        s1 = fmaf(a1.x, xv.x, fmaf(a1.y, xv.y, fmaf(a1.z, xv.z, fmaf(a1.w, xv.w, s1))));
+    if constexpr (W_F16) {
+        const int K8 = K >> 3;
+        const uint4 * w80 = reinterpret_cast<const uint4 *>(static_cast<const half *>(W) + int64_t(row0 + 0) * K);
+        const uint4 * w81 = reinterpret_cast<const uint4 *>(static_cast<const half *>(W) + int64_t(row0 + 1) * K);
+        for (int j = tid; j < K8; j += 128) {
+            const float4 x0 = __ldg(&x4[j * 2 + 0]);
+            const float4 x1 = __ldg(&x4[j * 2 + 1]);
+            const uint4  h0 = __ldg(&w80[j]);
+            const uint4  h1 = __ldg(&w81[j]);
+            const float2 a00 = __half22float2(*reinterpret_cast<const half2 *>(&h0.x));
+            const float2 a01 = __half22float2(*reinterpret_cast<const half2 *>(&h0.y));
+            const float2 a02 = __half22float2(*reinterpret_cast<const half2 *>(&h0.z));
+            const float2 a03 = __half22float2(*reinterpret_cast<const half2 *>(&h0.w));
+            s0 = fmaf(a00.x, x0.x, fmaf(a00.y, x0.y, fmaf(a01.x, x0.z, fmaf(a01.y, x0.w, s0))));
+            s0 = fmaf(a02.x, x1.x, fmaf(a02.y, x1.y, fmaf(a03.x, x1.z, fmaf(a03.y, x1.w, s0))));
+            const float2 b00 = __half22float2(*reinterpret_cast<const half2 *>(&h1.x));
+            const float2 b01 = __half22float2(*reinterpret_cast<const half2 *>(&h1.y));
+            const float2 b02 = __half22float2(*reinterpret_cast<const half2 *>(&h1.z));
+            const float2 b03 = __half22float2(*reinterpret_cast<const half2 *>(&h1.w));
+            s1 = fmaf(b00.x, x0.x, fmaf(b00.y, x0.y, fmaf(b01.x, x0.z, fmaf(b01.y, x0.w, s1))));
+            s1 = fmaf(b02.x, x1.x, fmaf(b02.y, x1.y, fmaf(b03.x, x1.z, fmaf(b03.y, x1.w, s1))));
+        }
+    } else {
+        const int K4 = K >> 2;
+        const float4 * w40 = reinterpret_cast<const float4 *>(static_cast<const float *>(W) + int64_t(row0 + 0) * K);
+        const float4 * w41 = reinterpret_cast<const float4 *>(static_cast<const float *>(W) + int64_t(row0 + 1) * K);
+        for (int j = tid; j < K4; j += 128) {
+            const float4 xv = __ldg(&x4[j]);
+            const float4 a0 = __ldg(&w40[j]);
+            const float4 a1 = __ldg(&w41[j]);
+            s0 = fmaf(a0.x, xv.x, fmaf(a0.y, xv.y, fmaf(a0.z, xv.z, fmaf(a0.w, xv.w, s0))));
+            s1 = fmaf(a1.x, xv.x, fmaf(a1.y, xv.y, fmaf(a1.z, xv.z, fmaf(a1.w, xv.w, s1))));
+        }
     }
 
     __shared__ float sw[2][4];
@@ -2390,8 +2414,18 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     float * ws     = ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS;
     int   * retire = ctx.mmvf_splitk_retire + ctx.curr_stream_no;
-    f32_router_topk_moe_sm60<<<128, 128, 0, ctx.stream()>>>(
-        (const float *) w_gate->data, (const float *) x_in->data,
+    static const bool opt_router_f16 = nv_opt_global() && nv_env_enabled("NV_OPT_ROUTER_F16");
+    if (opt_router_f16 && (w_gate->ne[0] & 7) == 0) {
+        if (const void * w_f16 = ggml_cuda_get_router_f16_weight(w_gate, ctx.stream())) {
+            f32_router_topk_moe_sm60<true><<<128, 128, 0, ctx.stream()>>>(
+                w_f16, (const float *) x_in->data,
+                ws, retire, (float *) weights->data, (int32_t *) ids->data,
+                (int) w_gate->ne[0], n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
+            return true;
+        }
+    }
+    f32_router_topk_moe_sm60<false><<<128, 128, 0, ctx.stream()>>>(
+        w_gate->data, (const float *) x_in->data,
         ws, retire, (float *) weights->data, (int32_t *) ids->data,
         (int) w_gate->ne[0], n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
     return true;
