@@ -906,7 +906,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #endif
 }
 
-template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false, bool HAS_GATE = true>
+template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false, bool HAS_GATE = true, bool CHECK_M = false>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_bt2_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -921,6 +921,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 #if NV130
     static_assert(HAS_GATE || (RPW % 2 == 0), "RPW must be even when !HAS_GATE");
     constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
+    constexpr bool USE_PG2 = (BN == 8 && PAIRS == 4);
     __shared__ uint4 sY[2][BN][64];
     __shared__ half2 sDSx[2][BN][2];
     __shared__ half2 sDSy[2][BN][2];
@@ -944,7 +945,10 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         for (int c = 0; c < BN; ++c)
             acc[p][c] = make_half2(0.0f, 0.0f);
 
-    const int64_t w_row0 = HAS_GATE ? (int64_t) row0 : (int64_t) (row0 + is_B);
+    // Caller guarantees M % RPW == 0 or (CHECK_M && M % RPW == 0 is not required, only M % 8 == 0 when USE_PG2).
+    // When CHECK_M and row0 >= M, clamp base row to 0 (safe read, epilogue skips store).
+    const int safe_row0 = (CHECK_M && row0 >= M) ? 0 : row0;
+    const int64_t w_row0 = HAS_GATE ? (int64_t) safe_row0 : (int64_t) (safe_row0 + is_B);
     const uint8_t * Wp_base = ((HAS_GATE && is_B) ? G_qs : W_qs) + w_row0 * row_qs_stride + (sub_lane << 4);
     const half2   * Dp_base = ((HAS_GATE && is_B) ? G_do : W_do) + w_row0 * n_blk;
     const uint32_t pair_qs_stride = HAS_GATE ? row_qs_stride : (2u * row_qs_stride);
@@ -999,10 +1003,11 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 
     int st = 0;
 
+    const half2 k32 = __float2half2_rn(32.0f);
     for (int b0 = 0; b0 < n_blk; b0 += 2) {
-        // Deferred STS: issue next LDG into registers before compute to hide DRAM latency
         const int next_b0 = b0 + 2;
         const bool has_next = (next_b0 < n_blk);
+        const int nst = st ^ 1;
         uint4 next_y_val[Y_ITERS];
         bool fetch_y = false;
         int next_c = 0, next_rem = 0;
@@ -1010,7 +1015,39 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         bool fetch_ds = false;
         int next_ds_c = 0, next_ds_lb = 0;
 
-        if (has_next) {
+        if constexpr (USE_PG2) {
+            // Write next tile straight to sY[nst] to avoid holding next_y_val regs alongside PG=2 pairs
+            if (has_next) {
+                const int next_nb = min(2, n_blk - next_b0);
+                const int n_u4 = next_nb << 5;
+                const int yr  = tid & 63;
+                const int yc0 = tid >> 6;
+                if (yr < n_u4) {
+#pragma unroll
+                    for (int yi = 0; yi < Y_ITERS; ++yi) {
+                        const int c = yc0 + yi * 4;
+                        if (c < BN) {
+                            if constexpr (CHECK_N) {
+                                sY[nst][c][yr] = (c < N) ? __ldg(&yh[(c * n_blk + next_b0) * 32 + yr]) : make_uint4(0, 0, 0, 0);
+                            } else {
+                                sY[nst][c][yr] = __ldg(&yh[(c * n_blk + next_b0) * 32 + yr]);
+                            }
+                        }
+                    }
+                }
+                if (tid < BN * 2) {
+                    const int c = tid >> 1, lb = tid & 1;
+                    if (lb < next_nb && (!CHECK_N || c < N)) {
+                        const float2 ds = __ldg(&yds[c * n_blk + next_b0 + lb]);
+                        sDSx[nst][c][lb] = __float2half2_rn(ds.x);
+                        sDSy[nst][c][lb] = __floats2half2_rn(ds.y, 0.0f);
+                    } else {
+                        sDSx[nst][c][lb] = make_half2(0.0f, 0.0f);
+                        sDSy[nst][c][lb] = make_half2(0.0f, 0.0f);
+                    }
+                }
+            }
+        } else if (has_next) {
             const int next_nb = min(2, n_blk - next_b0);
             const int n_u4 = next_nb << 5;
             if constexpr (BN <= 4) {
@@ -1058,62 +1095,111 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         if (b < n_blk) {
             const int y_off = blk_lane * 32 + sub_lane;
             const uint32_t b_off = (uint32_t) b << 7;
+            if constexpr (USE_PG2) {
+                // PG=2 loop flip: each LDS.128 feeds 2 rows (halves SMEM traffic at REG<=126, STACK:0)
 #pragma unroll
-            for (int p = 0; p < PAIRS; ++p) {
-                const uint4 q = (BN <= 4)
-                    ? __ldg(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * pair_qs_stride + b_off))
-                    : __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * pair_qs_stride + b_off));
-                const half2 doh = (BN <= 4)
-                    ? __ldg(Dp_base + p * pair_do_stride + b)
-                    : __ldcs(Dp_base + p * pair_do_stride + b);
-                half2 h[BN];
-#pragma unroll
-                for (int c = 0; c < BN; ++c) h[c] = make_half2(0.0f, 0.0f);
-                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    half2 le, lo, he, ho;
-                    no_int4x8_to_half2x4_sub_v1_raw(qw[wi], le, lo, he, ho);
+                for (int p0 = 0; p0 < PAIRS; p0 += 2) {
+                    const uint4 q0 = __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) (p0 + 0) * pair_qs_stride + b_off));
+                    const uint4 q1 = __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) (p0 + 1) * pair_qs_stride + b_off));
+                    const half2 d0 = __ldcs(Dp_base + (p0 + 0) * pair_do_stride + b);
+                    const half2 d1 = __ldcs(Dp_base + (p0 + 1) * pair_do_stride + b);
+                    half2 h0[BN], h1[BN];
 #pragma unroll
                     for (int c = 0; c < BN; ++c) {
-                        const uint4 y = sY[st][c][y_off + wi * 8];
-                        h[c] = __hfma2(le, *reinterpret_cast<const half2 *>(&y.x), h[c]);
-                        h[c] = __hfma2(lo, *reinterpret_cast<const half2 *>(&y.y), h[c]);
-                        h[c] = __hfma2(he, *reinterpret_cast<const half2 *>(&y.z), h[c]);
-                        h[c] = __hfma2(ho, *reinterpret_cast<const half2 *>(&y.w), h[c]);
+                        h0[c] = make_half2(0.0f, 0.0f);
+                        h1[c] = make_half2(0.0f, 0.0f);
+                    }
+                    const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
+                    const uint32_t w1[4] = {q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+                        half2 a0, a1, a2, a3, b0_, b1_, b2_, b3_;
+                        no_int4x8_to_half2x4_sub_v1_raw(w0[wi], a0, a1, a2, a3);
+                        no_int4x8_to_half2x4_sub_v1_raw(w1[wi], b0_, b1_, b2_, b3_);
+#pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint4 y = sY[st][c][y_off + wi * 8];
+                            const half2 yx = *reinterpret_cast<const half2 *>(&y.x);
+                            const half2 yy = *reinterpret_cast<const half2 *>(&y.y);
+                            const half2 yz = *reinterpret_cast<const half2 *>(&y.z);
+                            const half2 yw = *reinterpret_cast<const half2 *>(&y.w);
+                            h0[c] = __hfma2(a0, yx, h0[c]); h1[c] = __hfma2(b0_, yx, h1[c]);
+                            h0[c] = __hfma2(a1, yy, h0[c]); h1[c] = __hfma2(b1_, yy, h1[c]);
+                            h0[c] = __hfma2(a2, yz, h0[c]); h1[c] = __hfma2(b2_, yz, h1[c]);
+                            h0[c] = __hfma2(a3, yw, h0[c]); h1[c] = __hfma2(b3_, yw, h1[c]);
+                        }
+                    }
+                    const half2 dl0 = __low2half2(d0), d32_0 = __hmul2(dl0, k32), o0 = __hmul2(dl0, __high2half2(d0));
+                    const half2 dl1 = __low2half2(d1), d32_1 = __hmul2(dl1, k32), o1 = __hmul2(dl1, __high2half2(d1));
+#pragma unroll
+                    for (int c = 0; c < BN; ++c) {
+                        const half2 sx = sDSx[st][c][blk_lane];
+                        const half2 sy = sDSy[st][c][blk_lane];
+                        half2 t0 = __hfma2(__hmul2(h0[c], d32_0), sx, acc[p0 + 0][c]);
+                        half2 t1 = __hfma2(__hmul2(h1[c], d32_1), sx, acc[p0 + 1][c]);
+                        if (is_s0) {
+                            t0 = __hfma2(o0, sy, t0);
+                            t1 = __hfma2(o1, sy, t1);
+                        }
+                        acc[p0 + 0][c] = t0;
+                        acc[p0 + 1][c] = t1;
                     }
                 }
-                const half2 d = __low2half2(doh);
-                const half2 o = __hmul2(d, __high2half2(doh));
-                const half2 k32 = __float2half2_rn(32.0f);
+            } else {
 #pragma unroll
-                for (int c = 0; c < BN; ++c) {
-                    half2 t = __hfma2(__hmul2(__hmul2(h[c], k32), d), sDSx[st][c][blk_lane], acc[p][c]);
-                    if (is_s0) t = __hfma2(o, sDSy[st][c][blk_lane], t);
-                    acc[p][c] = t;
+                for (int p = 0; p < PAIRS; ++p) {
+                    const uint4 q = __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * pair_qs_stride + b_off));
+                    const half2 doh = __ldcs(Dp_base + p * pair_do_stride + b);
+                    half2 h[BN];
+#pragma unroll
+                    for (int c = 0; c < BN; ++c) h[c] = make_half2(0.0f, 0.0f);
+                    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+                    for (int wi = 0; wi < 4; ++wi) {
+                        half2 le, lo, he, ho;
+                        no_int4x8_to_half2x4_sub_v1_raw(qw[wi], le, lo, he, ho);
+#pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint4 y = sY[st][c][y_off + wi * 8];
+                            h[c] = __hfma2(le, *reinterpret_cast<const half2 *>(&y.x), h[c]);
+                            h[c] = __hfma2(lo, *reinterpret_cast<const half2 *>(&y.y), h[c]);
+                            h[c] = __hfma2(he, *reinterpret_cast<const half2 *>(&y.z), h[c]);
+                            h[c] = __hfma2(ho, *reinterpret_cast<const half2 *>(&y.w), h[c]);
+                        }
+                    }
+                    const half2 d = __low2half2(doh);
+                    const half2 d32 = __hmul2(d, k32);
+                    const half2 o = __hmul2(d, __high2half2(doh));
+#pragma unroll
+                    for (int c = 0; c < BN; ++c) {
+                        half2 t = __hfma2(__hmul2(h[c], d32), sDSx[st][c][blk_lane], acc[p][c]);
+                        if (is_s0) t = __hfma2(o, sDSy[st][c][blk_lane], t);
+                        acc[p][c] = t;
+                    }
                 }
             }
         }
 
-        // Write fetched next stage into SMEM after compute
-        const int nst = st ^ 1;
-        if (has_next) {
-            if (fetch_y) {
-                if constexpr (BN <= 4) {
-                    sY[nst][next_c][next_rem] = next_y_val[0];
-                } else {
-                    const int yr  = tid & 63;
-                    const int yc0 = tid >> 6;
+        // Write fetched next stage into SMEM after compute (non-PG2 path)
+        if constexpr (!USE_PG2) {
+            if (has_next) {
+                if (fetch_y) {
+                    if constexpr (BN <= 4) {
+                        sY[nst][next_c][next_rem] = next_y_val[0];
+                    } else {
+                        const int yr  = tid & 63;
+                        const int yc0 = tid >> 6;
 #pragma unroll
-                    for (int yi = 0; yi < Y_ITERS; ++yi) {
-                        const int c = yc0 + yi * 4;
-                        if (c < BN) sY[nst][c][yr] = next_y_val[yi];
+                        for (int yi = 0; yi < Y_ITERS; ++yi) {
+                            const int c = yc0 + yi * 4;
+                            if (c < BN) sY[nst][c][yr] = next_y_val[yi];
+                        }
                     }
                 }
-            }
-            if (tid < BN * 2) {
-                sDSx[nst][next_ds_c][next_ds_lb] = fetch_ds ? __float2half2_rn(next_ds_val.x) : make_half2(0.0f, 0.0f);
-                sDSy[nst][next_ds_c][next_ds_lb] = fetch_ds ? __floats2half2_rn(next_ds_val.y, 0.0f) : make_half2(0.0f, 0.0f);
+                if (tid < BN * 2) {
+                    sDSx[nst][next_ds_c][next_ds_lb] = fetch_ds ? __float2half2_rn(next_ds_val.x) : make_half2(0.0f, 0.0f);
+                    sDSy[nst][next_ds_c][next_ds_lb] = fetch_ds ? __floats2half2_rn(next_ds_val.y, 0.0f) : make_half2(0.0f, 0.0f);
+                }
             }
         }
         st = nst;
@@ -1132,7 +1218,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
             }
             if constexpr (HAS_GATE) {
                 const float other = __shfl_xor_sync(0xffffffffu, v, 16);
-                if (lane == 0 && (!CHECK_N || c < N)) {
+                if (lane == 0 && (!CHECK_N || c < N) && (!CHECK_M || r < M)) {
                     // lane 0 has is_B=0 (Up=v), other has is_B=1 (Gate=other)
                     if constexpr (FAST_SWIGLU) {
                         D[(int64_t) c * nbd1_f + r] = (other / (1.0f + __expf(-other))) * v;
@@ -1141,7 +1227,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
                     }
                 }
             } else {
-                if ((lane & 15) == 0 && (!CHECK_N || c < N)) {
+                if ((lane & 15) == 0 && (!CHECK_N || c < N) && (!CHECK_M || r < M)) {
                     D[(int64_t) c * nbd1_f + r] = v;
                 }
             }
@@ -2455,10 +2541,18 @@ bool ggml_cuda_mul_mat_fq4(
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             }
         } else {
-            // N in 5..8 -> double-buffered 16 KB sY BN=8
+            // N in 5..8 -> double-buffered 16 KB sY BN=8 (PG=2 PAIRS=4 cuts sY load/LDS in half)
             const bool exact_n8 = (N == 8);
             if (has_gate) {
-                if (exact_n8 && (M % 16 == 0)) {
+                if (exact_n8 && (M >= 4096) && (M % 32 == 0) && (glu_op == GGML_GLU_OP_SWIGLU)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, true, false, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                } else if (!exact_n8 && (M >= 4096) && (M % 32 == 0) && (glu_op == GGML_GLU_OP_SWIGLU)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                } else if (exact_n8 && (M % 16 == 0)) {
                     if (glu_op == GGML_GLU_OP_SWIGLU) {
                         fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, true><<<(unsigned int) (M / 16), 256, 0, stream>>>(
                             W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
@@ -2489,6 +2583,22 @@ bool ggml_cuda_mul_mat_fq4(
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f);
             } else if (exact_n8 && M <= 4096 && (M % 16 == 0)) {
                 fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (exact_n8 && (M > 4096) && (M % 64 == 0)) {
+                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (exact_n8 && (M > 4096) && (M % 8 == 0)) {
+                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, true><<<(unsigned int) ((M + 63) / 64), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (!exact_n8 && (M > 4096) && (M % 64 == 0)) {
+                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+            } else if (!exact_n8 && (M > 4096) && (M % 8 == 0)) {
+                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, true><<<(unsigned int) ((M + 63) / 64), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (exact_n8 && (M % 32 == 0)) {
