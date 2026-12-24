@@ -4433,8 +4433,17 @@ static __global__ void mmid_small_coalesce_sm60(
 #endif
 }
 
+// Pure-ALU sign application for 4-bit nibble packed via u = w16 | (w16 << 14):
+//   j=0: shifts (15,14); j=1: (11,10); j=2: (7,6); j=3: (3,2).
+// Replaces s_sgn[16] (128 B SMEM + 32 bank-conflicted LDS.U.64/iter).
+static __device__ __forceinline__ uint32_t iq_apply_sign_lop3_sm60(uint32_t g, uint32_t u, int shift) {
+    uint32_t out;
+    asm("lop3.b32 %0, %1, %2, 0x80008000, 0xf8;" : "=r"(out) : "r"(g), "r"(u << shift));
+    return out;
+}
+
 template <ggml_type TYPE, bool USE_DEDUP, bool FAST_SWIGLU = false>
-__launch_bounds__(128, (TYPE == GGML_TYPE_IQ2_S) ? 2 : 4)
+__launch_bounds__(128, (TYPE == GGML_TYPE_IQ2_S) ? 4 : (USE_DEDUP ? 4 : 6))
 static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -4450,6 +4459,8 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
     constexpr int LUT_N = (TYPE == GGML_TYPE_IQ2_S) ? 1024 : ((TYPE == GGML_TYPE_IQ3_XXS) ? 256 : 512);
+    constexpr size_t BLK_SZ = (TYPE == GGML_TYPE_IQ2_S) ? sizeof(block_iq2_s)
+                            : ((TYPE == GGML_TYPE_IQ3_XXS) ? sizeof(block_iq3_xxs) : sizeof(block_iq3_s));
     const int bid = blockIdx.y;
     int32_t exp_id;
     uint8_t n_toks;
@@ -4472,7 +4483,8 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         dsts[0] = (uint16_t) bid; dsts[1] = 0;
     }
 
-    const int tid    = threadIdx.x;
+    const uint32_t tid_u = threadIdx.x;
+    const int tid    = (int) tid_u;
     const int hw     = tid >> 4;
     const int lane16 = tid & 15;
     const int row_step = gridDim.x * 16;
@@ -4500,31 +4512,29 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         return;
     }
 
-    __shared__ alignas(16) uint2 s_p0[LUT_N];
-    __shared__ alignas(16) uint2 s_p1[(TYPE == GGML_TYPE_IQ2_S) ? 1024 : 1];
-    __shared__ alignas(16) uint2 s_sgn[16];
+    // Exact 16384 B SMEM for IQ2_S (4 CTA/SM = 65536 B!) via uint4 s_grid[1024] (1x LDS.U.128 vs 2x LDS.U.64).
+    // IQ3_S = 4096 B, IQ3_XXS = 2048 B; s_sgn[16] eliminated completely via lop3.b32.
+    __shared__ alignas(16) uint4 s_grid[(TYPE == GGML_TYPE_IQ2_S) ? 1024 : (LUT_N / 2)];
+    uint2 * const s_p0 = reinterpret_cast<uint2 *>(s_grid);
 
     if constexpr (TYPE == GGML_TYPE_IQ2_S) {
         const uint4 * src0 = reinterpret_cast<const uint4 *>(iq2s_p0_sm60);
         const uint4 * src1 = reinterpret_cast<const uint4 *>(iq2s_p1_sm60);
-        uint4 * d0 = reinterpret_cast<uint4 *>(s_p0);
-        uint4 * d1 = reinterpret_cast<uint4 *>(s_p1);
-        for (int i = tid; i < 512; i += 128) {
-            d0[i] = __ldg(&src0[i]);
-            d1[i] = __ldg(&src1[i]);
+        #pragma unroll
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t idx = tid_u + k * 128u;
+            const uint4 a = __ldg(&src0[idx]);
+            const uint4 b = __ldg(&src1[idx]);
+            s_grid[idx * 2u + 0u] = make_uint4(a.x, a.y, b.x, b.y);
+            s_grid[idx * 2u + 1u] = make_uint4(a.z, a.w, b.z, b.w);
         }
+    } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
+        const uint4 * src = reinterpret_cast<const uint4 *>(iq3s_p_sm60);
+        s_grid[tid_u]        = __ldg(&src[tid_u]);
+        s_grid[tid_u + 128u] = __ldg(&src[tid_u + 128u]);
     } else {
-        const uint4 * src = reinterpret_cast<const uint4 *>(
-            (TYPE == GGML_TYPE_IQ3_XXS) ? iq3xxs_p_sm60 : iq3s_p_sm60);
-        uint4 * d0 = reinterpret_cast<uint4 *>(s_p0);
-        for (int i = tid; i < LUT_N / 2; i += 128) {
-            d0[i] = __ldg(&src[i]);
-        }
-    }
-    if (tid < 16) {
-        s_sgn[tid] = make_uint2(
-            ((tid & 1) ? 0x00008000u : 0u) | ((tid & 4) ? 0x80000000u : 0u),
-            ((tid & 2) ? 0x00008000u : 0u) | ((tid & 8) ? 0x80000000u : 0u));
+        const uint4 * src = reinterpret_cast<const uint4 *>(iq3xxs_p_sm60);
+        s_grid[tid_u] = __ldg(&src[tid_u]);
     }
     __syncthreads();
 
@@ -4535,166 +4545,258 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
 
     auto run_bn = [&](auto bn_tag) {
         constexpr int B = decltype(bn_tag)::value;
-        for (int row_base = (blockIdx.x * 8 + hw) * 2; row_base < M; row_base += row_step) {
-        float ga[2][B] = {}, ua[2][B] = {};
-        for (int kbx = sb_off; kbx < n_sb; kbx += 2) {
-            const int y_b0 = kbx * 16 + sub * 2;
-            half2 y0[B][8], y1[B][8];
-            float d0[B], d1[B];
+        const uint4  * yh_base[(TYPE == GGML_TYPE_IQ2_S) ? B : 1];
+        const float2 * yd_base[(TYPE == GGML_TYPE_IQ2_S) ? B : 1];
+        if constexpr (TYPE == GGML_TYPE_IQ2_S) {
             #pragma unroll
             for (int j = 0; j < B; ++j) {
                 const int y_row = (ne11 == 1) ? int(toks[j]) : int(dsts[j]);
-                const uint4  * Yh_t = Yh_ptr  + int64_t(y_row) * n_b16 * 2;
-                const float2 * Ds_t = Yds_ptr + int64_t(y_row) * n_b16;
-                *reinterpret_cast<uint4 *>(&y0[j][0]) = __ldg(&Yh_t[y_b0 * 2 + 0]);
-                *reinterpret_cast<uint4 *>(&y0[j][4]) = __ldg(&Yh_t[y_b0 * 2 + 1]);
-                *reinterpret_cast<uint4 *>(&y1[j][0]) = __ldg(&Yh_t[y_b0 * 2 + 2]);
-                *reinterpret_cast<uint4 *>(&y1[j][4]) = __ldg(&Yh_t[y_b0 * 2 + 3]);
-                d0[j] = __ldg(&Ds_t[y_b0 + 0]).x;
-                d1[j] = __ldg(&Ds_t[y_b0 + 1]).x;
+                const int y_b0_init = sb_off * 16 + sub * 2;
+                yh_base[j] = Yh_ptr  + int64_t(y_row) * n_b16 * 2 + y_b0_init * 2;
+                yd_base[j] = Yds_ptr + int64_t(y_row) * n_b16     + y_b0_init;
             }
-            auto apply = [&](const uint8_t * base, float acc[2][B]) {
+        }
+
+        for (int row_base = (blockIdx.x * 8 + hw) * 2; row_base < M; row_base += row_step) {
+            float ga[2][B] = {}, ua[2][B] = {};
+
+            if constexpr (TYPE == GGML_TYPE_IQ2_S) {
+                const int r0 = row_base;
+                const int r1 = min(row_base + 1, M - 1);
+                // 4 running block pointers (vs 28 LICM-exploded field pointers -> -48 regs).
+                const uint8_t * p_blk[4] = {
+                    ge + int64_t(r0) * nb01 + int64_t(sb_off) * BLK_SZ,
+                    ge + int64_t(r1) * nb01 + int64_t(sb_off) * BLK_SZ,
+                    ue + int64_t(r0) * nb01 + int64_t(sb_off) * BLK_SZ,
+                    ue + int64_t(r1) * nb01 + int64_t(sb_off) * BLK_SZ,
+                };
+                const uint4  * p_yh[B];
+                const float2 * p_yd[B];
                 #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const int row = row_base + r;
-                    if (row >= M) break;
-                    const uint8_t * rp = base + int64_t(row) * nb01;
-                    if constexpr (TYPE == GGML_TYPE_IQ2_S) {
-                        const block_iq2_s * blk = reinterpret_cast<const block_iq2_s *>(rp) + kbx;
-                        const uint32_t qs32 = q_hfma2_load_u32_b2(blk->qs + 4 * sub);
-                        const uint32_t sg32 = q_hfma2_load_u32_b2(blk->qs + QK_K / 8 + 4 * sub);
-                        const int qh = __ldcs(&blk->qh[sub]);
-                        const int sc = __ldcs(&blk->scales[sub]);
-                        const float d = __half2float(__ldcs(&blk->d));
-                        const float s0 = d * (8.0f * (0.5f + float(sc & 0x0F)));
-                        const float s1 = d * (8.0f * (0.5f + float(sc >> 4)));
-                        half2 h0[B], h1[B];
-                        #pragma unroll
-                        for (int j = 0; j < B; ++j) {
-                            h0[j] = __float2half2_rn(0.0f);
-                            h1[j] = __float2half2_rn(0.0f);
-                        }
-                        #pragma unroll
-                        for (int l = 0; l < 4; ++l) {
-                            const uint32_t idx = ((qs32 >> (8 * l)) & 0xFFu) |
-                                                 ((uint32_t(qh) << (8 - 2 * l)) & 0x300u);
-                            const uint32_t sb8 = (sg32 >> (8 * l)) & 0xFFu;
-                            const uint2 p0 = s_p0[idx];
-                            const uint2 p1 = s_p1[idx];
-                            const uint2 ml = s_sgn[sb8 & 0x0Fu];
-                            const uint2 mh = s_sgn[sb8 >> 4];
-                            const uint32_t r0e = p0.x | ml.x, r0o = p0.y | ml.y;
-                            const uint32_t r1e = p1.x | mh.x, r1o = p1.y | mh.y;
-                            const half2 w0e = *reinterpret_cast<const half2 *>(&r0e);
-                            const half2 w0o = *reinterpret_cast<const half2 *>(&r0o);
-                            const half2 w1e = *reinterpret_cast<const half2 *>(&r1e);
-                            const half2 w1o = *reinterpret_cast<const half2 *>(&r1o);
-                            const int off = (l & 1) * 4;
-                            #pragma unroll
-                            for (int j = 0; j < B; ++j) {
-                                const half2 * y = (l < 2) ? y0[j] : y1[j];
-                                half2 & ha = (l < 2) ? h0[j] : h1[j];
-                                ha = __hfma2(w0e, y[off + 0], ha);
-                                ha = __hfma2(w0o, y[off + 1], ha);
-                                ha = __hfma2(w1e, y[off + 2], ha);
-                                ha = __hfma2(w1o, y[off + 3], ha);
-                            }
-                        }
-                        #pragma unroll
-                        for (int j = 0; j < B; ++j) {
-                            const float2 dd = __half22float2(__hadd2(__lows2half2(h0[j], h1[j]), __highs2half2(h0[j], h1[j])));
-                            acc[r][j] += (s0 * d0[j]) * dd.x + (s1 * d1[j]) * dd.y;
-                        }
-                    } else {
-                        uint32_t q0, q1, sg_aux;
-                        int qh = 0;
-                        float sc_d;
-                        if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
-                            const block_iq3_xxs * blk = reinterpret_cast<const block_iq3_xxs *>(rp) + kbx;
-                            q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
-                            q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
-                            sg_aux = q_hfma2_load_u32_b2(blk->qs + QK_K / 4 + 4 * sub);
-                            sc_d = __half2float(__ldcs(&blk->d)) * (16.0f * (0.5f + float(sg_aux >> 28)));
-                        } else {
-                            const block_iq3_s * blk = reinterpret_cast<const block_iq3_s *>(rp) + kbx;
-                            q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
-                            q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
-                            qh = __ldcs(&blk->qh[sub]);
-                            sg_aux = q_hfma2_load_u32_b2(blk->signs + 4 * sub);
-                            const int sc = 1 + 2 * ((__ldcs(&blk->scales[sub >> 1]) >> (4 * (sub & 1))) & 0x0F);
-                            sc_d = __half2float(__ldcs(&blk->d)) * (32.0f * float(sc));
-                        }
-                        half2 h0[B], h1[B];
-                        #pragma unroll
-                        for (int j = 0; j < B; ++j) {
-                            h0[j] = __float2half2_rn(0.0f);
-                            h1[j] = __float2half2_rn(0.0f);
-                        }
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) {
-                            const uint32_t qp = (k < 2) ? (q0 >> (16 * k)) : (q1 >> (16 * (k - 2)));
-                            uint32_t i0, i1, sb8;
-                            if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
-                                i0 = qp & 0xFFu;
-                                i1 = (qp >> 8) & 0xFFu;
-                                const uint32_t s7 = (sg_aux >> (7 * k)) & 0x7Fu;
-                                sb8 = s7 | ((__popc(s7) & 1u) << 7);
-                            } else {
-                                i0 = (qp & 0xFFu) | ((uint32_t(qh) << (8 - 2 * k)) & 0x100u);
-                                i1 = ((qp >> 8) & 0xFFu) | ((uint32_t(qh) << (7 - 2 * k)) & 0x100u);
-                                sb8 = (sg_aux >> (8 * k)) & 0xFFu;
-                            }
-                            const uint2 p0 = s_p0[i0];
-                            const uint2 p1 = s_p0[i1];
-                            const uint2 ml = s_sgn[sb8 & 0x0Fu];
-                            const uint2 mh = s_sgn[sb8 >> 4];
-                            const uint32_t r0e = p0.x | ml.x, r0o = p0.y | ml.y;
-                            const uint32_t r1e = p1.x | mh.x, r1o = p1.y | mh.y;
-                            const half2 w0e = *reinterpret_cast<const half2 *>(&r0e);
-                            const half2 w0o = *reinterpret_cast<const half2 *>(&r0o);
-                            const half2 w1e = *reinterpret_cast<const half2 *>(&r1e);
-                            const half2 w1o = *reinterpret_cast<const half2 *>(&r1o);
-                            const int off = (k & 1) * 4;
-                            #pragma unroll
-                            for (int j = 0; j < B; ++j) {
-                                const half2 * y = (k < 2) ? y0[j] : y1[j];
-                                half2 & ha = (k < 2) ? h0[j] : h1[j];
-                                ha = __hfma2(w0e, y[off + 0], ha);
-                                ha = __hfma2(w0o, y[off + 1], ha);
-                                ha = __hfma2(w1e, y[off + 2], ha);
-                                ha = __hfma2(w1o, y[off + 3], ha);
-                            }
-                        }
-                        #pragma unroll
-                        for (int j = 0; j < B; ++j) {
-                            const float2 dd = __half22float2(__hadd2(__lows2half2(h0[j], h1[j]), __highs2half2(h0[j], h1[j])));
-                            acc[r][j] += sc_d * (d0[j] * dd.x + d1[j] * dd.y);
-                        }
-                    }
+                for (int j = 0; j < B; ++j) {
+                    p_yh[j] = yh_base[j];
+                    p_yd[j] = yd_base[j];
                 }
-            };
-            apply(ge, ga);
-            apply(ue, ua);
-        }
-        #pragma unroll
-        for (int r = 0; r < 2; ++r) {
+                struct iq2s_raw {
+                    uint32_t qs0, qs1, sg0, sg1;
+                    uint32_t qh, sc;
+                    half     d_h;
+                };
+                auto load_blk = [&](const uint8_t * pb) -> iq2s_raw {
+                    iq2s_raw r;
+                    const uint8_t * pq = pb + sub * 4;
+                    const uint8_t * ps = pb + sub;
+                    r.d_h = __ldg(reinterpret_cast<const half *>(pb));
+                    r.qs0 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(pq + 2));
+                    r.qs1 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(pq + 4));
+                    r.sg0 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(pq + 34));
+                    r.sg1 = (uint32_t) __ldg(reinterpret_cast<const uint16_t *>(pq + 36));
+                    r.qh  = (uint32_t) __ldg(ps + 66);
+                    r.sc  = (uint32_t) __ldg(ps + 74);
+                    return r;
+                };
+                auto comp_blk = [&](const iq2s_raw & raw, const half2 y0[B][8], const half2 y1[B][8],
+                                    const float d0[B], const float d1[B], float acc_r[B]) {
+                    const float d  = __half2float(raw.d_h);
+                    const float s0 = d * fmaf(float(raw.sc & 0x0Fu), 8.0f, 4.0f);
+                    const float s1 = d * fmaf(float(raw.sc >> 4),    8.0f, 4.0f);
+                    const uint32_t u0 = raw.sg0 | (raw.sg0 << 14);
+                    const uint32_t u1 = raw.sg1 | (raw.sg1 << 14);
+                    const uint32_t idx0 = ( raw.qs0       & 0xFFu) | ((raw.qh << 8) & 0x300u);
+                    const uint32_t idx1 = ((raw.qs0 >> 8) & 0xFFu) | ((raw.qh << 6) & 0x300u);
+                    const uint32_t idx2 = ( raw.qs1       & 0xFFu) | ((raw.qh << 4) & 0x300u);
+                    const uint32_t idx3 = ((raw.qs1 >> 8) & 0xFFu) | ((raw.qh << 2) & 0x300u);
+                    const uint4 g0 = s_grid[idx0];
+                    const uint4 g1 = s_grid[idx1];
+                    const uint4 g2 = s_grid[idx2];
+                    const uint4 g3 = s_grid[idx3];
+
+                    half2 h0[B], h1[B];
+                    #pragma unroll
+                    for (int j = 0; j < B; ++j) {
+                        h0[j] = make_half2(0.0f, 0.0f);
+                        h1[j] = make_half2(0.0f, 0.0f);
+                    }
+                    auto step_l = [&](const uint4 & g, uint32_t u, int sh0, int sh1, int sh2, int sh3,
+                                      bool second_half, int off) {
+                        const uint32_t r0e = iq_apply_sign_lop3_sm60(g.x, u, sh0);
+                        const uint32_t r0o = iq_apply_sign_lop3_sm60(g.y, u, sh1);
+                        const uint32_t r1e = iq_apply_sign_lop3_sm60(g.z, u, sh2);
+                        const uint32_t r1o = iq_apply_sign_lop3_sm60(g.w, u, sh3);
+                        const half2 w0e = *reinterpret_cast<const half2 *>(&r0e);
+                        const half2 w0o = *reinterpret_cast<const half2 *>(&r0o);
+                        const half2 w1e = *reinterpret_cast<const half2 *>(&r1e);
+                        const half2 w1o = *reinterpret_cast<const half2 *>(&r1o);
+                        #pragma unroll
+                        for (int j = 0; j < B; ++j) {
+                            const half2 * y = second_half ? y1[j] : y0[j];
+                            half2 & ha      = second_half ? h1[j] : h0[j];
+                            ha = __hfma2(w0e, y[off + 0], ha);
+                            ha = __hfma2(w0o, y[off + 1], ha);
+                            ha = __hfma2(w1e, y[off + 2], ha);
+                            ha = __hfma2(w1o, y[off + 3], ha);
+                        }
+                    };
+                    step_l(g0, u0, 15, 14, 11, 10, false, 0);
+                    step_l(g1, u0,  7,  6,  3,  2, false, 4);
+                    step_l(g2, u1, 15, 14, 11, 10, true,  0);
+                    step_l(g3, u1,  7,  6,  3,  2, true,  4);
+                    #pragma unroll
+                    for (int j = 0; j < B; ++j) {
+                        const float2 dd = __half22float2(__hadd2(__lows2half2(h0[j], h1[j]), __highs2half2(h0[j], h1[j])));
+                        acc_r[j] += (s0 * d0[j]) * dd.x + (s1 * d1[j]) * dd.y;
+                    }
+                };
+
+                for (int kbx = sb_off; kbx < n_sb; kbx += 2) {
+                    // Issue Y loads + Block 0/1 loads together, then pipeline Block b+1 behind Block b compute.
+                    half2 y0[B][8], y1[B][8];
+                    float d0[B], d1[B];
+                    #pragma unroll
+                    for (int j = 0; j < B; ++j) {
+                        *reinterpret_cast<uint4 *>(&y0[j][0]) = __ldg(&p_yh[j][0]);
+                        *reinterpret_cast<uint4 *>(&y0[j][4]) = __ldg(&p_yh[j][1]);
+                        *reinterpret_cast<uint4 *>(&y1[j][0]) = __ldg(&p_yh[j][2]);
+                        *reinterpret_cast<uint4 *>(&y1[j][4]) = __ldg(&p_yh[j][3]);
+                        d0[j] = __ldg(&p_yd[j][0]).x;
+                        d1[j] = __ldg(&p_yd[j][1]).x;
+                        p_yh[j] += 64;
+                        p_yd[j] += 32;
+                    }
+                    const iq2s_raw b0 = load_blk(p_blk[0]);
+                    const iq2s_raw b1 = load_blk(p_blk[1]);
+                    comp_blk(b0, y0, y1, d0, d1, ga[0]);
+                    const iq2s_raw b2 = load_blk(p_blk[2]);
+                    comp_blk(b1, y0, y1, d0, d1, ga[1]);
+                    const iq2s_raw b3 = load_blk(p_blk[3]);
+                    comp_blk(b2, y0, y1, d0, d1, ua[0]);
+                    comp_blk(b3, y0, y1, d0, d1, ua[1]);
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) p_blk[b] += 2 * BLK_SZ;
+                }
+            } else {
+                // Lean low-reg path for IQ3_S / IQ3_XXS: stays <=80 reg (6 CTA/SM -> 1 wave at pp8, STACK:0)
+                // while gaining lop3.b32 sign-mask (-128 B SMEM, -32 LDS.U.64) and __ldg on d/qh/scales.
+                for (int kbx = sb_off; kbx < n_sb; kbx += 2) {
+                    const int y_b0 = kbx * 16 + sub * 2;
+                    half2 y0[B][8], y1[B][8];
+                    float d0[B], d1[B];
+                    #pragma unroll
+                    for (int j = 0; j < B; ++j) {
+                        const int y_row = (ne11 == 1) ? int(toks[j]) : int(dsts[j]);
+                        const uint4  * Yh_t = Yh_ptr  + int64_t(y_row) * n_b16 * 2;
+                        const float2 * Ds_t = Yds_ptr + int64_t(y_row) * n_b16;
+                        *reinterpret_cast<uint4 *>(&y0[j][0]) = __ldg(&Yh_t[y_b0 * 2 + 0]);
+                        *reinterpret_cast<uint4 *>(&y0[j][4]) = __ldg(&Yh_t[y_b0 * 2 + 1]);
+                        *reinterpret_cast<uint4 *>(&y1[j][0]) = __ldg(&Yh_t[y_b0 * 2 + 2]);
+                        *reinterpret_cast<uint4 *>(&y1[j][4]) = __ldg(&Yh_t[y_b0 * 2 + 3]);
+                        d0[j] = __ldg(&Ds_t[y_b0 + 0]).x;
+                        d1[j] = __ldg(&Ds_t[y_b0 + 1]).x;
+                    }
+                    auto apply_iq3 = [&](const uint8_t * base, float acc[2][B]) {
+                        #pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            const int row = row_base + r;
+                            if (row >= M) break;
+                            const uint8_t * rp = base + int64_t(row) * nb01;
+                            uint32_t q0, q1, sg_aux;
+                            uint32_t qh = 0u;
+                            float sc_d;
+                            if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
+                                const block_iq3_xxs * blk = reinterpret_cast<const block_iq3_xxs *>(rp) + kbx;
+                                q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
+                                q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
+                                sg_aux = q_hfma2_load_u32_b2(blk->qs + QK_K / 4 + 4 * sub);
+                                sc_d = __half2float(__ldg(&blk->d)) * fmaf(float(sg_aux >> 28), 16.0f, 8.0f);
+                            } else {
+                                const block_iq3_s * blk = reinterpret_cast<const block_iq3_s *>(rp) + kbx;
+                                q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
+                                q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
+                                qh = (uint32_t) __ldg(&blk->qh[sub]);
+                                sg_aux = q_hfma2_load_u32_b2(blk->signs + 4 * sub);
+                                const int sc = 1 + 2 * ((__ldg(&blk->scales[sub >> 1]) >> (4 * (sub & 1))) & 0x0F);
+                                sc_d = __half2float(__ldg(&blk->d)) * (32.0f * float(sc));
+                            }
+                            half2 h0[B], h1[B];
+                            #pragma unroll
+                            for (int j = 0; j < B; ++j) {
+                                h0[j] = make_half2(0.0f, 0.0f);
+                                h1[j] = make_half2(0.0f, 0.0f);
+                            }
+                            const uint32_t sg_u0 = (TYPE == GGML_TYPE_IQ3_S) ? ((sg_aux & 0xFFFFu) | ((sg_aux & 0xFFFFu) << 14)) : 0u;
+                            const uint32_t sg_u1 = (TYPE == GGML_TYPE_IQ3_S) ? ((sg_aux >> 16) | ((sg_aux >> 16) << 14)) : 0u;
+                            #pragma unroll
+                            for (int k = 0; k < 4; ++k) {
+                                const uint32_t qp = (k < 2) ? (q0 >> (16 * k)) : (q1 >> (16 * (k - 2)));
+                                uint32_t i0, i1, u;
+                                int sh0, sh1, sh2, sh3;
+                                if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
+                                    i0 = qp & 0xFFu;
+                                    i1 = (qp >> 8) & 0xFFu;
+                                    const uint32_t s7  = (sg_aux >> (7 * k)) & 0x7Fu;
+                                    const uint32_t sb8 = s7 | ((__popc(s7) & 1u) << 7);
+                                    u = sb8 | (sb8 << 14);
+                                    sh0 = 15; sh1 = 14; sh2 = 11; sh3 = 10;
+                                } else {
+                                    i0 = (qp & 0xFFu) | ((qh << (8 - 2 * k)) & 0x100u);
+                                    i1 = ((qp >> 8) & 0xFFu) | ((qh << (7 - 2 * k)) & 0x100u);
+                                    u  = (k < 2) ? sg_u0 : sg_u1;
+                                    const int kh = k & 1;
+                                    sh0 = kh ? 7 : 15; sh1 = kh ? 6 : 14;
+                                    sh2 = kh ? 3 : 11; sh3 = kh ? 2 : 10;
+                                }
+                                const uint2 p0 = s_p0[i0];
+                                const uint2 p1 = s_p0[i1];
+                                const uint32_t r0e = iq_apply_sign_lop3_sm60(p0.x, u, sh0);
+                                const uint32_t r0o = iq_apply_sign_lop3_sm60(p0.y, u, sh1);
+                                const uint32_t r1e = iq_apply_sign_lop3_sm60(p1.x, u, sh2);
+                                const uint32_t r1o = iq_apply_sign_lop3_sm60(p1.y, u, sh3);
+                                const half2 w0e = *reinterpret_cast<const half2 *>(&r0e);
+                                const half2 w0o = *reinterpret_cast<const half2 *>(&r0o);
+                                const half2 w1e = *reinterpret_cast<const half2 *>(&r1e);
+                                const half2 w1o = *reinterpret_cast<const half2 *>(&r1o);
+                                const int off = (k & 1) * 4;
+                                #pragma unroll
+                                for (int j = 0; j < B; ++j) {
+                                    const half2 * y = (k < 2) ? y0[j] : y1[j];
+                                    half2 & ha      = (k < 2) ? h0[j] : h1[j];
+                                    ha = __hfma2(w0e, y[off + 0], ha);
+                                    ha = __hfma2(w0o, y[off + 1], ha);
+                                    ha = __hfma2(w1e, y[off + 2], ha);
+                                    ha = __hfma2(w1o, y[off + 3], ha);
+                                }
+                            }
+                            #pragma unroll
+                            for (int j = 0; j < B; ++j) {
+                                const float2 dd = __half22float2(__hadd2(__lows2half2(h0[j], h1[j]), __highs2half2(h0[j], h1[j])));
+                                acc[r][j] += sc_d * (d0[j] * dd.x + d1[j] * dd.y);
+                            }
+                        }
+                    };
+                    apply_iq3(ge, ga);
+                    apply_iq3(ue, ua);
+                }
+            }
+
             #pragma unroll
-            for (int j = 0; j < B; ++j) {
-                const float gv = warp_reduce_sum<16>(ga[r][j]);
-                const float uv = warp_reduce_sum<16>(ua[r][j]);
-                if (lane16 == 0 && row_base + r < M) {
-                    const int tok = toks[j];
-                    const int slot = dsts[j] - tok * n_used;
-                    if constexpr (FAST_SWIGLU) {
-                        D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
-                            uv * ggml_cuda_op_silu_single(gv);
-                    } else {
-                        D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
-                            q_hfma2_apply_glu(uv, gv, glu_op, glu_limit);
+            for (int r = 0; r < 2; ++r) {
+                #pragma unroll
+                for (int j = 0; j < B; ++j) {
+                    const float gv = warp_reduce_sum<16>(ga[r][j]);
+                    const float uv = warp_reduce_sum<16>(ua[r][j]);
+                    if (lane16 == 0 && row_base + r < M) {
+                        const int tok = toks[j];
+                        const int slot = dsts[j] - tok * n_used;
+                        if constexpr (FAST_SWIGLU) {
+                            D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
+                                uv * ggml_cuda_op_silu_single(gv);
+                        } else {
+                            D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
+                                q_hfma2_apply_glu(uv, gv, glu_op, glu_limit);
+                        }
                     }
                 }
             }
-        }
         }
     };
 
