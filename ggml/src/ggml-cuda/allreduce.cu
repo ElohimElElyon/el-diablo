@@ -1063,10 +1063,8 @@ bool ggml_cuda_ar_allreduce(
                 ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
                     loc_f32, local_buf, chunk_ne);
                 CUDA_CHECK(cudaGetLastError());
-                CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
-                CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
             }
-            p->dev_tmp_kernel_done_valid = true;
+            p->dev_tmp_kernel_done_valid = false;
         }
         return true;
     }
