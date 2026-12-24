@@ -179,7 +179,7 @@ static __global__ void rms_norm_mul_fq4_pack_f32(
         const int lane  = tid & 31;
         const bool use_v1 = (gridDim.x > 1);
         if (lane == 0) {
-            yds_out[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
+            yds_out[grp_g] = make_float2(amax * 16.0f, sum_x);
         }
         const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
         const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;
@@ -252,7 +252,7 @@ static __global__ void act_fq4_pack_f32(
     }
     const bool use_v1 = (gridDim.y > 1);
     if (lane == 0) {
-        yds_out[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
+        yds_out[grp_g] = make_float2(amax * 16.0f, sum_x);
     }
     const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
     const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;

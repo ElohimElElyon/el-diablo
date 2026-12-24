@@ -1324,6 +1324,15 @@
     - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`.
     - `llama-bench` (`131_7690984` -> `132`): **`pp2 85.89 -> 90.97 (+5.9%)`**, **`pp4 145.17 -> 151.24 (+4.2%)`**, **`pp8 168.89 -> 186.62 (+10.5%, +17.5% vs NVFP4)`**, `pp16 237.55`, `pp32 321.32`, `pp64 392.38`, `tg128 49.96`.
 
+- **Task 27: `NV130` `FQ4_256` Fix `half2 sDSx` Overflow in `v1` Unpack (`DFlash2` `0% -> 42..58%`, `133_...`, 2026-12-24, KEPT)**:
+  - **Root cause**: `1ca9982e8` (`v1` unpack) stored `yds.x = amax * 512.0f` in `half2 sDSx` (`max = 65504`), overflowing to `+INF -> NaN` whenever `amax > 127.94` (hit inside `dflash-Muse-Glimmer-1.5-30B-INT4-FQ4_256.gguf`, causing `draft acceptance = 0.00000`).
+  - **Fix (`nv130-fq4.cu`, `nv130-norm-fp4.cu`)**: restored `yds.x = amax * 16.0f` (`max amax = 4094.0`) across all `Y_PACK_FMT_FQ4_EO` packers and multiplied the normalized `h[c]` (`|h| <= 0.47`) by `32.0f` (`|h*32| <= 15.0 << 65504`) in `pair_db`, `pair_bt2`, and `smalln_mwpr`. `regy_sub` keeps FP32 `Yds`.
+  - **Verification (`250 W`, `2x P100`)**:
+    - `cuobjdump`: `nv130-fq4.cu.o` `52/52` and `nv130-norm-fp4.cu.o` `141/141` `STACK:0 LOCAL:0`; `MUL_MAT fq4_256 73/73 PASS`.
+    - `DFlash2` (`draft-max 16`, `n=256`): `0.00%` -> **`39.35..42.27%` (`mean len 4.18`, `62.0..64.2 t/s`)**; `draft-max 8`: **`58.20%` (`60.1 t/s`)**.
+    - Per-step `DFlash2` (`128_3bc6493` -> `133`): **`69.95 -> 67.37 ms/step (+3.8%)`** (target verify: **`51.86 -> 49.37 ms, +5.0%`**; draft: `18.09 -> 18.00 ms`).
+    - `llama-bench`: `pp2 87.70`, **`pp4 153.29`**, **`pp8 183.19`**, `pp16 236.69`, `pp64 390.16`, `tg128 49.31`.
+
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
   - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:

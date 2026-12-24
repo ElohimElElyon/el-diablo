@@ -174,7 +174,7 @@ static __global__ void fq4_pack_y_eo_sm60(
     }
     const bool use_v1 = (N > 1);
     if (lane == 0) {
-        yds[grp_g] = make_float2(amax * (use_v1 ? 512.0f : 16.0f), sum_x);
+        yds[grp_g] = make_float2(amax * 16.0f, sum_x);
     }
 
     const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
@@ -774,9 +774,10 @@ static __global__ void fq4_smalln_pair_db_sm60(
                         }
                         const half2 dA = __low2half2(dohA);
                         const half2 oA = __hmul2(dA, __high2half2(dohA));
+                        const half2 k32 = __float2half2_rn(32.0f);
 #pragma unroll
                         for (int c = 0; c < BN; ++c) {
-                            half2 ta = __hfma2(__hmul2(ha[c], dA), sDSx[st][c][blk_lane], accA[p][c]);
+                            half2 ta = __hfma2(__hmul2(__hmul2(ha[c], k32), dA), sDSx[st][c][blk_lane], accA[p][c]);
                             if (is_s0) ta = __hfma2(oA, sDSy[st][c][blk_lane], ta);
                             accA[p][c] = ta;
                         }
@@ -803,9 +804,10 @@ static __global__ void fq4_smalln_pair_db_sm60(
                         }
                         const half2 dB = __low2half2(dohB);
                         const half2 oB = __hmul2(dB, __high2half2(dohB));
+                        const half2 k32 = __float2half2_rn(32.0f);
 #pragma unroll
                         for (int c = 0; c < BN; ++c) {
-                            half2 tb = __hfma2(__hmul2(hb[c], dB), sDSx[st][c][blk_lane], accB[p][c]);
+                            half2 tb = __hfma2(__hmul2(__hmul2(hb[c], k32), dB), sDSx[st][c][blk_lane], accB[p][c]);
                             if (is_s0) tb = __hfma2(oB, sDSy[st][c][blk_lane], tb);
                             accB[p][c] = tb;
                         }
@@ -847,11 +849,12 @@ static __global__ void fq4_smalln_pair_db_sm60(
                     const half2 dA = __low2half2(dohA), dB = __low2half2(dohB);
                     const half2 oA = __hmul2(dA, __high2half2(dohA));
                     const half2 oB = __hmul2(dB, __high2half2(dohB));
+                    const half2 k32 = __float2half2_rn(32.0f);
 #pragma unroll
                     for (int c = 0; c < BN; ++c) {
                         const half2 dsx = sDSx[st][c][blk_lane];
-                        half2 ta = __hfma2(__hmul2(ha[c], dA), dsx, accA[p][c]);
-                        half2 tb = __hfma2(__hmul2(hb[c], dB), dsx, accB[p][c]);
+                        half2 ta = __hfma2(__hmul2(__hmul2(ha[c], k32), dA), dsx, accA[p][c]);
+                        half2 tb = __hfma2(__hmul2(__hmul2(hb[c], k32), dB), dsx, accB[p][c]);
                         if (is_s0) {
                             const half2 dsy = sDSy[st][c][blk_lane];
                             ta = __hfma2(oA, dsy, ta);
@@ -1058,9 +1061,10 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
                 }
                 const half2 d = __low2half2(doh);
                 const half2 o = __hmul2(d, __high2half2(doh));
+                const half2 k32 = __float2half2_rn(32.0f);
 #pragma unroll
                 for (int c = 0; c < BN; ++c) {
-                    half2 t = __hfma2(__hmul2(h[c], d), sDSx[st][c][blk_lane], acc[p][c]);
+                    half2 t = __hfma2(__hmul2(__hmul2(h[c], k32), d), sDSx[st][c][blk_lane], acc[p][c]);
                     if (is_s0) t = __hfma2(o, sDSy[st][c][blk_lane], t);
                     acc[p][c] = t;
                 }
@@ -1190,9 +1194,10 @@ static __global__ void fq4_smalln_mwpr_sm60(
                         }
                     }
                 }
+                const half2 k32 = __float2half2_rn(32.0f);
 #pragma unroll
                 for (int c = 0; c < BN; ++c) {
-                    half2 t = __hfma2(__hmul2(h[c], d_h), dsx[c], acc[r][c]);
+                    half2 t = __hfma2(__hmul2(__hmul2(h[c], k32), d_h), dsx[c], acc[r][c]);
                     if (is_s0) t = __hfma2(o_h, dsy[c], t);
                     acc[r][c] = t;
                 }
