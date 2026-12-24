@@ -76,7 +76,8 @@ inline bool ggml_cuda_should_pad_tensor(const ggml_tensor * t) {
         return false;
     }
     if (t->name[0] != '\0') {
-        if (std::strstr(t->name, "embd") != nullptr || std::strstr(t->name, "cache") != nullptr) {
+        if (std::strstr(t->name, "cache") != nullptr ||
+                (t->type != GGML_TYPE_Q6_K && std::strstr(t->name, "embd") != nullptr)) {
             return false;
         }
     }
@@ -93,4 +94,5 @@ void nv_pad_unrepack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStrea
 
 // Buffer-managed lazy in-place super4 weight accessor (implemented in ggml-cuda.cu).
 const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t stream, bool * out_is_padded);
+bool         ggml_cuda_is_padded_weight(const ggml_tensor * t);
 void         ggml_cuda_ensure_unpadded(const ggml_tensor * t, cudaStream_t stream);

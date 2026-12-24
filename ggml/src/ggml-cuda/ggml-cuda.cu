@@ -1259,6 +1259,20 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
     return t->data;
 }
 
+bool ggml_cuda_is_padded_weight(const ggml_tensor * t) {
+    if (t == nullptr || !nv_opt_pad() || !ggml_cuda_is_super4_type(t->type)) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    ggml_backend_buffer_t buf = base->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return false;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    std::lock_guard<std::mutex> lock(ctx->pad_mutex);
+    return ctx->inplace_padded.count(base->data) > 0;
+}
+
 void ggml_cuda_ensure_unpadded(const ggml_tensor * t, cudaStream_t stream) {
     if (t == nullptr || !nv_opt_pad() || !ggml_cuda_is_super4_type(t->type)) {
         return;

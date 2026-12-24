@@ -459,13 +459,57 @@ void get_rows_cuda(
     }
 }
 
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_q6_K_super4(const super_q6_K_x4 * x, const int64_t ib, dst_t * yy, const int tid) {
+    const int64_t g   = ib >> 2;
+    const int     s   = (int) (ib & 3);
+    const int64_t ip  = tid / 32;      // 0 or 1
+    const int64_t il  = tid - 32 * ip; // 0..31
+    const int64_t is  = 8 * ip + il / 16;
+
+    dst_t * y = yy + 128 * ip + il;
+
+    const float d = __half2float(*reinterpret_cast<const half *>(&x[g].d[s]));
+    const uint8_t * ql = x[g].ql[s] + 64 * ip + il;
+    const uint8_t   qh = x[g].qh[s][32 * ip + il];
+    const int8_t  * sc = x[g].scales[s] + is;
+
+    y[ 0] = ggml_cuda_cast<dst_t>(d * sc[0] * ((int8_t)((ql[ 0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
+    y[32] = ggml_cuda_cast<dst_t>(d * sc[2] * ((int8_t)((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
+    y[64] = ggml_cuda_cast<dst_t>(d * sc[4] * ((int8_t)((ql[ 0] >> 4) | (((qh >> 4) & 3) << 4)) - 32));
+    y[96] = ggml_cuda_cast<dst_t>(d * sc[6] * ((int8_t)((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+}
+
+template<typename dst_t>
+static __global__ void k_get_rows_q6_K_super4(
+        const super_q6_K_x4 * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
+        const int64_t ne00, const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const int64_t sb01, const int64_t sb02, const int64_t sb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    const int64_t nsb = ne00 / QK_K;
+    ggml_cuda_pdl_sync();
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const int i10 = blockIdx.x;
+        const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int i11 = dm.x;
+        const int i12 = dm.y;
+
+        const int i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
+        dst_t * dst_row = dst + i10 * s1 + i11 * s2 + i12 * s3;
+        const int64_t row_ib0 = (int64_t) i01 * sb01 + (int64_t) i11 * sb02 + (int64_t) i12 * sb03;
+
+        for (int64_t ib = blockIdx.y; ib < nsb; ib += gridDim.y) {
+            dequantize_q6_K_super4<dst_t>(src0, row_ib0 + ib, dst_row + ib * QK_K, threadIdx.x);
+        }
+    }
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
     cudaStream_t stream = ctx.stream();
-    ggml_cuda_ensure_unpadded(src0, stream);
-
     GGML_TENSOR_BINARY_OP_LOCALS
 
     GGML_ASSERT(src1->type == GGML_TYPE_I32);
@@ -474,6 +518,53 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->nb[0] == ggml_type_size(src0->type));
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
+
+    const bool q6_s4_ok =
+        src0->type == GGML_TYPE_Q6_K &&
+        src0->view_src == nullptr &&
+        ggml_cuda_should_pad_tensor(src0) &&
+        (ne00 % QK_K) == 0 &&
+        (nb01 % sizeof(block_q6_K)) == 0 &&
+        (nb02 % sizeof(block_q6_K)) == 0 &&
+        (nb03 % sizeof(block_q6_K)) == 0 &&
+        (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16);
+
+    if (q6_s4_ok) {
+        if (ggml_cuda_is_padded_weight(src0)) {
+            const int64_t nsb  = ne00 / QK_K;
+            const int64_t sb01 = nb01 / sizeof(block_q6_K);
+            const int64_t sb02 = nb02 / sizeof(block_q6_K);
+            const int64_t sb03 = nb03 / sizeof(block_q6_K);
+            const size_t  s10  = nb10 / sizeof(int32_t);
+            const size_t  s11  = nb11 / sizeof(int32_t);
+            const size_t  s12  = nb12 / sizeof(int32_t);
+            const uint3 ne12_fdv = init_fastdiv_values(ne12);
+            const dim3 block_dims(64, 1, 1);
+            const dim3 block_nums(ne10, MIN(nsb, UINT16_MAX), MIN(ne11 * ne12, UINT16_MAX));
+            const auto * s0 = (const super_q6_K_x4 *) src0->data;
+            const auto * s1p = (const int32_t *) src1->data;
+            if (dst->type == GGML_TYPE_F32) {
+                k_get_rows_q6_K_super4<float><<<block_nums, block_dims, 0, stream>>>(
+                    s0, s1p, (float *) dst->data, ne00, ne11, ne12_fdv,
+                    nb1 / sizeof(float), nb2 / sizeof(float), nb3 / sizeof(float),
+                    sb01, sb02, sb03, s10, s11, s12);
+            } else if (dst->type == GGML_TYPE_F16) {
+                k_get_rows_q6_K_super4<half><<<block_nums, block_dims, 0, stream>>>(
+                    s0, s1p, (half *) dst->data, ne00, ne11, ne12_fdv,
+                    nb1 / sizeof(half), nb2 / sizeof(half), nb3 / sizeof(half),
+                    sb01, sb02, sb03, s10, s11, s12);
+            } else {
+                k_get_rows_q6_K_super4<nv_bfloat16><<<block_nums, block_dims, 0, stream>>>(
+                    s0, s1p, (nv_bfloat16 *) dst->data, ne00, ne11, ne12_fdv,
+                    nb1 / sizeof(nv_bfloat16), nb2 / sizeof(nv_bfloat16), nb3 / sizeof(nv_bfloat16),
+                    sb01, sb02, sb03, s10, s11, s12);
+            }
+            return;
+        }
+        // Leave unpadded Q6_K eligible for in-place super4 repack on first MUL_MAT.
+    } else {
+        ggml_cuda_ensure_unpadded(src0, stream);
+    }
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
