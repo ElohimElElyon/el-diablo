@@ -328,27 +328,62 @@ static __global__ void fp4_gemv_hfma2_sm60(
             const half2  dy0   = __low2half2(dy_h2);
             const half2  dy1   = __high2half2(dy_h2);
 
-            #pragma unroll
-            for (int r = 0; r < ROWS_PER_WARP; ++r) {
-                if (row0 + r < M) {
-                    const uint8_t * pA = w_sup0 + uint32_t(r) * u_nb01;
-                    const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(pA);
-                    const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
-                    const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
-                    const half2 dw01 = fp4_ue4m3x2_to_h2_sel(d_pair, perm_sel, ws_256_h2);
-                    const half2 t0 = fp4_dot16_eo_h2(q4.x, q4.y, yh0);
-                    const half2 t1 = fp4_dot16_eo_h2(q4.z, q4.w, yh1);
-                    acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
-                    acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
-                    if constexpr (HAS_GATE) {
-                        const super_nvfp4_x4 * gsup = reinterpret_cast<const super_nvfp4_x4 *>(pA + g_diff);
-                        const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(gsup->qs) + k_grp);
-                        const uint32_t gd_pair = __ldg(&gsup->d[k_grp >> 1]);
-                        const half2 dg01 = fp4_ue4m3x2_to_h2_sel(gd_pair, perm_sel, gs_256_h2);
-                        const half2 gt0 = fp4_dot16_eo_h2(gq4.x, gq4.y, yh0);
-                        const half2 gt1 = fp4_dot16_eo_h2(gq4.z, gq4.w, yh1);
-                        acc_gh[r] = __hfma2(__hmul2(gt0, __low2half2(dg01)),  dy0, acc_gh[r]);
-                        acc_gh[r] = __hfma2(__hmul2(gt1, __high2half2(dg01)), dy1, acc_gh[r]);
+            if constexpr (!HAS_GATE && ROWS_PER_WARP == 4) {
+                if (row0 + 4 <= M) {
+                    uint4    q4_arr[4];
+                    uint32_t dp_arr[4];
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(w_sup0 + uint32_t(r) * u_nb01);
+                        q4_arr[r] = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                        dp_arr[r] = __ldg(&sup->d[k_grp >> 1]);
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const half2 dw01 = fp4_ue4m3x2_to_h2_sel(dp_arr[r], perm_sel, ws_256_h2);
+                        const half2 t0 = fp4_dot16_eo_h2(q4_arr[r].x, q4_arr[r].y, yh0);
+                        const half2 t1 = fp4_dot16_eo_h2(q4_arr[r].z, q4_arr[r].w, yh1);
+                        acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
+                        acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        if (row0 + r < M) {
+                            const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(w_sup0 + uint32_t(r) * u_nb01);
+                            const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                            const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
+                            const half2 dw01 = fp4_ue4m3x2_to_h2_sel(d_pair, perm_sel, ws_256_h2);
+                            const half2 t0 = fp4_dot16_eo_h2(q4.x, q4.y, yh0);
+                            const half2 t1 = fp4_dot16_eo_h2(q4.z, q4.w, yh1);
+                            acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
+                            acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (row0 + r < M) {
+                        const uint8_t * pA = w_sup0 + uint32_t(r) * u_nb01;
+                        const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(pA);
+                        const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                        const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
+                        const half2 dw01 = fp4_ue4m3x2_to_h2_sel(d_pair, perm_sel, ws_256_h2);
+                        const half2 t0 = fp4_dot16_eo_h2(q4.x, q4.y, yh0);
+                        const half2 t1 = fp4_dot16_eo_h2(q4.z, q4.w, yh1);
+                        acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
+                        acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
+                        if constexpr (HAS_GATE) {
+                            const super_nvfp4_x4 * gsup = reinterpret_cast<const super_nvfp4_x4 *>(pA + g_diff);
+                            const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(gsup->qs) + k_grp);
+                            const uint32_t gd_pair = __ldg(&gsup->d[k_grp >> 1]);
+                            const half2 dg01 = fp4_ue4m3x2_to_h2_sel(gd_pair, perm_sel, gs_256_h2);
+                            const half2 gt0 = fp4_dot16_eo_h2(gq4.x, gq4.y, yh0);
+                            const half2 gt1 = fp4_dot16_eo_h2(gq4.z, gq4.w, yh1);
+                            acc_gh[r] = __hfma2(__hmul2(gt0, __low2half2(dg01)),  dy0, acc_gh[r]);
+                            acc_gh[r] = __hfma2(__hmul2(gt1, __high2half2(dg01)), dy1, acc_gh[r]);
+                        }
                     }
                 }
             }

@@ -1650,7 +1650,7 @@ int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
     return silu_idx - i;
 }
 
-template <int block_size, bool PACK_FP4, bool COL_SCALE = false>
+template <int block_size, bool PACK_FP4, bool COL_SCALE = false, bool WRITE_Q8 = true>
 static __global__ void add_rms_norm_mul_pack_f32(
         const float * a,
         const float * b,
@@ -1735,7 +1735,7 @@ static __global__ void add_rms_norm_mul_pack_f32(
 #else
         GGML_UNUSED_VARS(pack_q, pack_d);
 #endif
-    } else {
+    } else if constexpr (WRITE_Q8) {
         block_q8_1 * yr = reinterpret_cast<block_q8_1 *>(pack_q) + int64_t(row) * (ncols >> 5);
         const int g = tid & 7;
         for (int i = tid; i < ncols4; i += block_size) {
@@ -1771,6 +1771,12 @@ static __global__ void add_rms_norm_mul_pack_f32(
             if (g == 0) {
                 yr[ib].ds = make_half2(d, d * sum);
             }
+        }
+    } else {
+        for (int i = tid; i < ncols4; i += block_size) {
+            const float4 v = add4[i];
+            const float4 m = m4[i];
+            dst4[i] = make_float4(scale * v.x * m.x, scale * v.y * m.y, scale * v.z * m.z, scale * v.w * m.w);
         }
     }
 }
@@ -1944,6 +1950,24 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
         }
     }
     if (q8_consumer == nullptr) {
+        // 3. No FP4/Q8_1 consumer (e.g. FP8/F16 consumer): still fuse ADD + RMS_NORM + MUL.
+        if (nv_is_130(cc) && (ncols & 3) == 0 && ncols >= 256) {
+            ctx.q8_1_cache_invalidate_tensor(add_node);
+            ctx.q8_1_cache_invalidate_tensor(rms_node);
+            ctx.q8_1_cache_invalidate_tensor(mul_node);
+            if (block_size == 1024) {
+                add_rms_norm_mul_pack_f32<1024, false, false, false><<<grid, 1024, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps);
+            } else {
+                add_rms_norm_mul_pack_f32<256, false, false, false><<<grid, 256, shmem, ctx.stream()>>>(
+                    (const float *) a->data, (const float *) b->data, (const float *) w->data,
+                    (float *) add_node->data, (float *) mul_node->data,
+                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps);
+            }
+            return true;
+        }
         return false;
     }
 
