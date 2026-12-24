@@ -1297,6 +1297,22 @@
     - `float4` (`STG.E.128`) epilogue in `regy_n64`: `STACK:0` but `REG:164 -> 168` altered K-loop scheduling (`DEPBAR: 10 -> 7`), regressed `12.32 -> 11.60 TF`.
     - Note: `THR=64` (not `256`), so `REG:164..167` runs `6 CTA/SM` (12 warps/SM, 18.75% occ); `sW` max offset `4590 < 4608 B` (no OOB).
 
+- **Task 25: `NV130` `FQ4_256` `mwpr_n1` Branchless `CHECK_M=false` + `__ldcs` Streaming Weights (`131_...`, 2026-12-24, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/nv130-fq4.cu` only)**:
+    1. Templated `fq4_gemv_n1_mwpr_sm60` on `bool CHECK_M` to eliminate per-row `@P0/@P1/@P2 BRA` inside the K-loop on aligned `M` (`M % 2 == 0 && M <= 5120` -> `<4,2,true,false>`, `M % 4 == 0` -> `<4,4,true/false,false>`).
+    2. Switched streaming weight/scale loads (`W_qs`, `W_do`, `G_qs`, `G_do`) to `__ldcs` while keeping reused `yh`/`yds` on `__ldg` (`LDG.E.CI.128`).
+  - **Verification (`250 W`, `2x P100`, `Muse-Glimmer-1.5-30B-INT4-FQ4_256`)**:
+    - Microbench (`GPU 0`, `STACK:0`): `GU_sharded` `69.92 -> 64.52 us` (`r2_cg: 63.81`, **`+8.4..+9.6%`**), `Down_sharded` `40.38 -> 34.05 us` (**`+18.6%`**), `QKV_sharded` `20.27 -> 17.18 us` (**`+18.0%`**), `Q_small` `9.32 -> 7.94 us` (**`+17.4%`**), `GU_full` `126.18 -> 121.35 us` (**`+4.0%`**, `564.7 GB/s`).
+    - `cuobjdump nv130-fq4.cu.o`: **`49/49 STACK:0 LOCAL:0`** (`<4,4,false,false>` `REG:48`, `<4,2,true,false>` `REG:56`, `<4,4,true,false>` `REG:64`).
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`; greedy `--temp 0` coherent (`llama-cli` `46.8 -> 49.0 t/s`, **`+4.7%`**).
+    - `llama-bench` (`-p 1 -n 128 -r 5`, `LD_LIBRARY_PATH` apples-to-apples vs `bins/130_14b3418`):
+      - `tg128`: `49.05 +/- 0.04` -> **`50.01 +/- 0.03 t/s` (`+2.0%`, `+0.96 t/s`; `+19.7%` vs `NVFP4` `41.79`)**.
+      - `pp1`: `49.20 +/- 2.13` -> **`49.98 +/- 2.16 t/s` (`+1.6%`, `+0.78 t/s`)**.
+  - **Dead-ends recorded**:
+    - `1 warp = 1 row` (`w1r1_n1`, zero SMEM/BAR): **`-11.3%..-15.9%`** across all shapes (`GU`, `Down`, `QKV`, `GU_full`).
+    - Forcing `MIN_CTA=9` (`56` regs) on `HAS_GATE=true` branchless `mwpr`: `STACK:48`, **`-36.6%..-39.4%`** (`310..329 GB/s`).
+    - SASS review traps corrected: `0x0730/0e18/13c8/16c8` load `dm` scales, not `x` (`x` is loaded once per K-iter); `a *= 64` on pre-scaled `y` (`16384/amax`) overflows FP16 (`65504`).
+
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
   - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:

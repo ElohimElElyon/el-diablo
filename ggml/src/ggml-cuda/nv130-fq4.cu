@@ -542,7 +542,7 @@ static __global__ void fq4_gemv_n1_sm60(
 #endif
 }
 
-template <int NWARPS, int RPW, bool HAS_GATE>
+template <int NWARPS, int RPW, bool HAS_GATE, bool CHECK_M = true>
 __launch_bounds__(NWARPS * 32)
 static __global__ void fq4_gemv_n1_mwpr_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -594,15 +594,15 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
 
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
-            if (row0 + r < M) {
-                const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(w_base + (uint32_t) r * row_qs_stride + b_off));
-                const float2 dof = __half22float2(__ldg(&d_base[r * n_blk + b]));
+            if (!CHECK_M || (row0 + r < M)) {
+                const uint4 q4 = __ldcs(reinterpret_cast<const uint4 *>(w_base + (uint32_t) r * row_qs_stride + b_off));
+                const float2 dof = __half22float2(__ldcs(&d_base[r * n_blk + b]));
                 const half2 s = fq4_dot32_eo(q4, y0, y1, y2, y3);
                 const float2 sf = __half22float2(s);
                 acc[r] = fmaf(dof.x, fmaf(sf.x + sf.y, ds.x, dof.y * ds_off), acc[r]);
                 if constexpr (HAS_GATE) {
-                    const uint4 gq4 = __ldg(reinterpret_cast<const uint4 *>(g_base + (uint32_t) r * row_qs_stride + b_off));
-                    const float2 gdof = __half22float2(__ldg(&gd_base[r * n_blk + b]));
+                    const uint4 gq4 = __ldcs(reinterpret_cast<const uint4 *>(g_base + (uint32_t) r * row_qs_stride + b_off));
+                    const float2 gdof = __half22float2(__ldcs(&gd_base[r * n_blk + b]));
                     const half2 gs = fq4_dot32_eo(gq4, y0, y1, y2, y3);
                     const float2 gsf = __half22float2(gs);
                     acc_g[r] = fmaf(gdof.x, fmaf(gsf.x + gsf.y, ds.x, gdof.y * ds_off), acc_g[r]);
@@ -2177,19 +2177,22 @@ bool ggml_cuda_mul_mat_fq4(
 
         if (w_planar) {
             if (has_gate) {
-                if (M <= 2048) {
-                    fq4_gemv_n1_mwpr_sm60<4, 2, true><<<(int) ((M + 1) / 2), 128, 0, stream>>>(
+                if (M % 2 == 0 && M <= 5120) {
+                    fq4_gemv_n1_mwpr_sm60<4, 2, true, false><<<(int) (M / 2), 128, 0, stream>>>(
+                        W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr, D_ptr, (int) M, (int) K, glu_op, glu_limit);
+                } else if (M % 4 == 0) {
+                    fq4_gemv_n1_mwpr_sm60<4, 4, true, false><<<(int) (M / 4), 128, 0, stream>>>(
                         W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr, D_ptr, (int) M, (int) K, glu_op, glu_limit);
                 } else {
-                    fq4_gemv_n1_mwpr_sm60<4, 4, true><<<(int) ((M + 3) / 4), 128, 0, stream>>>(
+                    fq4_gemv_n1_mwpr_sm60<4, 2, true, true><<<(int) ((M + 1) / 2), 128, 0, stream>>>(
                         W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr, D_ptr, (int) M, (int) K, glu_op, glu_limit);
                 }
             } else {
-                if (M <= 2048) {
-                    fq4_gemv_n1_mwpr_sm60<4, 2, false><<<(int) ((M + 1) / 2), 128, 0, stream>>>(
+                if (M % 4 == 0) {
+                    fq4_gemv_n1_mwpr_sm60<4, 4, false, false><<<(int) (M / 4), 128, 0, stream>>>(
                         W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr, D_ptr, (int) M, (int) K, glu_op, glu_limit);
                 } else {
-                    fq4_gemv_n1_mwpr_sm60<4, 4, false><<<(int) ((M + 3) / 4), 128, 0, stream>>>(
+                    fq4_gemv_n1_mwpr_sm60<4, 2, false, true><<<(int) ((M + 1) / 2), 128, 0, stream>>>(
                         W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr, D_ptr, (int) M, (int) K, glu_op, glu_limit);
                 }
             }
