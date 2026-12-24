@@ -362,6 +362,144 @@ static __global__ void top_k_sel_idx_kernel(
     }
 }
 
+// Warp-scan compaction for I32 mode: eliminates single-address shared atomicAdd contention
+// and uses 128-bit int4 loads when n_blk == 4 contiguous (Qwen4 kpool=4).
+template<int BS, bool BLK4_CONTIG>
+static __global__ __launch_bounds__(BS) void top_k_sel_idx_wscan_kernel(
+        const int32_t * __restrict__ top_k,
+        const float   * __restrict__ score,
+        const int32_t * __restrict__ blocks,
+        const int32_t * __restrict__ extra,
+        int32_t       * __restrict__ dst,
+        const int32_t n_kv, const int64_t n_sel, const int64_t nrows,
+        const int64_t ne1, const int64_t ne2,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    constexpr int NW = BS / 32;
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t       * dst_row   = dst   + ir*n_sel;
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+    const float   * score_row = score ? (score + i1*ss1 + i2*ss2 + i3*ss3) : nullptr;
+    const int32_t * extra_row = extra ? (extra + i1*se1 + i2*se2 + i3*se3) : nullptr;
+
+    __shared__ int s_warp[NW];
+
+    const int64_t total = n_top + n_extra;
+    int cur = 0;
+
+    for (int64_t base = 0; base < total; base += BS) {
+        const int64_t i = base + tid;
+        int vn = 0;
+        int32_t p = -1;
+        int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        bool v0 = false, v1 = false, v2 = false, v3 = false;
+        bool is_blk_gen = false;
+
+        if (i < n_top) {
+            p = top_k_row[i*sk0];
+            if (p >= 0 && p < n_pick && (!score_row || score_row[p*ss0] > -INFINITY)) {
+                if constexpr (BLK4_CONTIG) {
+                    const int4 b = *reinterpret_cast<const int4 *>(blocks + p*sb1);
+                    c0 = b.x; c1 = b.y; c2 = b.z; c3 = b.w;
+                    v0 = (c0 >= 0 && c0 < n_kv);
+                    v1 = (c1 >= 0 && c1 < n_kv);
+                    v2 = (c2 >= 0 && c2 < n_kv);
+                    v3 = (c3 >= 0 && c3 < n_kv);
+                    vn = int(v0) + int(v1) + int(v2) + int(v3);
+                } else if (!blocks) {
+                    c0 = p;
+                    v0 = (p < n_kv);
+                    vn = int(v0);
+                } else {
+                    is_blk_gen = true;
+                    for (int64_t k = 0; k < n_blk; ++k) {
+                        const int32_t c = blocks[k*sb0 + p*sb1];
+                        vn += (c >= 0 && c < n_kv);
+                    }
+                }
+            }
+        } else if (i < total) {
+            c0 = extra_row[(i - n_top)*se0];
+            v0 = (c0 >= 0 && c0 < n_kv);
+            vn = int(v0);
+        }
+
+        int inc = vn;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) {
+                inc += n;
+            }
+        }
+        if (lane == 31) {
+            s_warp[warp] = inc;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            int wv = (lane < NW) ? s_warp[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < NW; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, wv, off);
+                if (lane >= off) {
+                    wv += n;
+                }
+            }
+            if (lane < NW) {
+                s_warp[lane] = wv;
+            }
+        }
+        __syncthreads();
+
+        int pos = cur + (warp > 0 ? s_warp[warp - 1] : 0) + (inc - vn);
+        if constexpr (BLK4_CONTIG) {
+            if (v0) { if (pos < n_sel) dst_row[pos] = c0; ++pos; }
+            if (v1) { if (pos < n_sel) dst_row[pos] = c1; ++pos; }
+            if (v2) { if (pos < n_sel) dst_row[pos] = c2; ++pos; }
+            if (v3) { if (pos < n_sel) dst_row[pos] = c3; }
+        } else if (!is_blk_gen) {
+            if (v0 && pos < n_sel) {
+                dst_row[pos] = c0;
+            }
+        } else if (vn > 0) {
+            for (int64_t k = 0; k < n_blk; ++k) {
+                const int32_t c = blocks[k*sb0 + p*sb1];
+                if (c >= 0 && c < n_kv) {
+                    if (pos < n_sel) {
+                        dst_row[pos] = c;
+                    }
+                    ++pos;
+                }
+            }
+        }
+
+        cur += s_warp[NW - 1];
+        if (base + BS < total) {
+            __syncthreads();
+        }
+    }
+
+    const int final_cnt = cur < n_sel ? cur : (int) n_sel;
+    for (int64_t j = final_cnt + tid; j < n_sel; j += BS) {
+        dst_row[j] = 0;
+    }
+    if (tid == 0) {
+        dst[nrows*n_sel + ir] = final_cnt;
+    }
+}
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F16:
@@ -378,22 +516,61 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             const int32_t n_kv  = ggml_get_op_params_i32(dst, 0);
             const int64_t n_sel = dst->ne[0] - 1;
             const int64_t n_pick = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+            const int64_t n_blk  = blocks ? blocks->ne[0] : 1;
+            const int64_t n_extra = extra ? extra->ne[0] : 0;
             const size_t si = sizeof(int32_t);
             const size_t sf = sizeof(float);
             GGML_ASSERT(n_sel >= 0 && dst->nb[0] == si && ggml_is_contiguous(dst));
             const int64_t nrows = ggml_nrows(dst);
-            top_k_sel_idx_kernel<<<dim3(nrows, 1, 1), dim3(128, 1, 1), 0, ctx.stream()>>>(
-                (const int32_t *) top_k->data,
-                score  ? (const float   *) score->data  : nullptr,
-                blocks ? (const int32_t *) blocks->data : nullptr,
-                extra  ? (const int32_t *) extra->data  : nullptr,
-                (int32_t *) dst->data,
-                n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
-                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
-                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
-                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
-                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+            const int64_t sk0 = top_k->nb[0]/si, sk1 = top_k->nb[1]/si, sk2 = top_k->nb[2]/si, sk3 = top_k->nb[3]/si;
+            const int64_t ss0 = score  ? score->nb[0]/sf  : 0, ss1 = score  ? score->nb[1]/sf  : 0, ss2 = score  ? score->nb[2]/sf  : 0, ss3 = score  ? score->nb[3]/sf  : 0;
+            const int64_t sb0 = blocks ? blocks->nb[0]/si : 0, sb1 = blocks ? blocks->nb[1]/si : 0;
+            const int64_t se0 = extra  ? extra->nb[0]/si  : 0, se1 = extra  ? extra->nb[1]/si  : 0, se2 = extra  ? extra->nb[2]/si  : 0, se3 = extra  ? extra->nb[3]/si  : 0;
+            const bool blk4_contig = blocks && n_blk == 4 && sb0 == 1 && (sb1 & 3) == 0 &&
+                (((uintptr_t) blocks->data) & 15) == 0;
+            if (blk4_contig) {
+                if (top_k->ne[0] + n_extra > 512) {
+                    top_k_sel_idx_wscan_kernel<1024, true><<<dim3(nrows, 1, 1), dim3(1024, 1, 1), 0, ctx.stream()>>>(
+                        (const int32_t *) top_k->data,
+                        score  ? (const float   *) score->data  : nullptr,
+                        (const int32_t *) blocks->data,
+                        extra  ? (const int32_t *) extra->data  : nullptr,
+                        (int32_t *) dst->data,
+                        n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
+                        top_k->ne[0], n_pick, n_blk, n_extra,
+                        sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3);
+                } else {
+                    top_k_sel_idx_wscan_kernel<512, true><<<dim3(nrows, 1, 1), dim3(512, 1, 1), 0, ctx.stream()>>>(
+                        (const int32_t *) top_k->data,
+                        score  ? (const float   *) score->data  : nullptr,
+                        (const int32_t *) blocks->data,
+                        extra  ? (const int32_t *) extra->data  : nullptr,
+                        (int32_t *) dst->data,
+                        n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
+                        top_k->ne[0], n_pick, n_blk, n_extra,
+                        sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3);
+                }
+            } else if (n_blk <= 8) {
+                top_k_sel_idx_wscan_kernel<512, false><<<dim3(nrows, 1, 1), dim3(512, 1, 1), 0, ctx.stream()>>>(
+                    (const int32_t *) top_k->data,
+                    score  ? (const float   *) score->data  : nullptr,
+                    blocks ? (const int32_t *) blocks->data : nullptr,
+                    extra  ? (const int32_t *) extra->data  : nullptr,
+                    (int32_t *) dst->data,
+                    n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
+                    top_k->ne[0], n_pick, n_blk, n_extra,
+                    sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3);
+            } else {
+                top_k_sel_idx_kernel<<<dim3(nrows, 1, 1), dim3(128, 1, 1), 0, ctx.stream()>>>(
+                    (const int32_t *) top_k->data,
+                    score  ? (const float   *) score->data  : nullptr,
+                    blocks ? (const int32_t *) blocks->data : nullptr,
+                    extra  ? (const int32_t *) extra->data  : nullptr,
+                    (int32_t *) dst->data,
+                    n_kv, n_sel, nrows, dst->ne[1], dst->ne[2],
+                    top_k->ne[0], n_pick, n_blk, n_extra,
+                    sk0, sk1, sk2, sk3, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3);
+            }
         } break;
         default:
             GGML_ABORT("unsupported type");

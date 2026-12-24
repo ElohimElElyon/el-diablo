@@ -1420,7 +1420,13 @@ static void top_k_radix_cuda(
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (nv_opt_topk_1cta() && nv_is_130(cc) && nrows > 0 && k > 0 && k <= ncols) {
         if (ncols <= 17 * 1024 && nrows <= 56) {
-            top_k_radix_1row_reg12_sm60<17><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+            if (ncols <= 5 * 1024) {
+                top_k_radix_1row_reg12_sm60<5><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+            } else if (ncols <= 9 * 1024) {
+                top_k_radix_1row_reg12_sm60<9><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+            } else {
+                top_k_radix_1row_reg12_sm60<17><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+            }
             return;
         }
         if (ncols > 17 * 1024) {
