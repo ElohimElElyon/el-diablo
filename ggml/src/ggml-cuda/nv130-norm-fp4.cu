@@ -2615,8 +2615,13 @@ static __global__ void __launch_bounds__(128, 6) q8_0_shexp_gu_and_gate_sm60(
         const float         * __restrict__ x_f32,
         float               * __restrict__ shexp_h_dst,
         float               * __restrict__ gate_scalar_dst,
+        const float         * __restrict__ weights_in,
+        float               * __restrict__ weights_dst,
+        const float         * __restrict__ es_in,
+        float               * __restrict__ es_dst,
         const int M_sh,
-        const int K) {
+        const int K,
+        const int n_exp) {
 #if NV130
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -2624,6 +2629,12 @@ static __global__ void __launch_bounds__(128, 6) q8_0_shexp_gu_and_gate_sm60(
     const int grid_m = M_sh >> 2;
 
     if (blockIdx.x == grid_m) {
+        if (weights_dst && tid < n_exp) {
+            weights_dst[tid] = __ldg(&weights_in[tid]);
+        }
+        if (es_dst && tid < n_exp) {
+            es_dst[tid] = __ldg(&es_in[tid]);
+        }
         const int K4 = K >> 2;
         const float4 * wg4 = reinterpret_cast<const float4 *>(w_shexp_gate);
         const float4 * x4  = reinterpret_cast<const float4 *>(x_f32);
@@ -2732,7 +2743,8 @@ static __global__ void __launch_bounds__(128, 6) q8_0_shexp_gu_and_gate_sm60(
         shexp_h_dst[row] = acc_u * ggml_cuda_op_silu_single(acc_g);
     }
 #else
-    GGML_UNUSED_VARS(W_up, W_gate, Yh_ptr, Yds_ptr, w_shexp_gate, x_f32, shexp_h_dst, gate_scalar_dst, M_sh, K);
+    GGML_UNUSED_VARS(W_up, W_gate, Yh_ptr, Yds_ptr, w_shexp_gate, x_f32, shexp_h_dst, gate_scalar_dst,
+                     weights_in, weights_dst, es_in, es_dst, M_sh, K, n_exp);
 #endif
 }
 
@@ -2967,18 +2979,25 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
         return 0;
     }
 
+    // Redirect gate_scalar (and aliased MoE weights/scales) into mmvf_splitk_ws when gallocr reuses dead buffers.
+    float * ws = ctx.mmvf_splitk_ws ? (ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS) : nullptr;
+    const bool w_ovlp  = shexp_tail_overlaps(add, weights);
+    const bool es_ovlp = expert_scale && shexp_tail_overlaps(add, expert_scale);
+    const bool mmg_ovlp = shexp_tail_overlaps(mm_g, experts) || shexp_tail_overlaps(mm_g, weights) ||
+            (expert_scale && shexp_tail_overlaps(mm_g, expert_scale)) ||
+            shexp_tail_overlaps(mm_g, cur) || shexp_tail_overlaps(mm_g, w_sg) ||
+            shexp_tail_overlaps(add, mm_g) || shexp_tail_overlaps(glu, mm_g);
+    if ((w_ovlp || es_ovlp || mmg_ovlp) && ws == nullptr) {
+        return 0;
+    }
+
     // Require non-overlapping live inputs/intermediates with dst and Kernel-1 outputs.
-    if (shexp_tail_overlaps(add, experts) || shexp_tail_overlaps(add, weights) ||
-            (expert_scale && shexp_tail_overlaps(add, expert_scale)) ||
+    if (shexp_tail_overlaps(add, experts) ||
             shexp_tail_overlaps(add, cur) || shexp_tail_overlaps(add, w_sg) ||
-            shexp_tail_overlaps(add, glu) || shexp_tail_overlaps(add, mm_g) ||
+            shexp_tail_overlaps(add, glu) ||
             shexp_tail_overlaps(glu, experts) || shexp_tail_overlaps(glu, weights) ||
             (expert_scale && shexp_tail_overlaps(glu, expert_scale)) ||
-            shexp_tail_overlaps(glu, cur) || shexp_tail_overlaps(glu, w_sg) ||
-            shexp_tail_overlaps(glu, mm_g) ||
-            shexp_tail_overlaps(mm_g, experts) || shexp_tail_overlaps(mm_g, weights) ||
-            (expert_scale && shexp_tail_overlaps(mm_g, expert_scale)) ||
-            shexp_tail_overlaps(mm_g, cur) || shexp_tail_overlaps(mm_g, w_sg)) {
+            shexp_tail_overlaps(glu, cur) || shexp_tail_overlaps(glu, w_sg)) {
         return 0;
     }
 
@@ -2997,6 +3016,12 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
         return 0;
     }
 
+    float       * gate_ptr = ws ? (ws + 0) : (float *) mm_g->data;
+    float       * w_dst    = w_ovlp  ? (ws + 16) : nullptr;
+    float       * es_dst   = es_ovlp ? (ws + 32) : nullptr;
+    const float * w_k2     = w_ovlp  ? w_dst     : (const float *) weights->data;
+    const float * es_k2    = es_ovlp ? es_dst    : (expert_scale ? (const float *) expert_scale->data : nullptr);
+
     cudaStream_t stream = ctx.stream();
     q8_0_shexp_gu_and_gate_sm60<<<(unsigned int) ((M_sh >> 2) + 1), 128, 0, stream>>>(
         reinterpret_cast<const super_q8_0_x4 *>(w_up_p),
@@ -3006,16 +3031,20 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
         (const float *) w_sg->data,
         (const float *) cur->data,
         (float *) glu->data,
-        (float *) mm_g->data,
-        (int) M_sh, (int) K);
+        gate_ptr,
+        (const float *) weights->data,
+        w_dst,
+        expert_scale ? (const float *) expert_scale->data : nullptr,
+        es_dst,
+        (int) M_sh, (int) K, (int) n_exp);
 
     q8_0_shexp_down_8l_moe_tail_sm60<<<(unsigned int) (M_out >> 4), 128, 0, stream>>>(
         reinterpret_cast<const super_q8_0_x4 *>(w_down_p),
         (const float *) glu->data,
-        (const float *) mm_g->data,
+        gate_ptr,
         (const float *) experts->data,
-        expert_scale ? (const float *) expert_scale->data : nullptr,
-        (const float *) weights->data,
+        es_k2,
+        w_k2,
         (float *) add->data,
         (int) M_out, (int) n_exp);
 
