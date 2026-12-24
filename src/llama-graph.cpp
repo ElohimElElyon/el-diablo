@@ -2619,7 +2619,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (norm_w) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        static const int64_t opt_alpha_ktrain = []() {
+            const char * e = std::getenv("NV_MOE_ALPHA_KTRAIN");
+            return e ? (int64_t) std::atoi(e) : 0;
+        }();
+        // Eq. 4 alpha scaling: normalize by sum(probs of top k_train) so changing top-k keeps original weight scale.
+        ggml_tensor * weights_sum = nullptr;
+        if (opt_alpha_ktrain > 0 && opt_alpha_ktrain != n_expert_used && opt_alpha_ktrain <= n_expert &&
+                gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && selected_experts_in == nullptr) {
+            ggml_tensor * top_kt = ggml_argsort_top_k(ctx0, selection_probs, opt_alpha_ktrain);
+            ggml_tensor * w_kt   = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, probs, top_kt), opt_alpha_ktrain, n_tokens);
+            weights_sum = ggml_sum_rows(ctx0, w_kt);
+        } else {
+            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        }
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {

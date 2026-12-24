@@ -3785,7 +3785,7 @@ void common_speculative_apply_auto_ngram(common_params_speculative & spec) {
     }();
     static const uint16_t auto_ngram_m = []() {
         const char * e = std::getenv("NV_OPT_AUTO_NGRAM_M");
-        return (uint16_t) (e ? std::max(1, std::min(48, std::atoi(e))) : 12);
+        return (uint16_t) (e ? std::max(1, std::min(48, std::atoi(e))) : 32);
     }();
     if (!opt_auto_ngram) {
         return;
