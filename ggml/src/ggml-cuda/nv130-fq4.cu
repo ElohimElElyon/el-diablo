@@ -1620,9 +1620,30 @@ static __global__ void fq4_gemm_regy_sm60(
                 load_w(kt0); store_w(0); load_y(kt0); __syncthreads();
                 for (int ti = 0; ti < TPC; ++ti) {
                     const int st = ti & 1, nst = st ^ 1;
-                    if (ti + 1 < TPC) load_w(kt0 + ti + 1);
-                    comp(st);
-                    if (ti + 1 < TPC) { store_w(nst); load_y(kt0 + ti + 1); __syncthreads(); }
+                    if constexpr (MODE_SUB == 1 && K_PER_LANE == 8) {
+                        uint4 nr0 = make_uint4(0, 0, 0, 0), nr1 = make_uint4(0, 0, 0, 0);
+                        if (ti + 1 < TPC) {
+                            load_w(kt0 + ti + 1);
+                            const int koff = (kt0 + ti + 1) * BK;
+                            if (Yp0) nr0 = __ldg(reinterpret_cast<const uint4 *>(Yp0 + koff));
+                            if (Yp1) nr1 = __ldg(reinterpret_cast<const uint4 *>(Yp1 + koff));
+                        }
+                        comp(st);
+                        if (ti + 1 < TPC) {
+                            store_w(nst);
+                            const uint32_t a[4] = {nr0.x, nr0.y, nr0.z, nr0.w}, b[4] = {nr1.x, nr1.y, nr1.z, nr1.w};
+#pragma unroll
+                            for (int t = 0; t < 4; ++t) {
+                                y_reg[t * 2 + 0] = __byte_perm(a[t], b[t], 0x5410u);
+                                y_reg[t * 2 + 1] = __byte_perm(a[t], b[t], 0x7632u);
+                            }
+                            __syncthreads();
+                        }
+                    } else {
+                        if (ti + 1 < TPC) load_w(kt0 + ti + 1);
+                        comp(st);
+                        if (ti + 1 < TPC) { store_w(nst); load_y(kt0 + ti + 1); __syncthreads(); }
+                    }
                 }
             } else {
                 for (int ti = 0; ti < TPC; ++ti) {
@@ -1979,7 +2000,7 @@ static void fq4_launch_regy_single(
         return;
     }
     if (N <= 64) {
-        const int n_ctas = 336;
+        const int n_ctas = 280;
         const int tiles_n = (N + 63) / 64;
         if (tiles_m * tiles_n < n_ctas) {
             fq4_zero_dst_cols(D_ptr, M, N, ldc, stream);

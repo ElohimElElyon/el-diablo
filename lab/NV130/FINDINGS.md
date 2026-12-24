@@ -1268,6 +1268,35 @@
     - `llama-bench` (`pp2`): **`85.86 +/- 3.77 t/s`** (beats `NVFP4` `83.76` by **`+2.5%`**).
     - Comprehensive outcome: `FQ4_256` INT4 now beats `NVFP4` across **ALL** regimes (`pp1..2048`, `tg128`, `DFlash2`).
 
+- **Task 23: `NV130` `FQ4_256` 1-Shift Subnormal INT4 Unpack for `N>=2` (`129_1ca9982`, 2026-12-24, KEPT)**:
+  - **Changes (`no_int_hfma2.cuh`, `nv130-fq4.cu`, `nv130-norm-fp4.cu`)**:
+    1. Added `no_int4x8_to_half2x4_sub_v1_raw` (`0x000F000F` / `0x00F000F0` + single `>> 8`, saving 3 half-rate shifts per `uint32` on `sm_60`). Paired with `inv_lo = 32768/amax`, `inv_hi = 2048/amax`, `ds.x = 512*amax` (no `half` overflow; avoids `16 * 16384 = 262144 > 65504`).
+    2. Switched `Y_PACK_FMT_FQ4_EO` packers (`fq4_pack_y_eo_sm60`, `rms_norm_mul_fq4_pack_f32`, `act_fq4_pack_f32`) to `v1` for `N>=2` (`N > 1` / `gridDim.x > 1` / `gridDim.y > 1`) while keeping `N=1` (`fq4_dot32_eo` / `mwpr`) on the original `0x03C003C0` path (`REG:56`, avoids `-1.2%` micro / `-2.3%` `tg128` dip at `REG:63`).
+    3. Switched `fq4_pack_y_regy_sub_sm60` and `fq4_gemm_regy_sm60` (`MODE_SUB == 1`) to `v1` (even/odd `k` maps cleanly to `lo`/`hi` nibbles).
+    4. Lowered `fq4_smalln_pair_db_sm60<2,8,4,false>` `MIN_CTA` from `4` to `3` to clear `STACK:24`.
+  - **Verification (`GPU 0`, `9984x6656 GU`)**:
+    - Exact FP32 NMSE: `gauss 1.12e-5` (vs `1.12e-5`), `out100 5.51e-6` (vs `5.46e-6`), `tiny-12 0.00e+00`, `negonly 1.26e-4` (vs `1.26e-4`).
+    - Alternating 5-round microbench: `bt2 N=4` `198.2 -> 171.8..173.3 us (+14.4..+15.1%, ~398 GB/s)`, `bt2 N=2` `139.7 -> 135.1 us (+3.4%, ~507 GB/s)`, `pack_y N=4` `2.57 -> 2.59 us`, `regy N=64` `693.6 -> 687.9 us (+0.8%)`.
+    - `cuobjdump`: `nv130-fq4.cu.o` `48/48` and `nv130-norm-fp4.cu.o` `141/141` `STACK:0 LOCAL:0`.
+  - **Dead-ends recorded**:
+    - `k_sub` outer loop reorder in `bt2`: `REG:80 STACK:64..80` at `MIN_CTA=3` (`301.8..327.3 us`), and `183.5 us` vs `orig_v1 171.8 us` at `MIN_CTA=2`.
+    - `v1` unpack on `N=1 mwpr`: `REG:56 -> 63`, `126.1 -> 127.6 us (-1.2%)`, `tg128 49.11 -> 47.96 t/s (-2.3%)`.
+    - Earlier SASS review trap: `fq4_gemv_n1_sm60` is the AoS fallback (`PLANAR=false`); real prod `N=1` is `fq4_gemv_n1_mwpr_sm60` (`12x LDG.128`, `4x XMAD`, `0x BRX`, `0x SYNC` in loop). Also `0x0628 MOV R47, R5` is live (high half of 64-bit pointer `[R46:R47]`).
+
+- **Task 24: `NV130` `FQ4_256` `regy_n64` Prefetch-Y `LDG.128` + `n_ctas=280` (`130_...`, 2026-12-24, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/nv130-fq4.cu` only)**:
+    1. In `fq4_gemm_regy_sm60` (`DB == 1 && MODE_SUB == 1 && K_PER_LANE == 8`, `THR=64`, `6 CTA/SM`), issued next `Yp0`/`Yp1` `LDG.E.CI.128` before `comp(st)` and ran `__byte_perm` + `y_reg` update after `comp(st)`.
+    2. Lowered `N <= 64` Stream-K launch grid from `n_ctas=336` to `280` (`56 * 5`, lower split/atomic contention).
+  - **Verification (`250 W`, `2x P100`, `Muse-Glimmer-1.5-30B-INT4-FQ4_256`, `-r 3`)**:
+    - Microbench (`9984x64x6656`, `GPU 0`): `m0_336 693.6 us (12.26 TF)` -> `m0_280 682.2 us (12.47 TF)` -> `pfY_280 657.5 us (12.94 TF)` -> `pfY+v1_280 651.2 us (13.06 TF, +6.2%)`.
+    - `cuobjdump`: `nv130-fq4.cu.o` `48/48` `STACK:0 LOCAL:0` (`regy<64,64,64,16,1,256,true,1,6>` `REG:167`), `nv130-norm-fp4.cu.o` `141/141` `STACK:0 LOCAL:0`.
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`, `RMS_NORM 121/121 PASS`; greedy `--temp 0` coherent (`46.8 t/s`).
+    - Combined `llama-bench` (`128_3bc6493` -> `130`): `pp1 48.69->48.54`, `pp2 88.09->88.22 (+0.1%)`, `pp4 141.81->145.08 (+2.3%)`, `pp8 164.34->168.29 (+2.4%)`, `pp16 235.12->236.85 (+0.7%)`, `pp32 317.32->321.14 (+1.2%)`, `pp64 370.22->391.84 (+5.8%)`, `pp128 417.24->416.86`, `pp256 425.48->425.74`, `tg128 49.11->49.07`.
+  - **Dead-ends recorded**:
+    - Hoisting `Wdo_row[8]`/`Yds_col[8]` arrays in `regy_n64`: `REG:168 STACK:176`, regressed `11.12 -> 8.69 TF`.
+    - `float4` (`STG.E.128`) epilogue in `regy_n64`: `STACK:0` but `REG:164 -> 168` altered K-loop scheduling (`DEPBAR: 10 -> 7`), regressed `12.32 -> 11.60 TF`.
+    - Note: `THR=64` (not `256`), so `REG:164..167` runs `6 CTA/SM` (12 warps/SM, 18.75% occ); `sW` max offset `4590 < 4608 B` (no OOB).
+
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
   - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:
