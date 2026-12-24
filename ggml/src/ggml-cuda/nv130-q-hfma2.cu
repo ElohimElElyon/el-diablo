@@ -19,6 +19,15 @@ static __device__ __forceinline__ float q_hfma2_apply_glu(float val, float gate_
     }
 }
 
+template <bool FAST_SWIGLU>
+static __device__ __forceinline__ float q_hfma2_apply_glu_t(float val, float gate_val, ggml_glu_op op, float limit) {
+    if constexpr (FAST_SWIGLU) {
+        return val * ggml_cuda_op_silu_single(gate_val);
+    } else {
+        return q_hfma2_apply_glu(val, gate_val, op, limit);
+    }
+}
+
 static __device__ __forceinline__ uint32_t q_hfma2_load_u32_b2(const void * p) {
     const uint16_t * p16 = reinterpret_cast<const uint16_t *>(p);
     return static_cast<uint32_t>(__ldg(&p16[0])) | (static_cast<uint32_t>(__ldg(&p16[1])) << 16);
@@ -1983,7 +1992,7 @@ static __global__ void q6k_gemv_sb1_r2_hfma2_sm60(
 #endif
 }
 
-template <int BN, bool HAS_GATE>
+template <int BN, bool HAS_GATE, bool FAST_SWIGLU = false>
 __launch_bounds__(128, BN >= 6 ? 2 : 4)
 static __global__ void q6k_gemm_small_n_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -2124,7 +2133,7 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
                 const float v  = warp_reduce_sum<32>(acc[r][c]);
                 const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[r][c]) : 0.0f;
                 if (lane_id == 0) {
-                    D_ptr[int64_t(c) * s1 + row0 + r] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
+                    D_ptr[int64_t(c) * s1 + row0 + r] = HAS_GATE ? q_hfma2_apply_glu_t<FAST_SWIGLU>(v, gv, glu_op, glu_limit) : v;
                 }
             }
         }
@@ -2371,11 +2380,17 @@ static bool q6k_try_gemm_small_n_sm60(
     auto launch = [&](auto bn_tag) {
         constexpr int BN = decltype(bn_tag)::value;
         if (has_gate) {
-            q6k_gemm_small_n_hfma2_sm60<BN, true><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) w_ptr, (const uint8_t *) g_ptr, yh_ptr, yds_ptr,
-                (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
+            if (glu_op == GGML_GLU_OP_SWIGLU) {
+                q6k_gemm_small_n_hfma2_sm60<BN, true, true><<<grid, 128, 0, stream>>>(
+                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr, yh_ptr, yds_ptr,
+                    (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
+            } else {
+                q6k_gemm_small_n_hfma2_sm60<BN, true, false><<<grid, 128, 0, stream>>>(
+                    (const uint8_t *) w_ptr, (const uint8_t *) g_ptr, yh_ptr, yds_ptr,
+                    (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
+            }
         } else {
-            q6k_gemm_small_n_hfma2_sm60<BN, false><<<grid, 128, 0, stream>>>(
+            q6k_gemm_small_n_hfma2_sm60<BN, false, false><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, s1, glu_op, glu_limit);
         }
@@ -3053,7 +3068,7 @@ static __global__ void q5k_gemv_n1_hfma2_sm60(
 #endif
 }
 
-template <int BN, bool HAS_GATE, bool IS_Q4_K>
+template <int BN, bool HAS_GATE, bool IS_Q4_K, bool FAST_SWIGLU = false>
 __launch_bounds__(128, BN >= 5 ? 3 : 4)
 static __global__ void q5k_gemm_small_n_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -3191,7 +3206,7 @@ static __global__ void q5k_gemm_small_n_hfma2_sm60(
                 const float v  = warp_reduce_sum<32>(acc[r][c]);
                 const float gv = HAS_GATE ? warp_reduce_sum<32>(acc_g[r][c]) : 0.0f;
                 if (lane_id == 0) {
-                    D_ptr[int64_t(c) * s1 + row0 + r] = HAS_GATE ? q_hfma2_apply_glu(v, gv, glu_op, glu_limit) : v;
+                    D_ptr[int64_t(c) * s1 + row0 + r] = HAS_GATE ? q_hfma2_apply_glu_t<FAST_SWIGLU>(v, gv, glu_op, glu_limit) : v;
                 }
             }
         }
@@ -3248,11 +3263,17 @@ static bool qk_try_gemm_small_n_sm60(
         constexpr int  BN      = decltype(bn_tag)::value;
         constexpr bool IS_Q4_K = decltype(q4k_tag)::value;
         if (has_gate) {
-            q5k_gemm_small_n_hfma2_sm60<BN, true, IS_Q4_K><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) src0->data, (const uint8_t *) gate->data, yh_ptr, yds_ptr,
-                (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
+            if (glu_op == GGML_GLU_OP_SWIGLU) {
+                q5k_gemm_small_n_hfma2_sm60<BN, true, IS_Q4_K, true><<<grid, 128, 0, stream>>>(
+                    (const uint8_t *) src0->data, (const uint8_t *) gate->data, yh_ptr, yds_ptr,
+                    (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
+            } else {
+                q5k_gemm_small_n_hfma2_sm60<BN, true, IS_Q4_K, false><<<grid, 128, 0, stream>>>(
+                    (const uint8_t *) src0->data, (const uint8_t *) gate->data, yh_ptr, yds_ptr,
+                    (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
+            }
         } else {
-            q5k_gemm_small_n_hfma2_sm60<BN, false, IS_Q4_K><<<grid, 128, 0, stream>>>(
+            q5k_gemm_small_n_hfma2_sm60<BN, false, IS_Q4_K, false><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) src0->data, nullptr, yh_ptr, yds_ptr,
                 (float *) dst->data, (int) ne01, n_sb, stride_blk, s1, glu_op, glu_limit);
         }
@@ -8482,7 +8503,7 @@ static bool q_try_dense_regy_all_sm60(
     return true;
 }
 
-template <ggml_type TYPE, int BN, bool X_PADDED, bool HAS_GATE>
+template <ggml_type TYPE, int BN, bool X_PADDED, bool HAS_GATE, bool FAST_SWIGLU = false>
 __launch_bounds__(128, 4)
 static __global__ void q_hfma2_tiled_mmid_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -8508,10 +8529,10 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     const int block_m = blockIdx.x * BM_OUT;
     if (block_m >= M) return;
 
-    __shared__ half2  sW[2][64][17];
+    __shared__ half2   sW[2][64][17];
     __shared__ alignas(16) half2 sY[2][BN][20];
-    __shared__ int    s_dst_idx[BN];
-    __shared__ int    s_y_vec[BN];
+    __shared__ int64_t s_dst_off[BN];
+    __shared__ int     s_y_vec[BN];
 
     extern __shared__ uint32_t smem_dyn[];
     const uint32_t * s_lut  = nullptr;
@@ -8553,12 +8574,12 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     if (tid < BN) {
         if (tid < n_cols_tile) {
             const int dst_idx = ids_dst[col_low + tid];
-            s_dst_idx[tid] = dst_idx;
             const int tok  = dst_idx / n_expert_used;
             const int slot = dst_idx - tok * n_expert_used;
-            s_y_vec[tid] = tok * ne11 + (ne11 == 1 ? 0 : (slot % ne11));
+            s_dst_off[tid] = int64_t(tok) * s2 + int64_t(slot) * s1;
+            s_y_vec[tid]   = tok * ne11 + (ne11 == 1 ? 0 : (slot % ne11));
         } else {
-            s_dst_idx[tid] = -1;
+            s_dst_off[tid] = -1;
             s_y_vec[tid]   = -1;
         }
     }
@@ -8716,18 +8737,16 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
     for (int ni = 0; ni < TN; ++ni) {
         const int col_in_tile = tn + ni;
         if (col_in_tile < n_cols_tile) {
-            const int dst_idx = s_dst_idx[col_in_tile];
-            if (dst_idx >= 0) {
-                const int tok  = dst_idx / n_expert_used;
-                const int slot = dst_idx - tok * n_expert_used;
-                float * dst_col = D_ptr + int64_t(tok) * s2 + int64_t(slot) * s1;
+            const int64_t dst_off = s_dst_off[col_in_tile];
+            if (dst_off >= 0) {
+                float * dst_col = D_ptr + dst_off;
                 #pragma unroll
                 for (int mi = 0; mi < TM; ++mi) {
                     const int gm = block_m + tm + mi;
                     if (gm < M) {
                         float val = f_acc[mi][ni];
                         if constexpr (HAS_GATE) {
-                            val = q_hfma2_apply_glu(val, f_acc_g[mi][ni], glu_op, glu_limit);
+                            val = q_hfma2_apply_glu_t<FAST_SWIGLU>(val, f_acc_g[mi][ni], glu_op, glu_limit);
                         }
                         dst_col[gm] = val;
                     }
@@ -9157,7 +9176,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
             (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn_c, si1, /*sis1=*/1, /*write_inverse=*/false,
             out_ptr, (int) ne0, (int) (nb1 / sizeof(float)), (int) (nb2 / sizeof(float)), stream);
         const dim3 grid_c((unsigned int) m_tiles, (unsigned int) ntj_c, 1);
-        const size_t base_smem = (bn_c == 16) ? 11392u : 14080u;
+        const size_t base_smem = (bn_c == 16) ? 11456u : 14208u;
         const size_t dyn_smem  = cap4_c ? std::max(lut_smem, 16384u - base_smem) : lut_smem;
 
         auto launch_type = [&](auto type_tag, bool can_pad) {
@@ -9166,7 +9185,17 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
                 constexpr int  BN_T = decltype(bn_tag)::value;
                 constexpr bool PAD  = decltype(pad_tag)::value;
                 constexpr bool GT   = decltype(gate_tag)::value;
-                q_hfma2_tiled_mmid_sm60<T, BN_T, PAD, GT><<<grid_c, 128, dyn_smem, stream>>>(
+                if constexpr (GT) {
+                    if (glu_op == GGML_GLU_OP_SWIGLU) {
+                        q_hfma2_tiled_mmid_sm60<T, BN_T, PAD, GT, true><<<grid_c, 128, dyn_smem, stream>>>(
+                            (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                            y_q_buf.ptr, ids_dst.get(), tile_spec.get(), out_ptr,
+                            (int) ne01, (int) ne00, (int) ne02, (int) n_expert_used, (int) ne11,
+                            (int64_t) nb01, (int64_t) nb02, s1, s2, glu_op, glu_limit);
+                        return;
+                    }
+                }
+                q_hfma2_tiled_mmid_sm60<T, BN_T, PAD, GT, false><<<grid_c, 128, dyn_smem, stream>>>(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                     y_q_buf.ptr, ids_dst.get(), tile_spec.get(), out_ptr,
                     (int) ne01, (int) ne00, (int) ne02, (int) n_expert_used, (int) ne11,
