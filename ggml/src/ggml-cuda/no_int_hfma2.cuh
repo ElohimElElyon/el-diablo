@@ -55,10 +55,17 @@ __device__ __forceinline__ void no_int4x8_to_half2x4_sub_v1_raw(
 //   od = half2(u1, u3) * 2^-22
 __device__ __forceinline__ void no_int8x4_to_half2x2_sub_raw(
         uint32_t s8_4, half2 & ev, half2 & od) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    // Bit-exact 4-ALU LOP3 (0x6a = (A & B) ^ C): ((s8_4 << 2) & 0x03fc03fc) ^ 0x02000200
+    uint32_t r_ev, r_od;
+    asm("lop3.b32 %0, %1, 0x03fc03fc, 0x02000200, 0x6a;" : "=r"(r_ev) : "r"(s8_4 << 2));
+    asm("lop3.b32 %0, %1, 0x03fc03fc, 0x02000200, 0x6a;" : "=r"(r_od) : "r"(s8_4 >> 6));
+#else
     constexpr uint32_t M_Q8 = 0x03FC03FCu;
     const uint32_t u    = s8_4 ^ 0x80808080u;
     const uint32_t r_ev = (u << 2) & M_Q8;
     const uint32_t r_od = (u >> 6) & M_Q8;
+#endif
     ev = *reinterpret_cast<const half2 *>(&r_ev);
     od = *reinterpret_cast<const half2 *>(&r_od);
 }

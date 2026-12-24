@@ -5501,8 +5501,10 @@ static __global__ void q8_0_pack_y_h2_sm60(
 }
 
 // Lean small-N (BN=1..4) Q8_0 subnormal HFMA2 GEMM (+ optional fused GLU) on NV130.
-template <int BN, bool X_PADDED, bool HAS_GATE, int RPW_OVR = 0, int WARPS = 4>
-__launch_bounds__(WARPS * 32, (WARPS == 1) ? 16 : ((WARPS == 2) ? ((BN <= 2 && !HAS_GATE) ? 12 : 8) : ((BN <= 3 && !HAS_GATE) ? 6 : 4)))
+// Single HFMA2 chain (when BN*(1+HAS_GATE)>=4), __hadd reduction, hoisted d next to qs,
+// and FAST_SWIGLU template (shrinks epilogue 4.4 KB -> <0.8 KB, drops REG 92/112 -> <=80 = 6 CTA/SM).
+template <int BN, bool X_PADDED, bool HAS_GATE, int RPW_OVR = 0, int WARPS = 4, bool FAST_SWIGLU = false>
+__launch_bounds__(WARPS * 32, (WARPS == 1) ? 16 : ((WARPS == 2) ? ((BN <= 2 && !HAS_GATE) ? 12 : 8) : 6))
 static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -5565,18 +5567,36 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         no_int8x4_to_half2x2_sub_raw(q4[2], w[4], w[5]);
         no_int8x4_to_half2x2_sub_raw(q4[3], w[6], w[7]);
 
-        #pragma unroll
-        for (int j = 0; j < BN; ++j) {
-            half2 ha0 = __hmul2(w[0], yh[j][0]);
-            half2 ha1 = __hmul2(w[1], yh[j][1]);
-            ha0 = __hfma2(w[2], yh[j][2], ha0);
-            ha1 = __hfma2(w[3], yh[j][3], ha1);
-            ha0 = __hfma2(w[4], yh[j][4], ha0);
-            ha1 = __hfma2(w[5], yh[j][5], ha1);
-            ha0 = __hfma2(w[6], yh[j][6], ha0);
-            ha1 = __hfma2(w[7], yh[j][7], ha1);
-            const float2 f = __half22float2(__hadd2(ha0, ha1));
-            out_acc[j] += ((f.x + f.y) * yds[j].x + yds[j].y) * dw;
+        if constexpr (BN >= 3 || (BN >= 2 && HAS_GATE)) {
+            // Single HFMA2 chain per token: BN*(1+HAS_GATE) >= 4 independent chains cover latency (-8 regs, -8 HADD2).
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                half2 ha = __hmul2(w[0], yh[j][0]);
+                ha = __hfma2(w[1], yh[j][1], ha);
+                ha = __hfma2(w[2], yh[j][2], ha);
+                ha = __hfma2(w[3], yh[j][3], ha);
+                ha = __hfma2(w[4], yh[j][4], ha);
+                ha = __hfma2(w[5], yh[j][5], ha);
+                ha = __hfma2(w[6], yh[j][6], ha);
+                ha = __hfma2(w[7], yh[j][7], ha);
+                const float dot = __half2float(__hadd(__low2half(ha), __high2half(ha)));
+                out_acc[j] = fmaf(fmaf(dot, yds[j].x, yds[j].y), dw, out_acc[j]);
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                half2 ha0 = __hmul2(w[0], yh[j][0]);
+                half2 ha1 = __hmul2(w[1], yh[j][1]);
+                ha0 = __hfma2(w[2], yh[j][2], ha0);
+                ha1 = __hfma2(w[3], yh[j][3], ha1);
+                ha0 = __hfma2(w[4], yh[j][4], ha0);
+                ha1 = __hfma2(w[5], yh[j][5], ha1);
+                ha0 = __hfma2(w[6], yh[j][6], ha0);
+                ha1 = __hfma2(w[7], yh[j][7], ha1);
+                const half2 hs = __hadd2(ha0, ha1);
+                const float dot = __half2float(__hadd(__low2half(hs), __high2half(hs)));
+                out_acc[j] = fmaf(fmaf(dot, yds[j].x, yds[j].y), dw, out_acc[j]);
+            }
         }
     };
 
@@ -5599,32 +5619,32 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
             #pragma unroll
             for (int r = 0; r < RPW; ++r) {
                 uint32_t q4[4];
-                float dw;
+                half dh;
                 if constexpr (X_PADDED) {
                     const uint2 * qp2 = reinterpret_cast<const uint2 *>(w_sup[r]->qs + sup_q_off);
+                    dh = __ldcs(&w_sup[r]->d[sub]);
                     const uint2 a = __ldcs(&qp2[0]);
                     const uint2 b = __ldcs(&qp2[1]);
                     q4[0] = a.x; q4[1] = a.y; q4[2] = b.x; q4[3] = b.y;
-                    dw = __half2float(__ldcs(&w_sup[r]->d[sub]));
                 } else {
+                    dh = __ldcs(&w_blk[r]->d);
                     #pragma unroll
                     for (int k = 0; k < 4; ++k) q4[k] = q_hfma2_load_u32_b2(w_blk[r]->qs + half16 * 16 + k * 4);
-                    dw = __half2float(__ldcs(&w_blk[r]->d));
                 }
-                accum_q4(q4, dw, yh, yds, acc[r]);
+                accum_q4(q4, __half2float(dh), yh, yds, acc[r]);
                 if constexpr (HAS_GATE) {
                     if constexpr (X_PADDED) {
                         const uint2 * qp2 = reinterpret_cast<const uint2 *>(g_sup[r]->qs + sup_q_off);
+                        dh = __ldcs(&g_sup[r]->d[sub]);
                         const uint2 a = __ldcs(&qp2[0]);
                         const uint2 b = __ldcs(&qp2[1]);
                         q4[0] = a.x; q4[1] = a.y; q4[2] = b.x; q4[3] = b.y;
-                        dw = __half2float(__ldcs(&g_sup[r]->d[sub]));
                     } else {
+                        dh = __ldcs(&g_blk[r]->d);
                         #pragma unroll
                         for (int k = 0; k < 4; ++k) q4[k] = q_hfma2_load_u32_b2(g_blk[r]->qs + half16 * 16 + k * 4);
-                        dw = __half2float(__ldcs(&g_blk[r]->d));
                     }
-                    accum_q4(q4, dw, yh, yds, acc_g[r]);
+                    accum_q4(q4, __half2float(dh), yh, yds, acc_g[r]);
                 }
             }
         }
@@ -5642,6 +5662,7 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         yds_p += 32;
     }
 
+    // Compact epilogue: reduce all BN outputs first, then single lane_id==0 store loop (0.7 KB vs 4.4 KB).
     #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         #pragma unroll
@@ -5650,9 +5671,13 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
             if constexpr (HAS_GATE) {
                 acc_g[r][j] = warp_reduce_sum<32>(acc_g[r][j]);
             }
-            if (lane_id == 0 && row0 + r < M) {
-                const float out_v = HAS_GATE ? q_hfma2_apply_glu(acc[r][j], acc_g[r][j], glu_op, glu_limit) : acc[r][j];
-                D_ptr[int64_t(j) * ldc + row0 + r] = out_v;
+        }
+        if (lane_id == 0 && row0 + r < M) {
+            float * dst_p = D_ptr + (row0 + r);
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                *dst_p = HAS_GATE ? q_hfma2_apply_glu_t<FAST_SWIGLU>(acc[r][j], acc_g[r][j], glu_op, glu_limit) : acc[r][j];
+                dst_p += ldc;
             }
         }
     }
@@ -5995,7 +6020,16 @@ static bool q8_0_try_gemm_small_n_sm60(
         constexpr int  BN  = decltype(bn_tag)::value;
         constexpr bool PAD = decltype(pad_tag)::value;
         constexpr bool GT  = decltype(gate_tag)::value;
-        q8_0_gemm_hfma2_small_n_sm60<BN, PAD, GT><<<grid_x, 128, 0, stream>>>(
+        if constexpr (GT) {
+            if (glu_op == GGML_GLU_OP_SWIGLU) {
+                q8_0_gemm_hfma2_small_n_sm60<BN, PAD, true, 0, 4, true><<<grid_x, 128, 0, stream>>>(
+                    PAD ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
+                    PAD ? (const uint8_t *) g_ptr : (const uint8_t *) gate->data,
+                    yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+                return;
+            }
+        }
+        q8_0_gemm_hfma2_small_n_sm60<BN, PAD, GT, 0, 4, false><<<grid_x, 128, 0, stream>>>(
             PAD ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
             GT ? (PAD ? (const uint8_t *) g_ptr : (const uint8_t *) gate->data) : nullptr,
             yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
