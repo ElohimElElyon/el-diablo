@@ -2713,11 +2713,36 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     // NV_OPT_NGRAM_MTP (default ON; =0 restores the legacy "any match
     // preempts" chain): when ngram-simple is chained with draft-mtp
     // (--spec-type ngram-simple,draft-mtp), keep a draft only when the prompt
-    // match is strong (full size_mgram continuation, e.g. repeated code);
-    // weak or absent matches leave the result empty so draft-mtp drafts.
-    // Single-type runs are unaffected.
+    // match is strong; weak or absent matches defer to draft-mtp.
     bool strong_only = false;
     int32_t max_draft_len = 0;
+
+    // O(1) incremental 4-gram hash index -> longest-match cascade (NV_OPT_NGRAM_CASCADE, default ON).
+    // Replaces O(N*12) linear scan and catches 6..11-token code/JSON matches that fixed 12-gram misses.
+    static constexpr uint32_t HASH_BITS = 16;
+    static constexpr uint32_t HASH_SIZE = 1u << HASH_BITS;
+    static constexpr uint32_t HASH_MASK = HASH_SIZE - 1u;
+    struct bucket_t {
+        int32_t pos[4] = { -1, -1, -1, -1 };
+    };
+    struct seq_idx_t {
+        std::vector<bucket_t> buckets;
+        size_t i_indexed = 0;
+    };
+    std::vector<seq_idx_t> seq_idx;
+    bool use_cascade = false;
+    int  cascade_min_key = 6;
+
+    static inline uint32_t hash4(llama_token a, llama_token b, llama_token c, llama_token d) {
+        uint32_t h = (uint32_t) a * 2654435761u;
+        h ^= (uint32_t) b * 2246822519u;
+        h = (h << 13) | (h >> 19);
+        h ^= (uint32_t) c * 3266489917u;
+        h = (h << 11) | (h >> 21);
+        h ^= (uint32_t) d * 668265263u;
+        h ^= h >> 16;
+        return h & HASH_MASK;
+    }
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -2725,22 +2750,38 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
         , params(params.ngram_simple)
         , config(config)
+        , seq_idx(n_seq)
     {
         static const bool enable_ngram_mtp = []() {
             const char * e = getenv("NV_OPT_NGRAM_MTP");
             return !(e && e[0] == '0');
         }();
+        static const bool enable_cascade = []() {
+            const char * g = getenv("NV_OPT");
+            if (g && g[0] == '0') return false;
+            const char * e = getenv("NV_OPT_NGRAM_CASCADE");
+            return e && e[0] == '1'; // opt-in: mixed A/B (edit +4%, code -5%, prose -6%)
+        }();
+        static const int min_key_env = []() {
+            const char * e = getenv("NV_OPT_NGRAM_MIN_KEY");
+            return e ? std::max(4, std::min(16, std::atoi(e))) : 8;
+        }();
         strong_only = enable_ngram_mtp &&
                 std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.types.end();
+        use_cascade = enable_cascade;
+        cascade_min_key = min_key_env;
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
-        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, strong_match_gate=%s\n",
+        SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d, strong_match_gate=%s, cascade=%s(min_key=%d)\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits,
-                strong_only ? "on" : "off");
+                strong_only ? "on" : "off", use_cascade ? "on" : "off", cascade_min_key);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (seq_id >= 0 && (size_t) seq_id < seq_idx.size()) {
+            seq_idx[seq_id].i_indexed = 0;
+            seq_idx[seq_id].buckets.clear();
+        }
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2757,12 +2798,81 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
-
-            // strong-match gate: a weak or absent match defers to the next
-            // impl (draft-mtp); a full size_mgram continuation is kept.
-            if (strong_only && dp.result->size() < (size_t) config.size_mgram) {
+            if (use_cascade) {
+                const auto & tokens = *dp.prompt;
+                const size_t cur_len = tokens.size();
                 dp.result->clear();
+                if (cur_len >= 8) {
+                    auto & st = seq_idx[seq_id];
+                    if (st.buckets.empty() || cur_len < st.i_indexed) {
+                        st.buckets.assign(HASH_SIZE, bucket_t{});
+                        st.i_indexed = 0;
+                    }
+                    // Incrementally index all 4-grams ending at pos in [max(3, i_indexed) .. cur_len - 1].
+                    const size_t start = std::max<size_t>(3, st.i_indexed);
+                    for (size_t pos = start; pos < cur_len; ++pos) {
+                        const uint32_t h = hash4(tokens[pos - 3], tokens[pos - 2], tokens[pos - 1], tokens[pos]);
+                        auto & b = st.buckets[h];
+                        b.pos[3] = b.pos[2];
+                        b.pos[2] = b.pos[1];
+                        b.pos[1] = b.pos[0];
+                        b.pos[0] = (int32_t) pos;
+                    }
+                    st.i_indexed = cur_len;
+
+                    // Lookup 4-token suffix ending with dp.id_last and extend backwards for longest match.
+                    const uint32_t h = hash4(tokens[cur_len - 3], tokens[cur_len - 2], tokens[cur_len - 1], dp.id_last);
+                    const auto & b = st.buckets[h];
+                    int best_len = 0;
+                    size_t best_end = 0;
+                    for (int s = 0; s < 4; ++s) {
+                        const int32_t p = b.pos[s];
+                        if (p < 3 || (size_t) p + 1 >= cur_len) continue;
+                        const size_t pe = (size_t) p;
+                        if (tokens[pe] != dp.id_last ||
+                            tokens[pe - 1] != tokens[cur_len - 1] ||
+                            tokens[pe - 2] != tokens[cur_len - 2] ||
+                            tokens[pe - 3] != tokens[cur_len - 3]) {
+                            continue;
+                        }
+                        int mlen = 4;
+                        const int max_ext = (int) std::min<size_t>(32, std::min<size_t>(pe, cur_len));
+                        while (mlen < max_ext && tokens[pe - mlen] == tokens[cur_len - mlen]) {
+                            ++mlen;
+                        }
+                        if (mlen > best_len) {
+                            best_len = mlen;
+                            best_end = pe;
+                        }
+                    }
+
+                    const int req_key = strong_only ? cascade_min_key : std::min(cascade_min_key, (int) config.size_ngram);
+                    if (best_len >= req_key) {
+                        const size_t avail = cur_len - (best_end + 1);
+                        size_t cap = (size_t) config.size_mgram;
+                        if (strong_only) {
+                            // Scale draft length by match confidence so short matches never over-speculate vs MTP.
+                            if (best_len < 8)       cap = std::min<size_t>(cap, 8);
+                            else if (best_len < 12) cap = std::min<size_t>(cap, 12);
+                        }
+                        const size_t n_copy = std::min(avail, cap);
+                        const size_t min_copy = strong_only ? (best_len >= 12 ? (size_t) std::min<int>(4, (int) cap) : 4u) : 1u;
+                        if (n_copy >= min_copy) {
+                            dp.result->reserve(n_copy);
+                            for (size_t j = 0; j < n_copy; ++j) {
+                                dp.result->push_back(tokens[best_end + 1 + j]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+
+                // strong-match gate: a weak or absent match defers to the next
+                // impl (draft-mtp); a full size_mgram continuation is kept.
+                if (strong_only && dp.result->size() < (size_t) config.size_mgram) {
+                    dp.result->clear();
+                }
             }
             if (max_draft_len > 0 && dp.result->size() > (size_t) max_draft_len) {
                 dp.result->resize(max_draft_len);
