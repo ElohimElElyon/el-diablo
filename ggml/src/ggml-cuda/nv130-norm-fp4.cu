@@ -2186,9 +2186,10 @@ static __global__ void __launch_bounds__(512, 1) shexp_gate_tail_f32(
     }
 }
 
-// NV130 (sm_60): Cooperative fused F32 MoE router GEMV (M=256, N=1) + compact warp softmax top-k.
-// 64 CTAs x 4 rows/CTA share x_in loads (4x less L2 traffic) and last CTA runs compact ~150-insn top-k.
-static __global__ void __launch_bounds__(128, 4) f32_router_topk_moe_sm60(
+// NV130 (sm_60): Cooperative fused F32 MoE router GEMV (M=256, N=1) + fast 1-warp ballot top-k.
+// 128 CTAs x 2 rows/CTA (2.29 waves on 56 SMs, 2x X reuse) + exact FMNMX/ballot/__ffs top-k
+// (skips expf on non-top-k logits when with_norm && norm_bias==0 && s_top >= 256*clamp_val).
+static __global__ void __launch_bounds__(128, 8) f32_router_topk_moe_sm60(
         const float * __restrict__ W,
         const float * __restrict__ X,
         float       * __restrict__ ws_logits,
@@ -2202,8 +2203,8 @@ static __global__ void __launch_bounds__(128, 4) f32_router_topk_moe_sm60(
         const float norm_bias,
         const float scale_val) {
 #if NV130
-    constexpr int N_CTAS = 64;
-    const int row0 = blockIdx.x * 4;
+    constexpr int N_CTAS = 128;
+    const int row0 = blockIdx.x * 2;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -2212,23 +2213,17 @@ static __global__ void __launch_bounds__(128, 4) f32_router_topk_moe_sm60(
     const float4 * x4  = reinterpret_cast<const float4 *>(X);
     const float4 * w40 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 0) * K);
     const float4 * w41 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 1) * K);
-    const float4 * w42 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 2) * K);
-    const float4 * w43 = reinterpret_cast<const float4 *>(W + int64_t(row0 + 3) * K);
 
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f;
     for (int j = tid; j < K4; j += 128) {
         const float4 xv = __ldg(&x4[j]);
         const float4 a0 = __ldg(&w40[j]);
         const float4 a1 = __ldg(&w41[j]);
-        const float4 a2 = __ldg(&w42[j]);
-        const float4 a3 = __ldg(&w43[j]);
         s0 = fmaf(a0.x, xv.x, fmaf(a0.y, xv.y, fmaf(a0.z, xv.z, fmaf(a0.w, xv.w, s0))));
         s1 = fmaf(a1.x, xv.x, fmaf(a1.y, xv.y, fmaf(a1.z, xv.z, fmaf(a1.w, xv.w, s1))));
-        s2 = fmaf(a2.x, xv.x, fmaf(a2.y, xv.y, fmaf(a2.z, xv.z, fmaf(a2.w, xv.w, s2))));
-        s3 = fmaf(a3.x, xv.x, fmaf(a3.y, xv.y, fmaf(a3.z, xv.z, fmaf(a3.w, xv.w, s3))));
     }
 
-    __shared__ float sw[4][4];
+    __shared__ float sw[2][4];
     auto wred = [](float v) {
         v += __shfl_xor_sync(0xffffffffu, v, 16);
         v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -2237,16 +2232,15 @@ static __global__ void __launch_bounds__(128, 4) f32_router_topk_moe_sm60(
         v += __shfl_xor_sync(0xffffffffu, v, 1);
         return v;
     };
-    s0 = wred(s0); s1 = wred(s1); s2 = wred(s2); s3 = wred(s3);
+    s0 = wred(s0);
+    s1 = wred(s1);
     if (lane == 0) {
         sw[0][warp] = s0;
         sw[1][warp] = s1;
-        sw[2][warp] = s2;
-        sw[3][warp] = s3;
     }
     __syncthreads();
-    if (tid < 4) {
-        ws_logits[row0 + tid] = sw[tid][0] + sw[tid][1] + sw[tid][2] + sw[tid][3];
+    if (tid < 2) {
+        ws_logits[row0 + tid] = (sw[tid][0] + sw[tid][1]) + (sw[tid][2] + sw[tid][3]);
     }
 
     __shared__ int is_last;
@@ -2256,91 +2250,95 @@ static __global__ void __launch_bounds__(128, 4) f32_router_topk_moe_sm60(
         is_last = (old == N_CTAS - 1);
     }
     __syncthreads();
-    if (!is_last) {
+    if (!is_last || warp != 0) {
         return;
     }
 
-    // All 4 warps (128 threads, 2 experts/thread) cooperate on softmax + top-k.
-    float v0 = ws_logits[tid];
-    float v1 = ws_logits[tid + 128];
-
-    float lm = fmaxf(v0, v1);
+    // 1-warp exact top-k: lane l owns contiguous [l*8 .. l*8+7], so lowest lane wins ties identically.
+    const float4 * w4 = reinterpret_cast<const float4 *>(ws_logits + lane * 8);
+    const float4 a = w4[0];
+    const float4 b = w4[1];
+    float v[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+    bool any_nan = false;
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        lm = fmaxf(lm, __shfl_xor_sync(0xffffffffu, lm, o));
-    }
-    if (lane == 0) sw[0][warp] = lm;
-    __syncthreads();
-    const float max_l = fmaxf(fmaxf(sw[0][0], sw[0][1]), fmaxf(sw[0][2], sw[0][3]));
-
-    v0 = __expf(v0 - max_l);
-    v1 = __expf(v1 - max_l);
-    float ls = wred(v0 + v1);
-    if (lane == 0) sw[1][warp] = ls;
-    __syncthreads();
-    const float inv_e = 1.0f / ((sw[1][0] + sw[1][1]) + (sw[1][2] + sw[1][3]));
-    v0 *= inv_e;
-    v1 *= inv_e;
-    if (__isnanf(v0)) v0 = -FLT_MAX;
-    if (__isnanf(v1)) v1 = -FLT_MAX;
-
-    __shared__ float sw_mv[4];
-    __shared__ int   sw_me[4];
-    __shared__ float s_out_w[32];
-    __shared__ float s_wt_sum;
-    if (tid == 0) s_wt_sum = 0.0f;
-
-    for (int k = 0; k < n_expert_used; ++k) {
-        float mv = v0;
-        int   me = tid;
-        if (v1 > mv) {
-            mv = v1;
-            me = tid + 128;
+    for (int i = 0; i < 8; ++i) {
+        if (__isnanf(v[i])) {
+            any_nan = true;
+            v[i] = -FLT_MAX;
         }
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, mv, o);
-            const int   oe = __shfl_xor_sync(0xffffffffu, me, o);
-            if (ov > mv || (ov == mv && oe < me)) {
-                mv = ov;
-                me = oe;
-            }
+    }
+    any_nan = __any_sync(0xffffffffu, any_nan);
+
+    if (any_nan) {
+        // Match upstream NaN handling: all probabilities collapse to -FLT_MAX, lowest indices win.
+        if (lane < n_expert_used) {
+            ids[lane] = lane;
+            const float ow = -FLT_MAX;
+            float w = with_norm ? (ow / (fmaxf(ow * (float) n_expert_used, clamp_val) + norm_bias)) : ow;
+            weights[lane] = w * scale_val;
         }
         if (lane == 0) {
-            sw_mv[warp] = mv;
-            sw_me[warp] = me;
+            *retire_ptr = 0;
         }
-        __syncthreads();
-        float gmv = sw_mv[0];
-        int   gme = sw_me[0];
-        #pragma unroll
-        for (int w = 1; w < 4; ++w) {
-            if (sw_mv[w] > gmv || (sw_mv[w] == gmv && sw_me[w] < gme)) {
-                gmv = sw_mv[w];
-                gme = sw_me[w];
-            }
-        }
-        if (gme == tid) {
-            v0 = -INFINITY;
-        } else if (gme == tid + 128) {
-            v1 = -INFINITY;
-        }
-        if (tid == 0) {
-            ids[k] = gme;
-            s_out_w[k] = gmv;
-            if (with_norm) s_wt_sum += gmv;
-        }
-        __syncthreads();
+        return;
     }
-    if (tid < n_expert_used) {
-        float ow = s_out_w[tid];
+
+    float ow = 0.0f;
+    int   oi = 0;
+    for (int k = 0; k < n_expert_used; ++k) {
+        float mv = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+                         fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+        float gm = mv;
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 16));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 8));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 4));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+        gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
+        const int wl = __ffs(__ballot_sync(0xffffffffu, mv == gm)) - 1;
+        int wi = 0;
+        if (lane == wl) {
+            if      (v[0] == gm) { wi = 0; v[0] = -INFINITY; }
+            else if (v[1] == gm) { wi = 1; v[1] = -INFINITY; }
+            else if (v[2] == gm) { wi = 2; v[2] = -INFINITY; }
+            else if (v[3] == gm) { wi = 3; v[3] = -INFINITY; }
+            else if (v[4] == gm) { wi = 4; v[4] = -INFINITY; }
+            else if (v[5] == gm) { wi = 5; v[5] = -INFINITY; }
+            else if (v[6] == gm) { wi = 6; v[6] = -INFINITY; }
+            else                 { wi = 7; v[7] = -INFINITY; }
+        }
+        wi = __shfl_sync(0xffffffffu, wi, wl);
+        if (lane == k) {
+            ow = gm;
+            oi = wl * 8 + wi;
+        }
+    }
+
+    const float max_l = __shfl_sync(0xffffffffu, ow, 0);
+    const float e_top = (lane < n_expert_used) ? __expf(ow - max_l) : 0.0f;
+    const float s_top = wred(e_top);
+
+    float out_w = 0.0f;
+    if (with_norm && norm_bias == 0.0f && s_top >= 256.0f * clamp_val) {
+        // Exact cancellation: s_top / sum_all >= s_top / 256 >= clamp_val, so sum_all cancels.
+        out_w = (e_top / s_top) * scale_val;
+    } else {
+        float ls = __expf(a.x - max_l) + __expf(a.y - max_l) + __expf(a.z - max_l) + __expf(a.w - max_l)
+                 + __expf(b.x - max_l) + __expf(b.y - max_l) + __expf(b.z - max_l) + __expf(b.w - max_l);
+        const float inv_e = 1.0f / wred(ls);
+        const float p_top = e_top * inv_e;
         if (with_norm) {
-            const float denom_v = fmaxf(s_wt_sum, clamp_val) + norm_bias;
-            ow /= denom_v;
+            const float denom_v = fmaxf(s_top * inv_e, clamp_val) + norm_bias;
+            out_w = (p_top / denom_v) * scale_val;
+        } else {
+            out_w = p_top * scale_val;
         }
-        weights[tid] = ow * scale_val;
     }
-    if (tid == 0) {
+
+    if (lane < n_expert_used) {
+        ids[lane]     = oi;
+        weights[lane] = out_w;
+    }
+    if (lane == 0) {
         *retire_ptr = 0;
     }
 #else
@@ -2392,7 +2390,7 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     float * ws     = ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS;
     int   * retire = ctx.mmvf_splitk_retire + ctx.curr_stream_no;
-    f32_router_topk_moe_sm60<<<64, 128, 0, ctx.stream()>>>(
+    f32_router_topk_moe_sm60<<<128, 128, 0, ctx.stream()>>>(
         (const float *) w_gate->data, (const float *) x_in->data,
         ws, retire, (float *) weights->data, (int32_t *) ids->data,
         (int) w_gate->ne[0], n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
