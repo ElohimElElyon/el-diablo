@@ -3650,6 +3650,18 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.split_mode = LLAMA_SPLIT_MODE_NONE;
             result.device_group_sizes.clear();
         }
+        // Cap default draft ubatch for block drafts (DFlash/DFlash2/DSpark) so inheriting a large
+        // target -ub (e.g. 2048) does not allocate ~2 GiB of unused compute scratchpad on GPU 0.
+        if (params_spec.n_ubatch <= 0) {
+            static const bool opt_global = []() {
+                const char * g = std::getenv("NV_OPT");
+                return g == nullptr || std::strcmp(g, "0") != 0;
+            }();
+            if (opt_global) {
+                const int32_t min_ub = std::max<int32_t>(64, params.n_parallel * std::max<int32_t>(1, params_spec.n_max + 1));
+                result.n_ubatch = std::min<int32_t>(result.n_ubatch, min_ub);
+            }
+        }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
@@ -4182,6 +4194,29 @@ bool common_speculative_keep_draft_pos0(const common_speculative * spec, llama_s
         }
     }
     return false;
+}
+
+bool common_speculative_is_draft_simple_only(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+    bool has_simple = false;
+    for (const auto & impl : spec->impls) {
+        switch (impl->type) {
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                has_simple = true;
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                break;
+            default:
+                return false;
+        }
+    }
+    return has_simple;
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {

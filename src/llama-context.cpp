@@ -3956,12 +3956,26 @@ public:
             auto * buft = ggml_backend_buffer_get_type(winfo.tensor->buffer);
 
             GGML_ASSERT(winfo.size % ggml_type_size(winfo.tensor->type) == 0);
-            const int64_t n = winfo.size/ggml_type_size(winfo.tensor->type)*ggml_blck_size(winfo.tensor->type);
 
             auto & mbuf = mbufs_new[buft];
-
-            mbuf.org.push_back(ggml_view_1d      (mbuf.ctx.get(), winfo.tensor, n, winfo.offset));
-            mbuf.cpy.push_back(ggml_new_tensor_1d(mbuf.ctx.get(), winfo.tensor->type, n));
+            const ggml_tensor * t = winfo.tensor;
+            const bool as_2d = t->ne[2] == 1 && t->ne[3] == 1 &&
+                               t->nb[1] > 0 && winfo.offset % t->nb[1] == 0 && winfo.size % t->nb[1] == 0;
+            ggml_tensor * org = nullptr;
+            ggml_tensor * cpy = nullptr;
+            if (as_2d) {
+                const int64_t n_rows = (int64_t) (winfo.size / t->nb[1]);
+                org = ggml_view_2d      (mbuf.ctx.get(), winfo.tensor, t->ne[0], n_rows, t->nb[1], winfo.offset);
+                cpy = ggml_new_tensor_2d(mbuf.ctx.get(), t->type, t->ne[0], n_rows);
+            } else {
+                const int64_t n = winfo.size/ggml_type_size(t->type)*ggml_blck_size(t->type);
+                org = ggml_view_1d      (mbuf.ctx.get(), winfo.tensor, n, winfo.offset);
+                cpy = ggml_new_tensor_1d(mbuf.ctx.get(), t->type, n);
+            }
+            // Preserve source tensor name so Meta buffers assign the matching split state (D2D cpy_tensor_n).
+            ggml_set_name(cpy, t->name);
+            mbuf.org.push_back(org);
+            mbuf.cpy.push_back(cpy);
         }
 
         for (auto & [buft, mbuf] : mbufs_new) {
@@ -4063,6 +4077,43 @@ public:
     }
 
     ~llama_io_read_device() {
+        // Fast path: if every read target matches the cached org views 1:1, copy directly D2D without
+        // allocating temporary views or registering transient view pointers in Meta stc_static.
+        {
+            std::map<ggml_backend_buffer_type_t, std::vector<const read_info *>> by_buft;
+            for (const auto & rinfo : rinfos) {
+                by_buft[ggml_backend_buffer_get_type(rinfo.tensor->buffer)].push_back(&rinfo);
+            }
+            bool all_exact = !by_buft.empty();
+            for (const auto & [buft, vec] : by_buft) {
+                auto it = mbufs.find(buft);
+                if (it == mbufs.end() || !it->second.buf || it->second.org.size() != vec.size()) {
+                    all_exact = false;
+                    break;
+                }
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    const ggml_tensor * org = it->second.org[i];
+                    if (org->view_src != vec[i]->tensor || org->view_offs != vec[i]->offset || ggml_nbytes(org) != vec[i]->size) {
+                        all_exact = false;
+                        break;
+                    }
+                }
+                if (!all_exact) {
+                    break;
+                }
+            }
+            if (all_exact) {
+                for (const auto & [buft, _] : by_buft) {
+                    const auto & mbuf_cur = mbufs.at(buft);
+                    std::vector<const ggml_tensor *> srcs(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
+                    std::vector<ggml_tensor *> dsts(mbuf_cur.org.begin(), mbuf_cur.org.end());
+                    ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.cpy.size());
+                }
+                GGML_ASSERT(buf_size == 0);
+                return;
+            }
+        }
+
         llama_memory_buffers mbufs_new;
 
         for (const auto & rinfo : rinfos) {
@@ -4290,6 +4341,8 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        // Ensure any pending async graph compute on ctx streams completes before D2D snapshot copy.
+        synchronize();
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
@@ -4311,6 +4364,8 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
     try {
         if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            // Ensure any pending async graph compute on ctx streams completes before D2D restore copy.
+            synchronize();
             // read the magic and the src seq_id with the host io, then switch to the device io
             uint32_t magic_read;
             io->read(&magic_read, sizeof(magic_read));

@@ -69,6 +69,19 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
+// On-device D2D speculative draft checkpoint flags (NV_OPT_DFT_DEV_CKPT, default ON).
+static llama_state_seq_flags server_dft_ckpt_flags() {
+    static const bool opt_dev_ckpt = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * v = std::getenv("NV_OPT_DFT_DEV_CKPT");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (opt_dev_ckpt ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -312,6 +325,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool spec_dft_deferred = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -442,6 +456,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_dft_deferred = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -3891,7 +3906,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, server_dft_ckpt_flags());
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -3931,14 +3946,36 @@ private:
             slot.stats.n_draft_tokens += draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-            const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            const bool use_ckpt_dft_full = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-            if (ctx_dft) {
-                if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            static const bool opt_split_ckpt = []() {
+                const char * v = std::getenv("NV_OPT_DFT_SPLIT_CKPT");
+                return v == nullptr || std::strcmp(v, "0") != 0;
+            }();
+            static const bool opt_defer_ckpt = []() {
+                const char * g = std::getenv("NV_OPT");
+                if (g != nullptr && std::strcmp(g, "0") == 0) {
+                    return false;
+                }
+                const char * v = std::getenv("NV_OPT_DFT_DEFER_CKPT");
+                return v == nullptr || std::strcmp(v, "0") != 0;
+            }();
+            const bool use_ckpt_tgt = !draft.empty() && (
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (!opt_split_ckpt && use_ckpt_dft_full) ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt)));
+
+            const bool defer_dft = opt_defer_ckpt && opt_split_ckpt && use_ckpt_dft_full &&
+                    !draft.empty() && !use_ckpt_tgt &&
+                    common_speculative_is_draft_simple_only(spec.get());
+            slot.spec_dft_deferred = defer_dft;
+
+            if (ctx_dft && !defer_dft) {
+                if (use_ckpt_dft_full) {
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, server_dft_ckpt_flags()));
                 }
 
-                const bool keep_pos0 = !use_ckpt_dft && !draft.empty() &&
+                const bool keep_pos0 = !use_ckpt_dft_full && !draft.empty() &&
                         common_speculative_keep_draft_pos0(spec.get(), slot.id, ckpt.pos_max + 1);
                 const llama_pos rm_from = keep_pos0 ? ckpt.pos_max + 2 : ckpt.pos_max + 1;
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
@@ -3947,15 +3984,6 @@ private:
             }
 
             if (!draft.empty()) {
-                static const bool opt_split_ckpt = []() {
-                    const char * v = std::getenv("NV_OPT_DFT_SPLIT_CKPT");
-                    return v == nullptr || std::strcmp(v, "0") != 0;
-                }();
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (!opt_split_ckpt && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
-
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
@@ -3974,7 +4002,7 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.update_dft(ctx_dft, slot.id, server_dft_ckpt_flags());
                 }
             }
         });
@@ -4748,16 +4776,35 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool all_dft_deferred = !batch.view.tokens.empty();
+            for (const auto & tok : batch.view.tokens) {
+                if (tok.seq_id < 0 || tok.seq_id >= (llama_seq_id) slots.size() || !slots[tok.seq_id].spec_dft_deferred) {
+                    all_dft_deferred = false;
+                    break;
+                }
+            }
+            if (!all_dft_deferred) {
+                // Mixed batch (e.g. another slot prompting alongside a deferred draft slot): restore any deferred slot first.
+                for (auto & slot : slots) {
+                    if (slot.spec_dft_deferred && slot.ctx_dft != nullptr) {
+                        GGML_ASSERT(slot.spec_ckpt.load_dft(slot.ctx_dft, slot.id, server_dft_ckpt_flags()));
+                        if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, slot.spec_ckpt.pos_max + 1, -1)) {
+                            GGML_ABORT("failed to remove deferred draft sequence %d\n", slot.id);
+                        }
+                        slot.spec_dft_deferred = false;
+                    }
+                }
+                bool ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+                if (!ok) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                    // TODO: handle error
+                    throw std::runtime_error("failed to process speculative batch");
+                }
             }
         }
 
@@ -4981,8 +5028,9 @@ private:
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, server_dft_ckpt_flags()));
                         }
+                        slot.spec_dft_deferred = false;
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
@@ -5044,9 +5092,47 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            if (do_reeval_dft) {
+            const bool was_dft_deferred = slot.spec_dft_deferred;
+            slot.spec_dft_deferred = false;
+
+            if (was_dft_deferred && slot.ctx_dft != nullptr) {
                 const auto & ckpt = slot.spec_ckpt;
-                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                const llama_pos target_pos = ckpt.pos_max + 1 + (llama_pos) n_accepted;
+                const llama_pos pos_dft_now = llama_memory_seq_pos_max(llama_get_memory(slot.ctx_dft), slot.id);
+                if (n_accepted == n_draft && pos_dft_now >= ckpt.pos_max && pos_dft_now <= target_pos) {
+                    // Full accept: draft() already evaluated up to pos_dft_now; advance only the missing tail token(s).
+                    if (pos_dft_now < target_pos) {
+                        common_batch b_dft(slot.ctx_dft);
+                        for (llama_pos p = pos_dft_now + 1; p <= target_pos; ++p) {
+                            const int64_t off_tok = p - (ckpt.pos_max + 1);
+                            const llama_token tok = (off_tok == 0) ? prev_sampled : ids[off_tok - 1];
+                            b_dft.add(tok, p, slot.id, false);
+                        }
+                        const int ret_dft = llama_process(slot.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b_dft.get());
+                        if (ret_dft != 0) {
+                            GGML_ABORT("failed to advance deferred draft tokens, ret = %d\n", ret_dft);
+                        }
+                    }
+                } else {
+                    // Partial accept: single restore + replay of accepted prefix (skipped pre-verify restore and process()).
+                    GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, server_dft_ckpt_flags()));
+                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                        GGML_ABORT("failed to remove deferred draft sequence %d\n", slot.id);
+                    }
+                    common_batch b_dft(slot.ctx_dft);
+                    llama_pos pos_dft = ckpt.pos_max + 1;
+                    b_dft.add(prev_sampled, pos_dft++, slot.id, false);
+                    for (size_t i = 0; i < n_accepted; ++i) {
+                        b_dft.add(ids[i], pos_dft++, slot.id, false);
+                    }
+                    const int ret_dft = llama_process(slot.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, b_dft.get());
+                    if (ret_dft != 0) {
+                        GGML_ABORT("failed to replay deferred accepted draft tokens, ret = %d\n", ret_dft);
+                    }
+                }
+            } else if (do_reeval_dft) {
+                const auto & ckpt = slot.spec_ckpt;
+                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, server_dft_ckpt_flags()));
                 common_batch b_dft(slot.ctx_dft);
                 llama_pos pos_dft = ckpt.pos_max + 1;
                 b_dft.add(prev_sampled, pos_dft++, slot.id, false);
