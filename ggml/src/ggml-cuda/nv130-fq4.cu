@@ -906,7 +906,7 @@ static __global__ void fq4_smalln_pair_db_sm60(
 #endif
 }
 
-template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false>
+template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false, bool HAS_GATE = true>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_bt2_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -919,7 +919,8 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         int M, int N, int K, int nbd1_f,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    constexpr int PAIRS = RPW;
+    static_assert(HAS_GATE || (RPW % 2 == 0), "RPW must be even when !HAS_GATE");
+    constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
     __shared__ uint4 sY[2][BN][64];
     __shared__ half2 sDSx[2][BN][2];
     __shared__ half2 sDSy[2][BN][2];
@@ -943,8 +944,11 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         for (int c = 0; c < BN; ++c)
             acc[p][c] = make_half2(0.0f, 0.0f);
 
-    const uint8_t * Wp_base = (is_B ? G_qs : W_qs) + (int64_t) row0 * row_qs_stride + (sub_lane << 4);
-    const half2   * Dp_base = (is_B ? G_do : W_do) + (int64_t) row0 * n_blk;
+    const int64_t w_row0 = HAS_GATE ? (int64_t) row0 : (int64_t) (row0 + is_B);
+    const uint8_t * Wp_base = ((HAS_GATE && is_B) ? G_qs : W_qs) + w_row0 * row_qs_stride + (sub_lane << 4);
+    const half2   * Dp_base = ((HAS_GATE && is_B) ? G_do : W_do) + w_row0 * n_blk;
+    const uint32_t pair_qs_stride = HAS_GATE ? row_qs_stride : (2u * row_qs_stride);
+    const int pair_do_stride = HAS_GATE ? n_blk : (2 * n_blk);
 
     // Prefetch stage 0 with zero-division bitwise indexing (supports BN=2,4,8)
     constexpr int Y_ITERS = (BN + 3) / 4;
@@ -1057,11 +1061,11 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 #pragma unroll
             for (int p = 0; p < PAIRS; ++p) {
                 const uint4 q = (BN <= 4)
-                    ? __ldg(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * row_qs_stride + b_off))
-                    : __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * row_qs_stride + b_off));
+                    ? __ldg(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * pair_qs_stride + b_off))
+                    : __ldcs(reinterpret_cast<const uint4 *>(Wp_base + (uint32_t) p * pair_qs_stride + b_off));
                 const half2 doh = (BN <= 4)
-                    ? __ldg(Dp_base + p * n_blk + b)
-                    : __ldcs(Dp_base + p * n_blk + b);
+                    ? __ldg(Dp_base + p * pair_do_stride + b)
+                    : __ldcs(Dp_base + p * pair_do_stride + b);
                 half2 h[BN];
 #pragma unroll
                 for (int c = 0; c < BN; ++c) h[c] = make_half2(0.0f, 0.0f);
@@ -1118,7 +1122,7 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
 
 #pragma unroll
     for (int p = 0; p < PAIRS; ++p) {
-        const int r = row0 + p;
+        const int r = HAS_GATE ? (row0 + p) : (row0 + 2 * p + is_B);
 #pragma unroll
         for (int c = 0; c < BN; ++c) {
             float v = __low2float(acc[p][c]) + __high2float(acc[p][c]);
@@ -1126,13 +1130,19 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
             for (int off = 8; off > 0; off >>= 1) {
                 v += __shfl_xor_sync(0xffffffffu, v, off);
             }
-            const float other = __shfl_xor_sync(0xffffffffu, v, 16);
-            if (lane == 0 && (!CHECK_N || c < N)) {
-                // lane 0 has is_B=0 (Up=v), other has is_B=1 (Gate=other)
-                if constexpr (FAST_SWIGLU) {
-                    D[(int64_t) c * nbd1_f + r] = (other / (1.0f + __expf(-other))) * v;
-                } else {
-                    D[(int64_t) c * nbd1_f + r] = fq4_apply_glu(other, v, glu_op, glu_limit);
+            if constexpr (HAS_GATE) {
+                const float other = __shfl_xor_sync(0xffffffffu, v, 16);
+                if (lane == 0 && (!CHECK_N || c < N)) {
+                    // lane 0 has is_B=0 (Up=v), other has is_B=1 (Gate=other)
+                    if constexpr (FAST_SWIGLU) {
+                        D[(int64_t) c * nbd1_f + r] = (other / (1.0f + __expf(-other))) * v;
+                    } else {
+                        D[(int64_t) c * nbd1_f + r] = fq4_apply_glu(other, v, glu_op, glu_limit);
+                    }
+                }
+            } else {
+                if ((lane & 15) == 0 && (!CHECK_N || c < N)) {
+                    D[(int64_t) c * nbd1_f + r] = v;
                 }
             }
         }
@@ -2474,11 +2484,11 @@ bool ggml_cuda_mul_mat_fq4(
                         D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
                 }
             } else if (exact_n8 && (M % 32 == 0)) {
-                fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, false, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (M % 32 == 0) {
-                fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, false, true, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, true, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else {
