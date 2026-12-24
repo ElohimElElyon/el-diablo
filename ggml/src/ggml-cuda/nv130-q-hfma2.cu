@@ -1993,7 +1993,7 @@ static __global__ void q6k_gemv_sb1_r2_hfma2_sm60(
 }
 
 template <int BN, bool HAS_GATE, bool FAST_SWIGLU = false>
-__launch_bounds__(128, BN >= 6 ? 2 : 4)
+__launch_bounds__(128, 4)
 static __global__ void q6k_gemm_small_n_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
@@ -2003,7 +2003,8 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
         int M, int n_sb, int64_t s1,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    constexpr int ROWS = HAS_GATE ? 1 : 2;
+    constexpr int  ROWS     = HAS_GATE ? 1 : 2;
+    constexpr bool TWO_PASS = (BN >= 5);
     const int tid     = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
@@ -2011,9 +2012,9 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
 
     const super_q6_K_x4 * W_exp = reinterpret_cast<const super_q6_K_x4 *>(W_ptr);
     const super_q6_K_x4 * G_exp = HAS_GATE ? reinterpret_cast<const super_q6_K_x4 *>(G_ptr) : nullptr;
-    const int n_b16       = n_sb << 4;
-    const int64_t yh_str  = int64_t(n_b16) * 2;
-    const int64_t yds_str = int64_t(n_b16);
+    const int n_b16   = n_sb << 4;
+    const int yh_str  = n_b16 * 2;
+    const int yds_str = n_b16;
 
     const int sb_in_warp  = lane_id >> 3;
     const int t8          = lane_id & 7;
@@ -2025,14 +2026,26 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
     const int qh_shift    = b_pair << 1;
     const int sc_u2_off   = ip << 3;
     const int sc_byte     = (b_pair << 1) | half16;
+    const int sc_shift    = sc_byte << 3;
 
+    // For BN>=5 drop sYds from SMEM (BN=8: 16384B -> 4 CTA/SM) and read tiny Yds via __ldg.
     __shared__ uint4  sYh[BN][128];
-    __shared__ float2 sYds[BN][64];
+    __shared__ float2 sYds[TWO_PASS ? 1 : BN][TWO_PASS ? 1 : 64];
 
-    int row_blk0[ROWS];
+    const super_q6_K_x4 * sup_w[TWO_PASS ? ROWS : 1];
+    const super_q6_K_x4 * sup_g[TWO_PASS ? ROWS : 1];
+    int sub_r[TWO_PASS ? ROWS : 1];
+    int row_blk0[TWO_PASS ? 1 : ROWS];
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        row_blk0[r] = min(row0 + r, M - 1) * n_sb;
+        if constexpr (TWO_PASS) {
+            const int g_blk0 = min(row0 + r, M - 1) * n_sb + sb_in_warp;
+            sup_w[r] = W_exp + (g_blk0 >> 2);
+            sup_g[r] = HAS_GATE ? (G_exp + (g_blk0 >> 2)) : nullptr;
+            sub_r[r] = g_blk0 & 3;
+        } else {
+            row_blk0[r] = min(row0 + r, M - 1) * n_sb;
+        }
     }
 
     float acc[ROWS][BN]   = {};
@@ -2040,86 +2053,199 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
 
     const int b16_loc0 = (sb_in_warp << 4) + (ip << 3) + (b_pair << 1) + half16;
     const int b16_loc1 = b16_loc0 + 4;
+    const int y0_u4    = b16_loc0 << 1;
+    const int y1_u4    = b16_loc1 << 1;
+
+    const uint4  * yh_col  = Yh_ptr + tid;
+    const float2 * yds_col = Yds_ptr + b16_loc0;
 
     for (int sb0 = 0; sb0 < n_sb; sb0 += 4) {
         const int b16_base = sb0 << 4;
         const int b16_rem  = min(64, n_b16 - b16_base);
-        #pragma unroll
-        for (int c = 0; c < BN; ++c) {
+        if constexpr (TWO_PASS) {
             if (tid < b16_rem * 2) {
-                sYh[c][tid] = __ldg(&Yh_ptr[c * yh_str + b16_base * 2 + tid]);
+                #pragma unroll
+                for (int c = 0; c < BN; ++c) {
+                    sYh[c][tid] = __ldg(&yh_col[c * yh_str]);
+                }
             }
-            if (tid < b16_rem) {
-                sYds[c][tid] = __ldg(&Yds_ptr[c * yds_str + b16_base + tid]);
+        } else {
+            #pragma unroll
+            for (int c = 0; c < BN; ++c) {
+                if (tid < b16_rem * 2) {
+                    sYh[c][tid] = __ldg(&Yh_ptr[int64_t(c) * yh_str + b16_base * 2 + tid]);
+                }
+                if (tid < b16_rem) {
+                    sYds[c][tid] = __ldg(&Yds_ptr[int64_t(c) * yds_str + b16_base + tid]);
+                }
             }
         }
         __syncthreads();
 
         const int sb = sb0 + sb_in_warp;
         if (sb < n_sb && row0 < M) {
-            auto eval_row = [&](const super_q6_K_x4 * base, int g_blk, float * dst_acc) {
-                const super_q6_K_x4 * sup = base + (g_blk >> 2);
-                const int sub = g_blk & 3;
-                const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
-                const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
-                const uint2 ql_a = __ldg(&ql2p[0]);
-                const uint2 ql_b = __ldg(&ql2p[1]);
-                const uint2 qh_a = __ldg(&qh2p[0]);
-                const uint2 qh_b = __ldg(&qh2p[1]);
-                const uint2 sc2  = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
-                const float d    = __half2float(__ldg(&sup->d[sub]));
-                const float sc0  = s2f_nocvt((int)(int8_t)(sc2.x >> (sc_byte << 3)));
-                const float sc1  = s2f_nocvt((int)(int8_t)(sc2.y >> (sc_byte << 3)));
+            if constexpr (TWO_PASS) {
+                auto eval_row_2p = [&](const super_q6_K_x4 * sup, int sub, float * dst_acc) {
+                    const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
+                    const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
+                    const uint2 ql_a = __ldg(&ql2p[0]);
+                    const uint2 ql_b = __ldg(&ql2p[1]);
+                    const uint2 qh_a = __ldg(&qh2p[0]);
+                    const uint2 qh_b = __ldg(&qh2p[1]);
+                    const uint2 sc2  = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
+                    const float d32  = __half2float(__ldg(&sup->d[sub])) * 32.0f;
 
-                half2 h0[BN], h1[BN];
-                const uint32_t qls[4] = {ql_a.x, ql_a.y, ql_b.x, ql_b.y};
-                const uint32_t qhs[4] = {qh_a.x, qh_a.y, qh_b.x, qh_b.y};
-                #pragma unroll
-                for (int w = 0; w < 4; ++w) {
-                    const uint32_t ql = qls[w];
-                    const uint32_t h  = qhs[w] >> qh_shift;
-                    const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-                    const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-                    const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-                    const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
-                    const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
-                    const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
-                    const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
-                    const half2 w1_od = *reinterpret_cast<const half2 *>(&r1_od);
-                    #pragma unroll
-                    for (int c = 0; c < BN; ++c) {
-                        const uint2 * sy2 = reinterpret_cast<const uint2 *>(sYh[c]);
-                        const uint2 y0 = sy2[b16_loc0 * 4 + w];
-                        const uint2 y1 = sy2[b16_loc1 * 4 + w];
-                        const half2 y0_ev = *reinterpret_cast<const half2 *>(&y0.x);
-                        const half2 y0_od = *reinterpret_cast<const half2 *>(&y0.y);
-                        const half2 y1_ev = *reinterpret_cast<const half2 *>(&y1.x);
-                        const half2 y1_od = *reinterpret_cast<const half2 *>(&y1.y);
-                        if (w == 0) {
-                            h0[c] = __hfma2(w0_od, y0_od, __hmul2(w0_ev, y0_ev));
-                            h1[c] = __hfma2(w1_od, y1_od, __hmul2(w1_ev, y1_ev));
-                        } else {
-                            h0[c] = __hfma2(w0_od, y0_od, __hfma2(w0_ev, y0_ev, h0[c]));
-                            h1[c] = __hfma2(w1_od, y1_od, __hfma2(w1_ev, y1_ev, h1[c]));
+                    const uint32_t qls[4] = {ql_a.x, ql_a.y, ql_b.x, ql_b.y};
+                    const uint32_t qhs[4] = {qh_a.x, qh_a.y, qh_b.x, qh_b.y};
+
+                    // Two-pass column-outer loop: <=8 w-regs + 8 y-regs live (BN=5..8 REG<=128, STACK:0, 4 CTA/SM).
+                    {
+                        const float d0 = d32 * s2f_nocvt((int)(int8_t)(sc2.x >> sc_shift));
+                        half2 w_ev[4], w_od[4];
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t ql = qls[w];
+                            const uint32_t h  = qhs[w] >> qh_shift;
+                            const uint32_t r_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
+                            const uint32_t r_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
+                            w_ev[w] = *reinterpret_cast<const half2 *>(&r_ev);
+                            w_od[w] = *reinterpret_cast<const half2 *>(&r_od);
+                        }
+                        #pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint4 ya = sYh[c][y0_u4];
+                            const uint4 yb = sYh[c][y0_u4 + 1];
+                            half2 h0 = __hfma2(w_od[0], *reinterpret_cast<const half2 *>(&ya.y),
+                                       __hmul2(w_ev[0], *reinterpret_cast<const half2 *>(&ya.x)));
+                            h0       = __hfma2(w_od[1], *reinterpret_cast<const half2 *>(&ya.w),
+                                       __hfma2(w_ev[1], *reinterpret_cast<const half2 *>(&ya.z), h0));
+                            h0       = __hfma2(w_od[2], *reinterpret_cast<const half2 *>(&yb.y),
+                                       __hfma2(w_ev[2], *reinterpret_cast<const half2 *>(&yb.x), h0));
+                            h0       = __hfma2(w_od[3], *reinterpret_cast<const half2 *>(&yb.w),
+                                       __hfma2(w_ev[3], *reinterpret_cast<const half2 *>(&yb.z), h0));
+                            const float2 ds0 = __ldg(&yds_col[c * yds_str]);
+                            const float  dd0 = __half2float(__hadd(__low2half(h0), __high2half(h0)));
+                            dst_acc[c] = fmaf(d0, fmaf(ds0.x, dd0, -ds0.y), dst_acc[c]);
+                            asm volatile("" : "+f"(dst_acc[c]));
                         }
                     }
-                }
+                    {
+                        const float d1 = d32 * s2f_nocvt((int)(int8_t)(sc2.y >> sc_shift));
+                        half2 w_ev[4], w_od[4];
+                        #pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t ql = qls[w];
+                            const uint32_t h  = qhs[w] >> qh_shift;
+                            const uint32_t r_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
+                            const uint32_t r_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                            w_ev[w] = *reinterpret_cast<const half2 *>(&r_ev);
+                            w_od[w] = *reinterpret_cast<const half2 *>(&r_od);
+                        }
+                        #pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint4 ya = sYh[c][y1_u4];
+                            const uint4 yb = sYh[c][y1_u4 + 1];
+                            half2 h1 = __hfma2(w_od[0], *reinterpret_cast<const half2 *>(&ya.y),
+                                       __hmul2(w_ev[0], *reinterpret_cast<const half2 *>(&ya.x)));
+                            h1       = __hfma2(w_od[1], *reinterpret_cast<const half2 *>(&ya.w),
+                                       __hfma2(w_ev[1], *reinterpret_cast<const half2 *>(&ya.z), h1));
+                            h1       = __hfma2(w_od[2], *reinterpret_cast<const half2 *>(&yb.y),
+                                       __hfma2(w_ev[2], *reinterpret_cast<const half2 *>(&yb.x), h1));
+                            h1       = __hfma2(w_od[3], *reinterpret_cast<const half2 *>(&yb.w),
+                                       __hfma2(w_ev[3], *reinterpret_cast<const half2 *>(&yb.z), h1));
+                            const float2 ds1 = __ldg(&yds_col[c * yds_str + 4]);
+                            const float  dd1 = __half2float(__hadd(__low2half(h1), __high2half(h1)));
+                            dst_acc[c] = fmaf(d1, fmaf(ds1.x, dd1, -ds1.y), dst_acc[c]);
+                            asm volatile("" : "+f"(dst_acc[c]));
+                        }
+                    }
+                };
                 #pragma unroll
-                for (int c = 0; c < BN; ++c) {
-                    const float2 ds0 = sYds[c][b16_loc0];
-                    const float2 ds1 = sYds[c][b16_loc1];
-                    const float2 dd  = __half22float2(__hadd2(__lows2half2(h0[c], h1[c]), __highs2half2(h0[c], h1[c])));
-                    dst_acc[c] += d * 32.0f * (sc0 * (ds0.x * dd.x - ds0.y) + sc1 * (ds1.x * dd.y - ds1.y));
+                for (int r = 0; r < ROWS; ++r) {
+                    asm volatile("" ::: "memory");
+                    eval_row_2p(sup_w[r], sub_r[r], acc[r]);
+                    if constexpr (HAS_GATE) {
+                        asm volatile("" ::: "memory");
+                        eval_row_2p(sup_g[r], sub_r[r], acc_g[r]);
+                    }
                 }
-            };
+            } else {
+                auto eval_row = [&](const super_q6_K_x4 * base, int g_blk, float * dst_acc) {
+                    const super_q6_K_x4 * sup = base + (g_blk >> 2);
+                    const int sub = g_blk & 3;
+                    const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
+                    const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
+                    const uint2 ql_a = __ldg(&ql2p[0]);
+                    const uint2 ql_b = __ldg(&ql2p[1]);
+                    const uint2 qh_a = __ldg(&qh2p[0]);
+                    const uint2 qh_b = __ldg(&qh2p[1]);
+                    const uint2 sc2  = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
+                    const float d    = __half2float(__ldg(&sup->d[sub]));
+                    const float sc0  = s2f_nocvt((int)(int8_t)(sc2.x >> sc_shift));
+                    const float sc1  = s2f_nocvt((int)(int8_t)(sc2.y >> sc_shift));
 
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r) {
-                eval_row(W_exp, row_blk0[r] + sb, acc[r]);
-                if constexpr (HAS_GATE) {
-                    eval_row(G_exp, row_blk0[r] + sb, acc_g[r]);
+                    half2 h0[BN], h1[BN];
+                    const uint32_t qls[4] = {ql_a.x, ql_a.y, ql_b.x, ql_b.y};
+                    const uint32_t qhs[4] = {qh_a.x, qh_a.y, qh_b.x, qh_b.y};
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t ql = qls[w];
+                        const uint32_t h  = qhs[w] >> qh_shift;
+                        const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
+                        const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
+                        const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
+                        const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                        const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
+                        const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
+                        const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
+                        const half2 w1_od = *reinterpret_cast<const half2 *>(&r1_od);
+                        #pragma unroll
+                        for (int c = 0; c < BN; ++c) {
+                            const uint2 * sy2 = reinterpret_cast<const uint2 *>(sYh[c]);
+                            const uint2 y0 = sy2[b16_loc0 * 4 + w];
+                            const uint2 y1 = sy2[b16_loc1 * 4 + w];
+                            const half2 y0_ev = *reinterpret_cast<const half2 *>(&y0.x);
+                            const half2 y0_od = *reinterpret_cast<const half2 *>(&y0.y);
+                            const half2 y1_ev = *reinterpret_cast<const half2 *>(&y1.x);
+                            const half2 y1_od = *reinterpret_cast<const half2 *>(&y1.y);
+                            if (w == 0) {
+                                h0[c] = __hfma2(w0_od, y0_od, __hmul2(w0_ev, y0_ev));
+                                h1[c] = __hfma2(w1_od, y1_od, __hmul2(w1_ev, y1_ev));
+                            } else {
+                                h0[c] = __hfma2(w0_od, y0_od, __hfma2(w0_ev, y0_ev, h0[c]));
+                                h1[c] = __hfma2(w1_od, y1_od, __hfma2(w1_ev, y1_ev, h1[c]));
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int c = 0; c < BN; ++c) {
+                        const float2 ds0 = sYds[c][b16_loc0];
+                        const float2 ds1 = sYds[c][b16_loc1];
+                        const float2 dd  = __half22float2(__hadd2(__lows2half2(h0[c], h1[c]), __highs2half2(h0[c], h1[c])));
+                        dst_acc[c] += d * 32.0f * (sc0 * (ds0.x * dd.x - ds0.y) + sc1 * (ds1.x * dd.y - ds1.y));
+                    }
+                };
+
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    eval_row(W_exp, row_blk0[r] + sb, acc[r]);
+                    if constexpr (HAS_GATE) {
+                        eval_row(G_exp, row_blk0[r] + sb, acc_g[r]);
+                    }
                 }
             }
+        }
+        if constexpr (TWO_PASS) {
+            #pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                sup_w[r] += 1;
+                if constexpr (HAS_GATE) {
+                    sup_g[r] += 1;
+                }
+            }
+            yh_col  += 128;
+            yds_col += 64;
+            asm volatile("" : "+l"(yh_col), "+l"(yds_col));
         }
         __syncthreads();
     }
