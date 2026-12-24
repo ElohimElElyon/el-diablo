@@ -1313,6 +1313,17 @@
     - Forcing `MIN_CTA=9` (`56` regs) on `HAS_GATE=true` branchless `mwpr`: `STACK:48`, **`-36.6%..-39.4%`** (`310..329 GB/s`).
     - SASS review traps corrected: `0x0730/0e18/13c8/16c8` load `dm` scales, not `x` (`x` is loaded once per K-iter); `a *= 64` on pre-scaled `y` (`16384/amax`) overflows FP16 (`65504`).
 
+- **Task 26: `NV130` `FQ4_256` `pair_db` Zero-Div + `__ldcs` and `bt2` `N=8` + `FAST_SWIGLU` (`132_...`, 2026-12-24, KEPT)**:
+  - **Changes (`ggml/src/ggml-cuda/nv130-fq4.cu` only)**:
+    1. Replaced software 32-bit `idx / n_u4` in `fq4_smalln_pair_db_sm60` `load_y` with zero-division `tid & 127` / `tid >> 7` (`C_STEP = (NWARPS * 32) / 128`) and switched streaming weights/scales to `__ldcs`.
+    2. Extended `fq4_smalln_pair_bt2_sm60` to `BN=8` (`<8,8,2,2>`, `REG:104`, `16640 B` double-buffered SMEM, `2 CTA/SM`, `__ldcs` weights for `BN>4`, keeping original `sh/mask` + `__ldg` for `BN<=4` to stay `STACK:0`).
+    3. Added `bool FAST_SWIGLU` template parameter on `pair_bt2` (`N=2, 4, 8`) to bypass `switch(glu_op)` (`BRX:32 -> 0`, inline `__expf`).
+  - **Verification (`250 W`, `2x P100`, `Muse-Glimmer-1.5-30B-INT4-FQ4_256`, `-r 3`)**:
+    - Microbench (`GPU 0`, `STACK:0`): `GU_sharded N=8` `177.85 -> 165.11 us (+7.7%)` (`pair_db nodiv+cs`), **`162.28 us (+9.6%, bt2_n8)`**; `Down_sharded N=8` `87.42 -> 80.71 us (+8.3%)`.
+    - `cuobjdump nv130-fq4.cu.o`: **`52/52 STACK:0 LOCAL:0`** (`bt2_n8 REG:104`, `bt2_n4 REG:128`, `bt2_n2 REG:88`).
+    - `test-backend-ops`: `MUL_MAT fq4_256 73/73 PASS`.
+    - `llama-bench` (`131_7690984` -> `132`): **`pp2 85.89 -> 90.97 (+5.9%)`**, **`pp4 145.17 -> 151.24 (+4.2%)`**, **`pp8 168.89 -> 186.62 (+10.5%, +17.5% vs NVFP4)`**, `pp16 237.55`, `pp32 321.32`, `pp64 392.38`, `tg128 49.96`.
+
 
 - **Task 20: `NV130` 12-bit Candidate-Buffer `top_k` (`ncols > 17408` / `nrows > 56`, `2026-12-23`, KEPT)**:
   - **Changes (`ggml/src/ggml-cuda/top-k.cu` only)**:
