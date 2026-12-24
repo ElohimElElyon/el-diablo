@@ -4412,7 +4412,7 @@ static __global__ void mmid_small_coalesce_sm60(
 #endif
 }
 
-template <ggml_type TYPE, bool USE_DEDUP>
+template <ggml_type TYPE, bool USE_DEDUP, bool FAST_SWIGLU = false>
 __launch_bounds__(128, (TYPE == GGML_TYPE_IQ2_S) ? 2 : 4)
 static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -4593,15 +4593,15 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
                             q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
                             q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
                             sg_aux = q_hfma2_load_u32_b2(blk->qs + QK_K / 4 + 4 * sub);
-                            sc_d = __half2float(__ldg(&blk->d)) * (16.0f * (0.5f + float(sg_aux >> 28)));
+                            sc_d = __half2float(__ldcs(&blk->d)) * (16.0f * (0.5f + float(sg_aux >> 28)));
                         } else {
                             const block_iq3_s * blk = reinterpret_cast<const block_iq3_s *>(rp) + kbx;
                             q0 = q_hfma2_load_u32_b2(blk->qs + 8 * sub);
                             q1 = q_hfma2_load_u32_b2(blk->qs + 8 * sub + 4);
-                            qh = __ldg(&blk->qh[sub]);
+                            qh = __ldcs(&blk->qh[sub]);
                             sg_aux = q_hfma2_load_u32_b2(blk->signs + 4 * sub);
-                            const int sc = 1 + 2 * ((__ldg(&blk->scales[sub >> 1]) >> (4 * (sub & 1))) & 0x0F);
-                            sc_d = __half2float(__ldg(&blk->d)) * (32.0f * float(sc));
+                            const int sc = 1 + 2 * ((__ldcs(&blk->scales[sub >> 1]) >> (4 * (sub & 1))) & 0x0F);
+                            sc_d = __half2float(__ldcs(&blk->d)) * (32.0f * float(sc));
                         }
                         half2 h0[B], h1[B];
                         #pragma unroll
@@ -4664,8 +4664,13 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
                 if (lane16 == 0 && row_base + r < M) {
                     const int tok = toks[j];
                     const int slot = dsts[j] - tok * n_used;
+                    if constexpr (FAST_SWIGLU) {
+                        D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
+                            uv * ggml_cuda_op_silu_single(gv);
+                    } else {
                         D_ptr[int64_t(slot) * s1 + int64_t(tok) * s2 + row_base + r] =
                             q_hfma2_apply_glu(uv, gv, glu_op, glu_limit);
+                    }
                 }
             }
         }
@@ -4761,8 +4766,14 @@ static bool iq_try_gemv_glu_sp2_sm60(
                 yh_ptr, yds_ptr, (const int32_t *) ids->data, bk_alloc.get(), nb_alloc.get(),
                 (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
                 (int64_t) nb01, (int64_t) nb02, n_b16, s1, s2, ids_s1, glu_op, glu_limit);
+        } else if (glu_op == GGML_GLU_OP_SWIGLU) {
+            iq_gemv_glu_sp2_hfma2_sm60<T, false, true><<<grid, 128, 0, stream>>>(
+                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
+                yh_ptr, yds_ptr, (const int32_t *) ids->data, nullptr, nullptr,
+                (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
+                (int64_t) nb01, (int64_t) nb02, n_b16, s1, s2, ids_s1, glu_op, glu_limit);
         } else {
-            iq_gemv_glu_sp2_hfma2_sm60<T, false><<<grid, 128, 0, stream>>>(
+            iq_gemv_glu_sp2_hfma2_sm60<T, false, false><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) src0->data, (const uint8_t *) gate->data,
                 yh_ptr, yds_ptr, (const int32_t *) ids->data, nullptr, nullptr,
                 (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
