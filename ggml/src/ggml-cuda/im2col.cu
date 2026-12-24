@@ -4,6 +4,37 @@
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
 
+// Fast 1D depthwise im2col (IC=1, KH=1, OH=1, IH=1, KW=4) using 32-bit math when possible
+// and vectorized stores (e.g. Qwen4 ple_conv1d: 6.65 ms -> ~0.7 ms on pp2048).
+template <typename T>
+static __global__ void im2col_kernel_1d_kw4(
+        const float * __restrict__ x, T * __restrict__ dst,
+        uint32_t IW, uint32_t OW, uint32_t IH_IW, uint32_t N_OW,
+        int s0, int p0, int d0) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t pos = blockIdx.x * blockDim.x + threadIdx.x; pos < N_OW; pos += stride) {
+        const uint32_t in       = pos / OW;
+        const uint32_t iow      = pos - in * OW;
+        const int64_t  base_src = (int64_t) in * IH_IW;
+        const int      iw0      = (int) iow * s0 - p0;
+        T v[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int iiw = iw0 + k * d0;
+            v[k] = (iiw < 0 || (uint32_t) iiw >= IW) ? (T) 0.0f : (T) x[base_src + iiw];
+        }
+        if constexpr (sizeof(T) == 2) {
+            uint2 u;
+            memcpy(&u, v, sizeof(uint2));
+            reinterpret_cast<uint2 *>(dst)[pos] = u;
+        } else {
+            float4 f;
+            memcpy(&f, v, sizeof(float4));
+            reinterpret_cast<float4 *>(dst)[pos] = f;
+        }
+    }
+}
+
 // Flat 256-thread coalesced im2col for small IC*KH*KW (< 32, e.g. 1D depthwise conv with KW=4).
 // Avoids launching millions of sub-warp blocks (e.g. tpb=4 wasting 28/32 warp lanes).
 template <typename T>
@@ -90,6 +121,16 @@ static void im2col_cuda(const float * x, T* dst,
     const int64_t IC_KH_KW = IC * KH * KW;
     const int64_t N_OH = N * OH;
     const int64_t KH_KW = KW*KH;
+    if (nv_opt_global() && IC == 1 && KH == 1 && IH == 1 && OH == 1 && KW == 4 &&
+            N * OW > 0 && (uint64_t) (N * OW) < (uint64_t) UINT32_MAX &&
+            (((uintptr_t) dst) & (sizeof(T) * 4 - 1)) == 0) {
+        const uint32_t n_ow = (uint32_t) (N * OW);
+        constexpr int block_size = CUDA_IM2COL_BLOCK_SIZE;
+        const uint32_t n_blocks = (uint32_t) MIN(((int64_t) n_ow + block_size - 1) / block_size, (int64_t) MAX_GRIDDIM_Y);
+        im2col_kernel_1d_kw4<T><<<n_blocks, block_size, 0, stream>>>(
+            x, dst, (uint32_t) IW, (uint32_t) OW, (uint32_t) IH_IW, n_ow, s0, p0, d0);
+        return;
+    }
     if (nv_opt_global() && IC_KH_KW < 32 && IC_KH_KW > 0) {
         const int64_t total_elems = N_OH * OW * IC_KH_KW;
         if (total_elems > 0) {
