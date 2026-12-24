@@ -3443,6 +3443,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (skip > 0) {
             return skip;
         }
+        const int skip_shexp = ggml_cuda_try_shexp_tail_fused(*cuda_ctx, cgraph, i);
+        if (skip_shexp > 0) {
+            return skip_shexp;
+        }
+        // Fused F32 MoE router GEMV (M=256, N=1) + softmax top-k MoE on NV130.
+        if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX &&
+                cgraph->nodes[i + 1]->src[0] == node && node->src[0]->ne[1] == 256 && node->src[1]->ne[1] == 1) {
+            ggml_cuda_topk_moe_args args;
+            if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
+                    !args.delayed_softmax && !args.sigmoid && !args.sqrt_softplus &&
+                    !args.prob_bias && args.n_groups == 0) {
+                std::vector<ggml_op> ops = { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,
+                                             GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS };
+                int out_nodes[2];
+                out_nodes[0] = i + 4; // VIEW (ids)
+                ggml_tensor * ids = cgraph->nodes[out_nodes[0]];
+                const ggml_tensor * denom = nullptr;
+                const ggml_tensor * scale = nullptr;
+                if (args.norm) {
+                    ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                            GGML_OP_DIV, GGML_OP_RESHAPE });
+                    denom = cgraph->nodes[i + ops.size() - 3];
+                }
+                if (args.scale) {
+                    ops.insert(ops.end(), { GGML_OP_SCALE });
+                    scale = cgraph->nodes[i + ops.size() - 1];
+                }
+                ggml_tensor * weights = cgraph->nodes[i + ops.size() - 1];
+                out_nodes[1] = i + ops.size() - 1;
+                if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                        ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 1], node, weights, ids) &&
+                        ggml_cuda_launch_f32_router_topk_moe_sm60(*cuda_ctx, node->src[0], node->src[1], weights, ids, denom, scale)) {
+                    return (int) ops.size() - 1;
+                }
+            }
+        }
     }
 
     // mul_mat + add

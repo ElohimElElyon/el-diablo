@@ -57,12 +57,21 @@ bool ggml_cuda_try_q8_0_row_mmvq_sm60(ggml_backend_cuda_context & ctx,
                                       int64_t                     ne01,
                                       int64_t                     s01_blocks);
 
-// All chips: Fused MoE shared-expert tail:
-//   [UNARY(SIGMOID) on [1, N]] -> MUL([M, N], [1, N]) -> ADD([M, N], [M, N])
-// Returns nodes_to_skip (2 or 1) on hit, or 0 on fallback.
+// All chips: Fused [MUL_MAT(F32, [K,1]) ->] [UNARY(SIGMOID) on [1, N]] -> MUL([M, N], [1, N]) -> ADD([M, N], [M, N])
+// Returns nodes_to_skip (3, 2, or 1) on hit, or 0 on fallback.
 int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
                                    const ggml_cgraph *         cgraph,
                                    int                         i);
+
+// NV130 (sm_60): Fused F32 router GEMV (M=256, N=1) + softmax top-k MoE selection.
+// Uses 64 CTAs x 4 rows/CTA + mmvf_splitk_ws/retire barrier + compact warp top-k.
+bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
+                                               const ggml_tensor *         w_gate,
+                                               const ggml_tensor *         x_in,
+                                               ggml_tensor *               weights,
+                                               ggml_tensor *               ids,
+                                               const ggml_tensor *         denom,
+                                               const ggml_tensor *         scale);
 
 // All chips: Fused [SCALE ->] [UNARY(SIGMOID) -> SCALE ->] DSV4_HC_POST + RMS_NORM + MUL (+ optional Q8_1).
 // Writes both post_dst (residual stream) and mul_dst, plus Q8_1 cache if an MMVQ consumer follows.
