@@ -3938,7 +3938,10 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                const bool keep_pos0 = !use_ckpt_dft && !draft.empty() &&
+                        common_speculative_keep_draft_pos0(spec.get(), slot.id, ckpt.pos_max + 1);
+                const llama_pos rm_from = keep_pos0 ? ckpt.pos_max + 2 : ckpt.pos_max + 1;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }

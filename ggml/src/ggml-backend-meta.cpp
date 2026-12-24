@@ -6,13 +6,16 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
@@ -2730,6 +2733,85 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
+    // Persistent prelaunch worker thread for 2-GPU tensor-split subgraph 0 (avoids per-call
+    // pthread create/join jitter and cold CUDA runtime TLS on backend 1).
+    struct prelaunch_worker {
+        std::thread             th;
+        std::mutex              mtx;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::atomic<bool>       has_work{false};
+        std::atomic<bool>       done{true};
+        std::atomic<bool>       stop{false};
+        ggml_backend_t          backend = nullptr;
+        ggml_cgraph *           cgraph  = nullptr;
+        ggml_status             status  = GGML_STATUS_SUCCESS;
+
+        void ensure_started() {
+            if (th.joinable()) {
+                return;
+            }
+            th = std::thread([this]() {
+                for (;;) {
+                    // Brief spin before sleeping so consecutive MTP draft/verify calls wake in ~1 us.
+                    for (int s = 0; s < 2000 && !has_work.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire); ++s) {
+                        std::this_thread::yield();
+                    }
+                    if (!has_work.load(std::memory_order_acquire)) {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop.load(std::memory_order_acquire) || has_work.load(std::memory_order_acquire); });
+                        if (stop.load(std::memory_order_acquire) && !has_work.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                    }
+                    status = ggml_backend_graph_compute_async(backend, cgraph);
+                    has_work.store(false, std::memory_order_release);
+                    done.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                    }
+                    cv_done.notify_one();
+                }
+            });
+        }
+
+        void submit(ggml_backend_t b, ggml_cgraph * cg) {
+            ensure_started();
+            backend = b;
+            cgraph  = cg;
+            status  = GGML_STATUS_SUCCESS;
+            done.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                has_work.store(true, std::memory_order_release);
+            }
+            cv_work.notify_one();
+        }
+
+        ggml_status wait() {
+            for (int s = 0; s < 2000 && !done.load(std::memory_order_acquire); ++s) {
+                std::this_thread::yield();
+            }
+            if (!done.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_done.wait(lk, [&]() { return done.load(std::memory_order_acquire); });
+            }
+            return status;
+        }
+
+        ~prelaunch_worker() {
+            if (th.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    stop.store(true, std::memory_order_release);
+                }
+                cv_work.notify_one();
+                th.join();
+            }
+        }
+    };
+    prelaunch_worker prelauncher;
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -3468,14 +3550,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs[slot]; i++) {
         if (prelaunch_first && i == 0) {
-            ggml_status status_last = GGML_STATUS_SUCCESS;
-            std::thread launcher([&]() {
-                auto & bcj_last = backend_ctx->backend_configs[n_backends - 1];
-                status_last = ggml_backend_graph_compute_async(bcj_last.backend, bcj_last.cgraphs[slot][0].cgraph_main);
-            });
+            auto & bcj_last  = backend_ctx->backend_configs[n_backends - 1];
             auto & bcj_first = backend_ctx->backend_configs[0];
+            backend_ctx->prelauncher.submit(bcj_last.backend, bcj_last.cgraphs[slot][0].cgraph_main);
             const ggml_status status_first = ggml_backend_graph_compute_async(bcj_first.backend, bcj_first.cgraphs[slot][0].cgraph_main);
-            launcher.join();
+            const ggml_status status_last  = backend_ctx->prelauncher.wait();
             if (status_first != GGML_STATUS_SUCCESS) {
                 return status_first;
             }
