@@ -5384,11 +5384,13 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
     const int row0    = (blockIdx.x * WARPS + warp_id) * RPW;
     if (row0 >= M) return;
 
-    const int n_b32  = K >> 5;
-    const int b_in_w = lane_id >> 1; // 0..15
-    const int half16 = lane_id & 1;  // 0..1 (16 weights/lane)
-    const int K2     = K >> 1;
-    const int n_b16  = K >> 4;
+    const int n_b32     = K >> 5;
+    const int b_in_w    = lane_id >> 1; // 0..15
+    const int half16    = lane_id & 1;  // 0..1 (16 weights/lane)
+    const int K2        = K >> 1;
+    const int n_b16     = K >> 4;
+    const int sub       = b_in_w & 3;
+    const int sup_q_off = sub * 32 + half16 * 16;
 
     float acc[RPW][BN];
     float acc_g[RPW][BN];
@@ -5401,24 +5403,28 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         }
     }
 
-    auto load_and_accum = [&](const uint8_t * mat_ptr, int row, int g_b32,
-                              const half2 yh[BN][8], const float2 yds[BN], float out_acc[BN]) {
-        uint32_t q4[4];
-        float dw;
+    // Hoist loop-invariant row pointers (clamped to M-1, zero XMAD and zero row<M branch in K-loop).
+    const super_q8_0_x4 * w_sup[X_PADDED ? RPW : 1];
+    const super_q8_0_x4 * g_sup[(X_PADDED && HAS_GATE) ? RPW : 1];
+    const block_q8_0    * w_blk[X_PADDED ? 1 : RPW];
+    const block_q8_0    * g_blk[(!X_PADDED && HAS_GATE) ? RPW : 1];
+    #pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        const int rr = min(row0 + r, M - 1);
         if constexpr (X_PADDED) {
-            const super_q8_0_x4 * sup = reinterpret_cast<const super_q8_0_x4 *>(mat_ptr + int64_t(row) * nb01) + (g_b32 >> 2);
-            const int sub = g_b32 & 3;
-            const uint2 * qp2 = reinterpret_cast<const uint2 *>(sup->qs + sub * 32 + half16 * 16);
-            const uint2 a = __ldg(&qp2[0]);
-            const uint2 b = __ldg(&qp2[1]);
-            q4[0] = a.x; q4[1] = a.y; q4[2] = b.x; q4[3] = b.y;
-            dw = __half2float(__ldg(&sup->d[sub]));
+            w_sup[r] = reinterpret_cast<const super_q8_0_x4 *>(W_ptr + int64_t(rr) * nb01) + (b_in_w >> 2);
+            if constexpr (HAS_GATE) {
+                g_sup[r] = reinterpret_cast<const super_q8_0_x4 *>(G_ptr + int64_t(rr) * nb01) + (b_in_w >> 2);
+            }
         } else {
-            const block_q8_0 * blk = reinterpret_cast<const block_q8_0 *>(mat_ptr + int64_t(row) * nb01) + g_b32;
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) q4[k] = q_hfma2_load_u32_b2(blk->qs + half16 * 16 + k * 4);
-            dw = __half2float(__ldg(&blk->d));
+            w_blk[r] = reinterpret_cast<const block_q8_0 *>(W_ptr + int64_t(rr) * nb01) + b_in_w;
+            if constexpr (HAS_GATE) {
+                g_blk[r] = reinterpret_cast<const block_q8_0 *>(G_ptr + int64_t(rr) * nb01) + b_in_w;
+            }
         }
+    }
+
+    auto accum_q4 = [&](const uint32_t q4[4], float dw, const half2 yh[BN][8], const float2 yds[BN], float out_acc[BN]) {
         half2 w[8];
         no_int8x4_to_half2x2_sub_raw(q4[0], w[0], w[1]);
         no_int8x4_to_half2x2_sub_raw(q4[1], w[2], w[3]);
@@ -5440,33 +5446,66 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         }
     };
 
+    const half2  * yh_p  = Yh_ptr  + (b_in_w << 4) + (half16 << 3);
+    const float2 * yds_p = Yds_ptr + (b_in_w << 1) + half16;
+
     for (int b0 = 0; b0 < n_b32; b0 += 16) {
-        const int g_b32 = b0 + b_in_w;
-        if (g_b32 < n_b32) {
-            const int y_off = (g_b32 << 4) + (half16 << 3);
-            const int b16   = (g_b32 << 1) + half16;
+        if (b0 + b_in_w < n_b32) {
             half2 yh[BN][8];
             float2 yds[BN];
             #pragma unroll
             for (int j = 0; j < BN; ++j) {
                 uint4 * dst = reinterpret_cast<uint4 *>(yh[j]);
-                const uint4 * src = reinterpret_cast<const uint4 *>(Yh_ptr + int64_t(j) * K2 + y_off);
+                const uint4 * src = reinterpret_cast<const uint4 *>(yh_p + int64_t(j) * K2);
                 dst[0] = __ldg(&src[0]);
                 dst[1] = __ldg(&src[1]);
-                yds[j] = __ldg(&Yds_ptr[int64_t(j) * n_b16 + b16]);
+                yds[j] = __ldg(&yds_p[int64_t(j) * n_b16]);
             }
 
             #pragma unroll
             for (int r = 0; r < RPW; ++r) {
-                const int row = row0 + r;
-                if (row < M) {
-                    load_and_accum(W_ptr, row, g_b32, yh, yds, acc[r]);
-                    if constexpr (HAS_GATE) {
-                        load_and_accum(G_ptr, row, g_b32, yh, yds, acc_g[r]);
+                uint32_t q4[4];
+                float dw;
+                if constexpr (X_PADDED) {
+                    const uint2 * qp2 = reinterpret_cast<const uint2 *>(w_sup[r]->qs + sup_q_off);
+                    const uint2 a = __ldcs(&qp2[0]);
+                    const uint2 b = __ldcs(&qp2[1]);
+                    q4[0] = a.x; q4[1] = a.y; q4[2] = b.x; q4[3] = b.y;
+                    dw = __half2float(__ldcs(&w_sup[r]->d[sub]));
+                } else {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) q4[k] = q_hfma2_load_u32_b2(w_blk[r]->qs + half16 * 16 + k * 4);
+                    dw = __half2float(__ldcs(&w_blk[r]->d));
+                }
+                accum_q4(q4, dw, yh, yds, acc[r]);
+                if constexpr (HAS_GATE) {
+                    if constexpr (X_PADDED) {
+                        const uint2 * qp2 = reinterpret_cast<const uint2 *>(g_sup[r]->qs + sup_q_off);
+                        const uint2 a = __ldcs(&qp2[0]);
+                        const uint2 b = __ldcs(&qp2[1]);
+                        q4[0] = a.x; q4[1] = a.y; q4[2] = b.x; q4[3] = b.y;
+                        dw = __half2float(__ldcs(&g_sup[r]->d[sub]));
+                    } else {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) q4[k] = q_hfma2_load_u32_b2(g_blk[r]->qs + half16 * 16 + k * 4);
+                        dw = __half2float(__ldcs(&g_blk[r]->d));
                     }
+                    accum_q4(q4, dw, yh, yds, acc_g[r]);
                 }
             }
         }
+        #pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if constexpr (X_PADDED) {
+                w_sup[r] += 4;
+                if constexpr (HAS_GATE) g_sup[r] += 4;
+            } else {
+                w_blk[r] += 16;
+                if constexpr (HAS_GATE) g_blk[r] += 16;
+            }
+        }
+        yh_p  += 256;
+        yds_p += 32;
     }
 
     #pragma unroll
@@ -5783,7 +5822,7 @@ static bool q8_0_try_gemm_small_n_sm60(
         return true;
     }
 
-    // Large-M padded Q8_0 (!HAS_GATE): amortize Yh/Yds loads over 4 rows/warp.
+    // Large-M padded Q8_0 (!HAS_GATE): amortize Yh/Yds loads over 4 rows/warp (M>=2048).
     if (x_padded && !has_gate) {
         if (N == 1 && M >= 6144) {
             const int gx = (M + 15) / 16;
@@ -5791,9 +5830,21 @@ static bool q8_0_try_gemm_small_n_sm60(
                 (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
             return true;
         }
-        if (N == 2 && M >= 4096) {
+        if (N == 1 && M >= 2048) {
+            const int gx = (M + 7) / 8;
+            q8_0_gemm_hfma2_small_n_sm60<1, true, false, 4, 2><<<gx, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            return true;
+        }
+        if (N == 2 && M >= 2048) {
             const int gx = (M + 7) / 8;
             q8_0_gemm_hfma2_small_n_sm60<2, true, false, 4, 2><<<gx, 64, 0, stream>>>(
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            return true;
+        }
+        if (N == 3 && M >= 2048) {
+            const int gx = (M + 7) / 8;
+            q8_0_gemm_hfma2_small_n_sm60<3, true, false, 4, 2><<<gx, 64, 0, stream>>>(
                 (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
             return true;
         }
