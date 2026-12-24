@@ -2483,6 +2483,14 @@ bool ggml_cuda_mul_mat_fq4(
                         W_ptr, W_do, G_ptr, G_do, yh_ptr, yds_ptr,
                         D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
                 }
+            } else if (M <= 512) {
+                fq4_smalln_mwpr_sm60<8, 4, 1><<<(unsigned int) M, 128, 0, stream>>>(
+                    W_ptr, W_do, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f);
+            } else if (exact_n8 && M <= 4096 && (M % 16 == 0)) {
+                fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (exact_n8 && (M % 32 == 0)) {
                 fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
