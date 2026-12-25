@@ -2914,6 +2914,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Fused 1D dilated depthwise conv: IM2COL -> RESHAPE -> MUL_MAT -> PERMUTE -> CONT [-> RESHAPE -> SILU].
+    if (node->op == GGML_OP_IM2COL) {
+        if (const int skip = ggml_cuda_try_ple_conv1d_trans_silu(*cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
+
     // alpha/beta gate prep + gated_delta_net (+ optional state cache cpy) on NV130 N=1
     if (node->op == GGML_OP_ADD || (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID)) {
         if (const int skip = ggml_cuda_try_gdn_gate_fusion(*cuda_ctx, cgraph, i)) {

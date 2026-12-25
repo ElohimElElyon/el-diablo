@@ -138,3 +138,10 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
                                  int                         i,
                                  const half *                pre_xn_f16 = nullptr,
                                  bool                        dry_run    = false);
+
+// All chips: Fused 1D dilated depthwise conv (IM2COL + RESHAPE + MUL_MAT + PERMUTE + CONT [+ RESHAPE + SILU]).
+// Eliminates im2col expansion, batched M=1 cuBLAS HGEMM, and scalar transpose (e.g. Qwen4 PLE conv).
+// Returns nodes_to_skip (4 or 6) on hit, or 0 on fallback.
+int ggml_cuda_try_ple_conv1d_trans_silu(ggml_backend_cuda_context & ctx,
+                                        const ggml_cgraph *         cgraph,
+                                        int                         i);
