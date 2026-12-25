@@ -6687,11 +6687,12 @@ struct ggml_tensor * ggml_lightning_indexer(
         struct ggml_tensor  * weights,
         struct ggml_tensor  * mask) {
 
+    const bool is_range_mask = (mask->type == GGML_TYPE_I32 && mask->ne[0] == 2);
     GGML_ASSERT(       q->type == GGML_TYPE_F32);
     GGML_ASSERT( weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(    mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(    mask->type == GGML_TYPE_F16 || is_range_mask);
     GGML_ASSERT(      q->ne[0] == k->ne[0]);
-    GGML_ASSERT(   mask->ne[0] == k->ne[2]);
+    GGML_ASSERT(is_range_mask || mask->ne[0] == k->ne[2]);
     GGML_ASSERT(      q->ne[1] == weights->ne[0]);
     GGML_ASSERT(      k->ne[1] == 1);
     GGML_ASSERT(   mask->ne[1] == q->ne[2]);

@@ -793,10 +793,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
+    static const bool opt_li_range_mask = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_LI_RANGE_MASK");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    const bool use_range_mask = opt_li_range_mask && cparams.flash_attn && cparams.fused_qsa_indexed;
+
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->pool_mask  = use_range_mask
+        ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
+        : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -815,7 +827,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
             inp->qsa_q_chunk = q_chunk;
             for (int64_t t0 = 0; t0 < n_tokens; t0 += q_chunk) {
                 const int64_t nt_c = std::min<int64_t>(q_chunk, n_tokens - t0);
-                inp->pool_mask_chunks.push_back(ggml_view_2d(ctx0, inp->pool_mask, n_pool, nt_c,
+                inp->pool_mask_chunks.push_back(ggml_view_2d(ctx0, inp->pool_mask, inp->pool_mask->ne[0], nt_c,
                         inp->pool_mask->nb[1], (size_t) t0 * inp->pool_mask->nb[1]));
                 inp->tail_idxs_chunks.push_back(ggml_view_2d(ctx0, inp->tail_idxs, kpool - 1, nt_c,
                         inp->tail_idxs->nb[1], (size_t) t0 * inp->tail_idxs->nb[1]));

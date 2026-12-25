@@ -26,8 +26,10 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        bool is_range_mask = false
     ) {
+    GGML_UNUSED(is_range_mask);
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WAVE_SIZE;
@@ -196,7 +198,8 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        bool is_range_mask = false
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -322,9 +325,14 @@ static __global__ void lightning_indexer_kernel_vec(
     if (tid < K_VECS_PER_BLOCK) {
         int i_kv = start_kv_block + tid;
         if (i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            if (is_range_mask) {
+                const int32_t * mr = (const int32_t *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+                dst_base[i_kv] = (i_kv >= __ldg(mr) && i_kv < __ldg(mr + 1)) ? dst_shared[tid] : -INFINITY;
+            } else {
+                const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+                dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            }
         }
     }
 }
@@ -344,7 +352,8 @@ static __global__ void lightning_indexer_kernel_vec_f16_indexed(
         size_t nb1,
         size_t nbq1, size_t nbq2,
         size_t nbk1,
-        size_t nbm1) {
+        size_t nbm1,
+        bool is_range_mask) {
     constexpr int K_VECS_PER_WARP   = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
 
@@ -432,9 +441,14 @@ static __global__ void lightning_indexer_kernel_vec_f16_indexed(
         if (tid < K_VECS_PER_BLOCK) {
             const int64_t i_kv = start_kv_block + tid;
             if (i_kv < n_kv) {
-                const half * m_base = reinterpret_cast<const half *>(M + int64_t(i_batch) * nbm1);
                 float * dst_base = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + int64_t(i_batch) * nb1);
-                dst_base[i_kv] = dst_shared[tid] + __half2float(__ldg(m_base + i_kv));
+                if (is_range_mask) {
+                    const int32_t * mr = reinterpret_cast<const int32_t *>(M + int64_t(i_batch) * nbm1);
+                    dst_base[i_kv] = (i_kv >= __ldg(mr) && i_kv < __ldg(mr + 1)) ? dst_shared[tid] : -INFINITY;
+                } else {
+                    const half * m_base = reinterpret_cast<const half *>(M + int64_t(i_batch) * nbm1);
+                    dst_base[i_kv] = dst_shared[tid] + __half2float(__ldg(m_base + i_kv));
+                }
             }
         }
         if (i_batch + 1 < n_batch) {
@@ -457,7 +471,8 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        bool is_range_mask = false
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -658,14 +673,27 @@ static __global__ void lightning_indexer_kernel_tile(
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
+    if (is_range_mask) {
+        const int32_t * mr = (const int32_t *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+        const int lo = __ldg(mr);
+        const int hi = __ldg(mr + 1);
 #pragma unroll
-    for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-        const int i_kv = start_kv + kl + j*KEY_LANES;
-        if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+            const int i_kv = start_kv + kl + j*KEY_LANES;
+            if (i_kv < n_kv) {
+                dst_base[i_kv] = (i_kv >= lo && i_kv < hi) ? score[j] : -INFINITY;
+            }
+        }
+    } else {
+        const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+#pragma unroll
+        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+            const int i_kv = start_kv + kl + j*KEY_LANES;
+            if (i_kv < n_kv) {
+                dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            }
         }
     }
 }
@@ -674,7 +702,7 @@ static __global__ void lightning_indexer_kernel_tile(
 // 16x16 threads (256), 64 tokens x 64 keys per CTA (TPT=4, 4 keys/thread as 2 paired half2s).
 // Resident k_smem[128][32] half2 (16 KB) + q_smem[64][4] uint4 (4 KB) = 20 KB SMEM (3 CTAs/SM, REG:80, STACK:0).
 // Flushes half2 accumulators to FP32 every 32 dims (chunk32) to match FP32 test accuracy.
-template <ggml_type TYPE_K>
+template <ggml_type TYPE_K, bool IS_RANGE_MASK>
 static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t64_sm60(
         const float * __restrict__ Q,
         const char  * __restrict__ K,
@@ -711,6 +739,47 @@ static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t
 
     __shared__ alignas(16) half2 k_smem[N_EMBD][K_PAIRS];
     __shared__ alignas(16) uint4 q_smem[TOKENS][Q_CH_U4];
+
+    if constexpr (IS_RANGE_MASK) {
+        uint32_t * s_vis = reinterpret_cast<uint32_t *>(q_smem);
+        if (tid < TOKENS) {
+            const int ib = start_batch + tid;
+            bool vis = false;
+            if (ib < n_batch) {
+                const int32_t * mr = (const int32_t *) ((const char *) M + ib*nbm1 + (i_stream % nem3)*nbm3);
+                const int lo = __ldg(mr);
+                const int hi = __ldg(mr + 1);
+                vis = (lo < hi) && (hi > start_kv) && (lo < start_kv + K_VECS);
+            }
+            const uint32_t wmask = __ballot_sync(0xffffffffu, vis);
+            if ((tid & 31) == 0) {
+                s_vis[tid >> 5] = wmask;
+            }
+        }
+        __syncthreads();
+        if ((s_vis[0] | s_vis[1]) == 0u) {
+#pragma unroll
+            for (int t = 0; t < TPT; ++t) {
+                const int ib = start_batch + tl + t*TL_N;
+                if (ib < n_batch) {
+                    float * dst_base = (float *) ((char *) dst + ib*nb1 + i_stream*nb3);
+                    const int ik0 = start_kv + kl * 4;
+                    if (ik0 + 3 < n_kv && (((uintptr_t) (dst_base + ik0) & 15) == 0)) {
+                        *reinterpret_cast<float4 *>(dst_base + ik0) = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            if (ik0 + j < n_kv) {
+                                dst_base[ik0 + j] = -INFINITY;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        __syncthreads();
+    }
 
     // Stage FULL K tile ONCE into k_smem[128][32] with 2-row pairing (0 bank conflicts, 0 STS.16)
 #pragma unroll
@@ -876,21 +945,42 @@ static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t
     for (int t = 0; t < TPT; ++t) {
         const int ib = start_batch + tl + t*TL_N;
         if (ib < n_batch) {
-            const half * m_base = (const half *) ((const char *) M + ib*nbm1 + (i_stream % nem3)*nbm3);
-            float * dst_base    = (float *) ((char *) dst + ib*nb1 + i_stream*nb3);
+            float * dst_base = (float *) ((char *) dst + ib*nb1 + i_stream*nb3);
             const int ik0 = start_kv + kl * 4;
-            if (ik0 + 3 < n_kv && (((uintptr_t) (dst_base + ik0) & 15) == 0) && (((uintptr_t) (m_base + ik0) & 7) == 0)) {
-                const uint2 m4 = __ldg(reinterpret_cast<const uint2 *>(m_base + ik0));
-                const float2 m01 = __half22float2(*reinterpret_cast<const half2 *>(&m4.x));
-                const float2 m23 = __half22float2(*reinterpret_cast<const half2 *>(&m4.y));
-                *reinterpret_cast<float4 *>(dst_base + ik0) = make_float4(
-                    score[t][0] + m01.x, score[t][1] + m01.y, score[t][2] + m23.x, score[t][3] + m23.y);
-            } else {
+            if constexpr (IS_RANGE_MASK) {
+                const int32_t * mr = (const int32_t *) ((const char *) M + ib*nbm1 + (i_stream % nem3)*nbm3);
+                const int lo = __ldg(mr);
+                const int hi = __ldg(mr + 1);
+                if (ik0 + 3 < n_kv && (((uintptr_t) (dst_base + ik0) & 15) == 0)) {
+                    *reinterpret_cast<float4 *>(dst_base + ik0) = make_float4(
+                        (ik0 + 0 >= lo && ik0 + 0 < hi) ? score[t][0] : -INFINITY,
+                        (ik0 + 1 >= lo && ik0 + 1 < hi) ? score[t][1] : -INFINITY,
+                        (ik0 + 2 >= lo && ik0 + 2 < hi) ? score[t][2] : -INFINITY,
+                        (ik0 + 3 >= lo && ik0 + 3 < hi) ? score[t][3] : -INFINITY);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int ik = ik0 + j;
-                    if (ik < n_kv) {
-                        dst_base[ik] = score[t][j] + __half2float(m_base[ik]);
+                    for (int j = 0; j < 4; ++j) {
+                        const int ik = ik0 + j;
+                        if (ik < n_kv) {
+                            dst_base[ik] = (ik >= lo && ik < hi) ? score[t][j] : -INFINITY;
+                        }
+                    }
+                }
+            } else {
+                const half * m_base = (const half *) ((const char *) M + ib*nbm1 + (i_stream % nem3)*nbm3);
+                if (ik0 + 3 < n_kv && (((uintptr_t) (dst_base + ik0) & 15) == 0) && (((uintptr_t) (m_base + ik0) & 7) == 0)) {
+                    const uint2 m4 = __ldg(reinterpret_cast<const uint2 *>(m_base + ik0));
+                    const float2 m01 = __half22float2(*reinterpret_cast<const half2 *>(&m4.x));
+                    const float2 m23 = __half22float2(*reinterpret_cast<const half2 *>(&m4.y));
+                    *reinterpret_cast<float4 *>(dst_base + ik0) = make_float4(
+                        score[t][0] + m01.x, score[t][1] + m01.y, score[t][2] + m23.x, score[t][3] + m23.y);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int ik = ik0 + j;
+                        if (ik < n_kv) {
+                            dst_base[ik] = score[t][j] + __half2float(m_base[ik]);
+                        }
                     }
                 }
             }
@@ -905,17 +995,31 @@ static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t
 
 #define LIGHTNING_INDEXER_T64_CASE(K, type_K)                                  \
     if (K->type == (type_K)) {                                                 \
-        lightning_indexer_kernel_tile_t64_sm60<type_K>                         \
-            <<<grid, 256, 0, ctx.stream()>>>(                                  \
-            q_d, k_d, w_d, m_d, dst_d,                                         \
-            n_stream, n_batch, n_kv,                                           \
-            nb1, nb2, nb3,                                                     \
-            nbq1, nbq2, nbq3,                                                  \
-            nbk1, nbk2, nbk3,                                                  \
-            nbw1, nbw2, nbw3,                                                  \
-            nbm1, nbm2, nbm3,                                                  \
-            nem3                                                               \
-        );                                                                     \
+        if (is_range_mask) {                                                   \
+            lightning_indexer_kernel_tile_t64_sm60<type_K, true>               \
+                <<<grid, 256, 0, ctx.stream()>>>(                              \
+                q_d, k_d, w_d, m_d, dst_d,                                     \
+                n_stream, n_batch, n_kv,                                       \
+                nb1, nb2, nb3,                                                 \
+                nbq1, nbq2, nbq3,                                              \
+                nbk1, nbk2, nbk3,                                              \
+                nbw1, nbw2, nbw3,                                              \
+                nbm1, nbm2, nbm3,                                              \
+                nem3                                                           \
+            );                                                                 \
+        } else {                                                               \
+            lightning_indexer_kernel_tile_t64_sm60<type_K, false>              \
+                <<<grid, 256, 0, ctx.stream()>>>(                              \
+                q_d, k_d, w_d, m_d, dst_d,                                     \
+                n_stream, n_batch, n_kv,                                       \
+                nb1, nb2, nb3,                                                 \
+                nbq1, nbq2, nbq3,                                              \
+                nbk1, nbk2, nbk3,                                              \
+                nbw1, nbw2, nbw3,                                              \
+                nbm1, nbm2, nbm3,                                              \
+                nem3                                                           \
+            );                                                                 \
+        }                                                                      \
     } else
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
@@ -929,7 +1033,7 @@ static __global__ void __launch_bounds__(256, 3) lightning_indexer_kernel_tile_t
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem3, is_range_mask                                                             \
         );                                                                                  \
     } else
 
@@ -939,10 +1043,11 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
+    const bool is_range_mask = (m->type == GGML_TYPE_I32 && m->ne[0] == 2);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || is_range_mask);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -1169,9 +1274,10 @@ bool ggml_cuda_lightning_indexer_fused_f16(
         const ggml_tensor * mask,
         float w_val,
         ggml_tensor * dst) {
-    const bool is_fp8 = k_src->type == GGML_TYPE_F8_E4M3;
+    const bool is_fp8        = k_src->type == GGML_TYPE_F8_E4M3;
+    const bool is_range_mask = (mask->type == GGML_TYPE_I32 && mask->ne[0] == 2);
     if (q->type != GGML_TYPE_F32 || (k_src->type != GGML_TYPE_F16 && !is_fp8) ||
-            idxs->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F16 ||
+            idxs->type != GGML_TYPE_I32 || (mask->type != GGML_TYPE_F16 && !is_range_mask) ||
             dst->type != GGML_TYPE_F32) {
         return false;
     }
@@ -1193,7 +1299,7 @@ bool ggml_cuda_lightning_indexer_fused_f16(
     if (q->nb[0] != sizeof(float) || (q->nb[1] % 16) != 0 || (q->nb[2] % 16) != 0 ||
             ((uintptr_t) q->data % 16) != 0 ||
             k_src->nb[0] != k_elem_sz || (k_src->nb[1] % k_align_sz) != 0 || ((uintptr_t) k_src->data % k_align_sz) != 0 ||
-            idxs->nb[0] != sizeof(int32_t) || mask->nb[0] != sizeof(half) ||
+            idxs->nb[0] != sizeof(int32_t) || mask->nb[0] != (is_range_mask ? sizeof(int32_t) : sizeof(half)) ||
             dst->nb[0] != sizeof(float) || dst->nb[0] > dst->nb[1]) {
         return false;
     }
@@ -1217,7 +1323,8 @@ bool ggml_cuda_lightning_indexer_fused_f16(
             dst->nb[1],
             q->nb[1], q->nb[2],
             k_src->nb[1],
-            mask->nb[1]);
+            mask->nb[1],
+            is_range_mask);
     } else {
         lightning_indexer_kernel_vec_f16_indexed<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, false><<<grid, block, 0, ctx.stream()>>>(
             (const char *) q->data,
@@ -1230,7 +1337,8 @@ bool ggml_cuda_lightning_indexer_fused_f16(
             dst->nb[1],
             q->nb[1], q->nb[2],
             k_src->nb[1],
-            mask->nb[1]);
+            mask->nb[1],
+            is_range_mask);
     }
     return true;
 }
@@ -1259,6 +1367,10 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     }
 
     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+        return false;
+    }
+
+    if (m->type == GGML_TYPE_I32 && (nem0 != 2 || neq1 != 4)) {
         return false;
     }
 
