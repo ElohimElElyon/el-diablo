@@ -6019,23 +6019,26 @@ int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
     if (out_idx >= cgraph->n_nodes) {
         return 0;
     }
-    ggml_op ops[7];
-    ops[0] = GGML_OP_RMS_NORM;
-    ops[1] = GGML_OP_MUL;
+    int sub_idxs[7];
+    ggml_op sub_ops[7];
+    int sub_n = 0;
+    sub_idxs[sub_n] = i;     sub_ops[sub_n++] = GGML_OP_RMS_NORM;
+    sub_idxs[sub_n] = i + 1; sub_ops[sub_n++] = GGML_OP_MUL;
     for (int v = 0; v < n_views; ++v) {
-        ops[2 + v] = cgraph->nodes[i + 2 + v]->op;
+        const ggml_tensor * vt = cgraph->nodes[i + 2 + v];
+        // Include views rooted inside this subgraph; exclude external views (e.g. z_2d = VIEW(z))
+        // because ggml_can_fuse_subgraph_ext rejects views whose view_src lies outside the subgraph.
+        if (vt->view_src == cgraph->nodes[i] || vt->view_src == cgraph->nodes[i + 1]) {
+            sub_idxs[sub_n] = i + 2 + v;
+            sub_ops[sub_n++] = vt->op;
+        }
     }
-    ops[2 + n_views] = GGML_OP_UNARY;
-    ops[3 + n_views] = GGML_OP_MUL;
-    if (!ggml_can_fuse_subgraph(cgraph, i, 4 + n_views, ops, &out_idx, 1)) {
+    sub_idxs[sub_n] = un_idx;  sub_ops[sub_n++] = GGML_OP_UNARY;
+    sub_idxs[sub_n] = out_idx; sub_ops[sub_n++] = GGML_OP_MUL;
+    if (!ggml_can_fuse_subgraph_ext(cgraph, sub_idxs, sub_n, sub_ops, &out_idx, 1)) {
         return 0;
     }
     const ggml_tensor * un = cgraph->nodes[un_idx];
-    for (int v = 0; v < n_views; ++v) {
-        if (cgraph->nodes[i + 3 + v]->src[0] != cgraph->nodes[i + 2 + v]) {
-            return 0;
-        }
-    }
     const int n_skip = 3 + n_views;
     const ggml_tensor * rms  = cgraph->nodes[i];
     const ggml_tensor * mulw = cgraph->nodes[i + 1];

@@ -3731,29 +3731,42 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
-    if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+    if (nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) && (nv_opt_q() || nv_opt_fp4())) {
+        static const bool opt_fp4_gather = nv_env_enabled("NV_OPT_FP4_GATHER");
+        auto scale_ok = [](const ggml_tensor * s) {
+            return s == nullptr || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == 1);
+        };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_tensor * mm0 = cgraph->nodes[i];
             if (mm0->op != GGML_OP_MUL_MAT || mm0->type != GGML_TYPE_F32 ||
-                    mm0->src[0]->type != GGML_TYPE_Q8_0 || mm0->src[1]->type != GGML_TYPE_F32 ||
+                    mm0->src[1]->type != GGML_TYPE_F32 ||
                     mm0->src[0]->ne[1] < 1024 || (mm0->src[0]->ne[0] % 128) != 0 ||
                     mm0->src[0]->ne[2] != 1 || mm0->src[0]->ne[3] != 1 ||
                     mm0->src[1]->ne[2] != 1 || mm0->src[1]->ne[3] != 1 ||
-                    ggml_get_src_scale(mm0, 0) != nullptr ||
                     (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
                      (cgraph->nodes[i + 2]->src[0] == mm0 || cgraph->nodes[i + 2]->src[1] == mm0))) {
                 continue;
             }
+            const ggml_type wt = mm0->src[0]->type;
+            const bool is_q8  = (wt == GGML_TYPE_Q8_0) && nv_opt_q() && ggml_get_src_scale(mm0, 0) == nullptr;
+            const bool is_f48 = (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_F8_E4M3) && nv_opt_fp4() && opt_fp4_gather &&
+                                scale_ok(ggml_get_src_scale(mm0, 0));
+            if (!is_q8 && !is_f48) {
+                continue;
+            }
             const ggml_tensor * x_root = ggml_cuda_view_root(mm0->src[1]);
             int n_gathered = 1;
-            const int max_k = std::min(i + 48, cgraph->n_nodes);
+            const int max_k = std::min(i + 64, cgraph->n_nodes);
             for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
                 ggml_tensor * cand = cgraph->nodes[k];
                 if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
-                        cand->src[0]->type != GGML_TYPE_Q8_0 || cand->src[1] != mm0->src[1] ||
+                        cand->src[0]->type != wt || cand->src[1] != mm0->src[1] ||
                         cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
-                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1 ||
-                        ggml_get_src_scale(cand, 0) != nullptr) {
+                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1) {
+                    continue;
+                }
+                const ggml_tensor * scale_b = ggml_get_src_scale(cand, 0);
+                if (is_q8 ? (scale_b != nullptr) : !scale_ok(scale_b)) {
                     continue;
                 }
                 if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&
@@ -3767,10 +3780,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 bool safe = true;
                 for (int m = dest; m < k && safe; ++m) {
                     const ggml_tensor * t = cgraph->nodes[m];
-                    if (t == cand->src[0] || t == w_root || t == x_root || ggml_cuda_view_root(t) == x_root) {
+                    if (t == cand->src[0] || t == w_root || t == x_root || ggml_cuda_view_root(t) == x_root ||
+                            (scale_b != nullptr && t == scale_b)) {
                         safe = false;
                         break;
                     }
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (cand->src[s] != nullptr && t == cand->src[s]) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (!safe) break;
                     if ((t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
                             (ggml_cuda_view_root(t->src[1]) == x_root || ggml_cuda_view_root(t->view_src) == x_root ||
                              ggml_cuda_view_root(t->src[1]) == w_root || ggml_cuda_view_root(t->view_src) == w_root)) {

@@ -3822,66 +3822,92 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             i += 1;
             continue;
         }
-        // Gather sibling Q8_0 projections sharing src1 (e.g. wqkv_z + ssm_beta_alpha, Q + K + V).
+        // Gather sibling Q8_0 / NVFP4 / F8_E4M3 projections sharing src1 (e.g. wqkv + attn_gate, wqkv_z + ba, Q + K + V).
         static const bool opt_meta_q8_gather = []() {
             const char * g = std::getenv("NV_OPT");
             if (g && std::strcmp(g, "0") == 0) return false;
             const char * v = std::getenv("NV_OPT_Q");
             return v == nullptr || std::strcmp(v, "0") != 0;
         }();
-        if (opt_meta_q8_gather &&
-                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
-                cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32 &&
-                ggml_get_src_scale(cgraph->nodes[i], 0) == nullptr &&
+        static const bool opt_meta_fp4_gather = []() {
+            const char * g = std::getenv("NV_OPT");
+            if (g && std::strcmp(g, "0") == 0) return false;
+            const char * f = std::getenv("NV_OPT_FP4");
+            if (f && std::strcmp(f, "0") == 0) return false;
+            const char * v = std::getenv("NV_OPT_FP4_GATHER");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
+        auto scale_ok = [](const ggml_tensor * s) {
+            return s == nullptr || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == 1);
+        };
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+                cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32 &&
                 cgraph->nodes[i]->src[0]->ne[1] >= 1024 && (cgraph->nodes[i]->src[0]->ne[0] % 128) == 0 &&
                 cgraph->nodes[i]->src[0]->ne[2] == 1 && cgraph->nodes[i]->src[0]->ne[3] == 1 &&
                 cgraph->nodes[i]->src[1]->ne[2] == 1 && cgraph->nodes[i]->src[1]->ne[3] == 1 &&
                 !(i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
                   (cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i] || cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i]))) {
             ggml_tensor * mm0 = cgraph->nodes[i];
-            const ggml_tensor * x_root = meta_view_root(mm0->src[1]);
-            int n_gathered = 1;
-            const int max_k = std::min(i + 48, cgraph->n_nodes);
-            for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
-                ggml_tensor * cand = cgraph->nodes[k];
-                if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
-                        cand->src[0]->type != GGML_TYPE_Q8_0 || cand->src[1] != mm0->src[1] ||
-                        cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
-                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1 ||
-                        ggml_get_src_scale(cand, 0) != nullptr) {
+            const ggml_type wt = mm0->src[0]->type;
+            const bool is_q8  = (wt == GGML_TYPE_Q8_0) && opt_meta_q8_gather && ggml_get_src_scale(mm0, 0) == nullptr;
+            const bool is_f48 = (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_F8_E4M3) && opt_meta_fp4_gather &&
+                                scale_ok(ggml_get_src_scale(mm0, 0));
+            if (is_q8 || is_f48) {
+                const ggml_tensor * x_root = meta_view_root(mm0->src[1]);
+                int n_gathered = 1;
+                const int max_k = std::min(i + 64, cgraph->n_nodes);
+                for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
+                    ggml_tensor * cand = cgraph->nodes[k];
+                    if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
+                            cand->src[0]->type != wt || cand->src[1] != mm0->src[1] ||
+                            cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
+                            cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1) {
+                        continue;
+                    }
+                    const ggml_tensor * scale_b = ggml_get_src_scale(cand, 0);
+                    if (is_q8 ? (scale_b != nullptr) : !scale_ok(scale_b)) {
+                        continue;
+                    }
+                    if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&
+                            (cgraph->nodes[k + 1]->src[0] == cand || cgraph->nodes[k + 1]->src[1] == cand)) ||
+                        (k + 2 < cgraph->n_nodes && cgraph->nodes[k + 2]->op == GGML_OP_GLU &&
+                            (cgraph->nodes[k + 2]->src[0] == cand || cgraph->nodes[k + 2]->src[1] == cand))) {
+                        continue;
+                    }
+                    const int dest = i + n_gathered;
+                    const ggml_tensor * w_root = meta_view_root(cand->src[0]);
+                    bool safe = true;
+                    for (int m = dest; m < k && safe; ++m) {
+                        const ggml_tensor * t = cgraph->nodes[m];
+                        if (t == cand->src[0] || t == w_root || t == x_root || meta_view_root(t) == x_root ||
+                                (scale_b != nullptr && t == scale_b)) {
+                            safe = false;
+                            break;
+                        }
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (cand->src[s] != nullptr && t == cand->src[s]) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if (!safe) break;
+                        if ((t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
+                                (meta_view_root(t->src[1]) == x_root || meta_view_root(t->view_src) == x_root ||
+                                 meta_view_root(t->src[1]) == w_root || meta_view_root(t->view_src) == w_root)) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) {
+                        std::rotate(cgraph->nodes + dest, cgraph->nodes + k, cgraph->nodes + k + 1);
+                        ++n_gathered;
+                    }
+                }
+                if (n_gathered > 1) {
+                    add_alloc_deps(i, i + n_gathered - 1);
+                    i += n_gathered - 1;
                     continue;
                 }
-                if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&
-                        (cgraph->nodes[k + 1]->src[0] == cand || cgraph->nodes[k + 1]->src[1] == cand)) ||
-                    (k + 2 < cgraph->n_nodes && cgraph->nodes[k + 2]->op == GGML_OP_GLU &&
-                        (cgraph->nodes[k + 2]->src[0] == cand || cgraph->nodes[k + 2]->src[1] == cand))) {
-                    continue;
-                }
-                const int dest = i + n_gathered;
-                const ggml_tensor * w_root = meta_view_root(cand->src[0]);
-                bool safe = true;
-                for (int m = dest; m < k && safe; ++m) {
-                    const ggml_tensor * t = cgraph->nodes[m];
-                    if (t == cand->src[0] || t == w_root || t == x_root || meta_view_root(t) == x_root) {
-                        safe = false;
-                        break;
-                    }
-                    if ((t->op == GGML_OP_CPY || t->op == GGML_OP_SET_ROWS) &&
-                            (meta_view_root(t->src[1]) == x_root || meta_view_root(t->view_src) == x_root ||
-                             meta_view_root(t->src[1]) == w_root || meta_view_root(t->view_src) == w_root)) {
-                        safe = false;
-                        break;
-                    }
-                }
-                if (safe) {
-                    std::rotate(cgraph->nodes + dest, cgraph->nodes + k, cgraph->nodes + k + 1);
-                    ++n_gathered;
-                }
-            }
-            if (n_gathered > 1) {
-                add_alloc_deps(i, i + n_gathered - 1);
-                i += n_gathered - 1;
-                continue;
             }
         }
         // Fused MoE shared-expert tail: [UNARY(SIGMOID) [1,N]] -> MUL -> ADD

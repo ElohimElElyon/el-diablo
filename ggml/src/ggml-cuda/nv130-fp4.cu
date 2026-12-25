@@ -4221,7 +4221,7 @@ bool ggml_cuda_mul_mat_id_fp4(
     return true;
 }
 
-template <bool X_PADDED>
+template <bool X_PADDED, bool FP16_ACC = true>
 __launch_bounds__(128, 6)
 static __global__ void fp4_gemv_pair_hfma2_sm60(
         const uint8_t * __restrict__ W_a, const uint8_t * __restrict__ W_b,
@@ -4242,6 +4242,82 @@ static __global__ void fp4_gemv_pair_hfma2_sm60(
     const int lane_id = threadIdx.x & 31;
     const int row0    = (cta_x * 4 + warp_id) * 4;
     if (row0 >= M) return;
+
+    const float ws = s_ptr ? __ldg(s_ptr) : 1.0f;
+
+    if constexpr (X_PADDED && FP16_ACC) {
+        const int      sup_lane  = lane_id >> 3;
+        const int      k_grp     = lane_id & 7;
+        const int      n_sup     = K >> 8;
+        const uint32_t perm_sel  = (k_grp & 1) ? 0x4342u : 0x4140u;
+        const float    ws_f16    = fp4_safe_ws_f16_sm(ws);
+        const float    ws_rem    = (ws / ws_f16) * 4.0f;
+        const half2    ws_256_h2 = __float2half2_rn(ws_f16 * 256.0f);
+        const uint32_t u_nb01    = (uint32_t) nb01;
+        const uint8_t * w_sup0   = W_ptr + int64_t(row0) * nb01 + sup_lane * sizeof(super_nvfp4_x4);
+
+        half2 acc_h[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            acc_h[r] = make_half2(0.0f, 0.0f);
+        }
+
+        for (int sup_idx = sup_lane; sup_idx < n_sup; sup_idx += 4) {
+            const int sub0 = (sup_idx << 4) + (k_grp << 1);
+            half2 yh0[8], yh1[8];
+            uint4 * y0_u4 = reinterpret_cast<uint4 *>(yh0);
+            uint4 * y1_u4 = reinterpret_cast<uint4 *>(yh1);
+            y0_u4[0] = __ldg(&y_q[sub0 * 2 + 0]);
+            y0_u4[1] = __ldg(&y_q[sub0 * 2 + 1]);
+            y1_u4[0] = __ldg(&y_q[sub0 * 2 + 2]);
+            y1_u4[1] = __ldg(&y_q[sub0 * 2 + 3]);
+            const float2 dy01 = __ldg(reinterpret_cast<const float2 *>(y_d + sub0));
+            const half2  dy_h2 = __float22half2_rn(make_float2(dy01.x * 0.25f, dy01.y * 0.25f));
+            const half2  dy0   = __low2half2(dy_h2);
+            const half2  dy1   = __high2half2(dy_h2);
+
+            if (row0 + 4 <= M) {
+                uint4    q4_arr[4];
+                uint32_t dp_arr[4];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(w_sup0 + uint32_t(r) * u_nb01);
+                    q4_arr[r] = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                    dp_arr[r] = __ldg(&sup->d[k_grp >> 1]);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const half2 dw01 = fp4_ue4m3x2_to_h2_sel(dp_arr[r], perm_sel, ws_256_h2);
+                    const half2 t0 = fp4_dot16_eo_h2(q4_arr[r].x, q4_arr[r].y, yh0);
+                    const half2 t1 = fp4_dot16_eo_h2(q4_arr[r].z, q4_arr[r].w, yh1);
+                    acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
+                    acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
+                }
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (row0 + r < M) {
+                        const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(w_sup0 + uint32_t(r) * u_nb01);
+                        const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
+                        const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
+                        const half2 dw01 = fp4_ue4m3x2_to_h2_sel(d_pair, perm_sel, ws_256_h2);
+                        const half2 t0 = fp4_dot16_eo_h2(q4.x, q4.y, yh0);
+                        const half2 t1 = fp4_dot16_eo_h2(q4.z, q4.w, yh1);
+                        acc_h[r] = __hfma2(__hmul2(t0, __low2half2(dw01)),  dy0, acc_h[r]);
+                        acc_h[r] = __hfma2(__hmul2(t1, __high2half2(dw01)), dy1, acc_h[r]);
+                    }
+                }
+            }
+            w_sup0 += 4 * sizeof(super_nvfp4_x4);
+        }
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float v = warp_reduce_sum<32>(__low2float(acc_h[r]) + __high2float(acc_h[r]));
+            if (lane_id == 0 && row0 + r < M) D_ptr[row0 + r] = v * ws_rem;
+        }
+        return;
+    }
 
     float acc[4] = {0.0f};
     if constexpr (X_PADDED) {
@@ -4296,7 +4372,6 @@ static __global__ void fp4_gemv_pair_hfma2_sm60(
             }
         }
     }
-    const float ws = s_ptr ? __ldg(s_ptr) : 1.0f;
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         acc[r] = warp_reduce_sum<32>(acc[r]);
@@ -4307,119 +4382,16 @@ static __global__ void fp4_gemv_pair_hfma2_sm60(
 #endif
 }
 
-template <int BN, bool X_PADDED>
-__launch_bounds__(128, (BN <= 4) ? 6 : 3)
-static __global__ void fp4_gemm_pair_smem_y_sm60(
-        const uint8_t * __restrict__ W_a, const uint8_t * __restrict__ W_b,
-        const uint4   * __restrict__ y_q, const float   * __restrict__ y_d,
-        float         * __restrict__ D_a, float         * __restrict__ D_b,
-        const float   * __restrict__ sa,  const float   * __restrict__ sb,
-        int M_a, int M_b, int tiles_a, int N, int K,
-        int nb01_a, int nb01_b, int ldc_a, int ldc_b) {
-#if NV130
-    constexpr int ROWS_PER_WARP = (BN == 8) ? 2 : 4;
-    const bool is_b  = (int) blockIdx.x >= tiles_a;
-    const int  cta_x = is_b ? ((int) blockIdx.x - tiles_a) : (int) blockIdx.x;
-    const uint8_t * W_ptr = is_b ? W_b : W_a;
-    float         * D_ptr = is_b ? D_b : D_a;
-    const float   * s_ptr = is_b ? sb  : sa;
-    const int       M     = is_b ? M_b : M_a;
-    const int       nb01  = is_b ? nb01_b : nb01_a;
-    const int       ldc   = is_b ? ldc_b  : ldc_a;
-
-    const int warp_id = threadIdx.x >> 5;
-    const int lane_id = threadIdx.x & 31;
-    const int row0    = (cta_x * 4 + warp_id) * ROWS_PER_WARP;
-    const int n_sub   = K >> 4;
-    const int n_sup   = K >> 8;
-    const int total_steps = (n_sub + 63) >> 6;
-
-    __shared__ uint4  sY0a[BN][32], sY0b[BN][32], sY1a[BN][32], sY1b[BN][32];
-    __shared__ float2 sYd[BN][32];
-    float acc[ROWS_PER_WARP][BN] = {{0.0f}};
-
-    for (int step = 0; step < total_steps; ++step) {
-        for (int idx = threadIdx.x; idx < BN * 32; idx += 128) {
-            const int j      = idx >> 5;
-            const int p      = idx & 31;
-            const int g_sub0 = (step << 6) + (p << 1);
-            if (j < N && g_sub0 < n_sub) {
-                const int64_t y_idx = int64_t(j) * n_sub + g_sub0;
-                sY0a[j][p] = __ldg(&y_q[y_idx * 2 + 0]);
-                sY0b[j][p] = __ldg(&y_q[y_idx * 2 + 1]);
-                sY1a[j][p] = __ldg(&y_q[(y_idx + 1) * 2 + 0]);
-                sY1b[j][p] = __ldg(&y_q[(y_idx + 1) * 2 + 1]);
-                sYd[j][p]  = __ldg(reinterpret_cast<const float2 *>(&y_d[y_idx]));
-            } else {
-                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-                sY0a[j][p] = z4; sY0b[j][p] = z4; sY1a[j][p] = z4; sY1b[j][p] = z4;
-                sYd[j][p]  = make_float2(0.0f, 0.0f);
-            }
-        }
-        __syncthreads();
-        const int sup_lane = lane_id >> 3;
-        const int k_grp    = lane_id & 7;
-        const int sup_idx  = (step << 2) + sup_lane;
-        const int g_sub0   = (step << 6) + (lane_id << 1);
-        #pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            const int row = row0 + r;
-            if (row < M && (X_PADDED ? (sup_idx < n_sup) : (g_sub0 < n_sub))) {
-                uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0;
-                float dw0 = 0.0f, dw1 = 0.0f;
-                if constexpr (X_PADDED) {
-                    const super_nvfp4_x4 * sup = reinterpret_cast<const super_nvfp4_x4 *>(W_ptr + int64_t(row) * nb01) + sup_idx;
-                    const uint4 q4 = __ldg(reinterpret_cast<const uint4 *>(sup->qs) + k_grp);
-                    u0 = q4.x; u1 = q4.y; u2 = q4.z; u3 = q4.w;
-                    const uint32_t d_pair = __ldg(&sup->d[k_grp >> 1]);
-                    const uint32_t d16 = (k_grp & 1) ? (d_pair >> 16) : d_pair;
-                    dw0 = no_fp4_ue4m3_to_float(d16 & 0xFFu);
-                    dw1 = no_fp4_ue4m3_to_float((d16 >> 8) & 0xFFu);
-                } else {
-                    const block_nvfp4 * blk = reinterpret_cast<const block_nvfp4 *>(W_ptr + int64_t(row) * nb01) + (g_sub0 >> 2);
-                    const int sub_in_blk = g_sub0 & 2;
-                    dw0 = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk + 0]));
-                    dw1 = no_fp4_ue4m3_to_float(__ldg(&blk->d[sub_in_blk + 1]));
-                    u0  = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + (sub_in_blk + 0) * 8 + 0));
-                    u1  = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + (sub_in_blk + 0) * 8 + 4));
-                    u2  = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + (sub_in_blk + 1) * 8 + 0));
-                    u3  = __ldg(reinterpret_cast<const uint32_t *>(blk->qs + (sub_in_blk + 1) * 8 + 4));
-                }
-                half2 w_eo[8];
-                fp4_unpack16_eo(u0, u1, w_eo);
-                fp4_dot16_multi_sy<BN>(w_eo, sY0a, sY0b, sYd, false, dw0, lane_id, acc[r]);
-                fp4_unpack16_eo(u2, u3, w_eo);
-                fp4_dot16_multi_sy<BN>(w_eo, sY1a, sY1b, sYd, true,  dw1, lane_id, acc[r]);
-            }
-        }
-        __syncthreads();
-    }
-    const float ws = s_ptr ? __ldg(s_ptr) : 1.0f;
-    #pragma unroll
-    for (int r = 0; r < ROWS_PER_WARP; ++r) {
-        if constexpr (BN == 2) {
-            const float v = warp_reduce_sum2(acc[r][0], acc[r][1], lane_id);
-            if (lane_id < 2 && row0 + r < M && lane_id < N) D_ptr[int64_t(lane_id) * ldc + row0 + r] = v * ws;
-        } else {
-            #pragma unroll
-            for (int jb = 0; jb < BN; jb += 4) {
-                const float v = warp_reduce_sum4(acc[r][jb + 0], acc[r][jb + 1], acc[r][jb + 2], acc[r][jb + 3], lane_id);
-                const int j = jb + lane_id;
-                if (lane_id < 4 && row0 + r < M && j < N) D_ptr[int64_t(j) * ldc + row0 + r] = v * ws;
-            }
-        }
-    }
-#else
-    GGML_UNUSED_VARS(W_a, W_b, y_q, y_d, D_a, D_b, sa, sb, M_a, M_b, tiles_a, N, K, nb01_a, nb01_b, ldc_a, ldc_b);
-#endif
-}
-
 bool ggml_cuda_mul_mat_fp4_pair(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
         ggml_tensor * dst_a, ggml_tensor * dst_b,
         const ggml_tensor * scale_a, const ggml_tensor * scale_b) {
-    if (!nv_opt_fp4()) return false;
+    static const bool opt_fp4_pair = []() {
+        const char * v = std::getenv("NV_OPT_FP4_PAIR");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (!nv_opt_fp4() || !opt_fp4_pair) return false;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!nv_is_130(cc)) return false;
 
@@ -4428,7 +4400,7 @@ bool ggml_cuda_mul_mat_fp4_pair(
         return false;
     }
     if (src0_a->ne[0] != src0_b->ne[0] || src0_a->ne[0] != src1->ne[0] ||
-            src0_a->ne[0] % 64 != 0 || src1->ne[1] > 8 ||
+            src0_a->ne[0] % 64 != 0 || src1->ne[1] != 1 ||
             src0_a->ne[2] != 1 || src0_a->ne[3] != 1 || src0_b->ne[2] != 1 || src0_b->ne[3] != 1 ||
             src1->ne[2] != 1 || src1->ne[3] != 1 ||
             !ggml_is_contiguous(src0_a) || !ggml_is_contiguous(src0_b) || !ggml_is_contiguous(src1) ||
@@ -4458,7 +4430,11 @@ bool ggml_cuda_mul_mat_fp4_pair(
     const bool use_fused_pack = ctx.curr_stream_no == 0 &&
                                 ctx.fp4_yq_scratch != nullptr &&
                                 !ctx.fp4_packed_col_scaled &&
-                                ctx.fp4_packed_node == src1 && ctx.fp4_packed_data == src1->data &&
+                                ctx.fp4_packed_node != nullptr &&
+                                (ctx.fp4_packed_node == src1 || src1->view_src == ctx.fp4_packed_node) &&
+                                ctx.fp4_packed_data == src1->data &&
+                                ctx.fp4_packed_node->ne[0] == src1->ne[0] &&
+                                ggml_nelements(ctx.fp4_packed_node) == ggml_nelements(src1) &&
                                 (size_t) total_sub <= ggml_backend_cuda_context::FP4_SCRATCH_MAX_SUB;
     if (use_fused_pack) {
         y_q_ptr = ctx.fp4_yq_scratch;
@@ -4475,42 +4451,30 @@ bool ggml_cuda_mul_mat_fp4_pair(
     const float * sa_ptr = scale_a ? (const float *) scale_a->data : nullptr;
     const float * sb_ptr = scale_b ? (const float *) scale_b->data : nullptr;
     const int M_a = (int) src0_a->ne[1], M_b = (int) src0_b->ne[1];
-    const int N   = (int) src1->ne[1],   K   = (int) src0_a->ne[0];
+    const int K   = (int) src0_a->ne[0];
+    const bool allow_fp16_acc = !ggml_cuda_info().devices[ctx.device].prefer_fp32_acc &&
+                                ggml_prec_get_acc(dst_a) != GGML_PREC_F32 &&
+                                ggml_prec_get_acc(dst_b) != GGML_PREC_F32;
 
-    if (N == 1) {
-        const int tiles_a = (M_a + 15) / 16;
-        const int tiles_b = (M_b + 15) / 16;
-        if (pad_a) fp4_gemv_pair_hfma2_sm60<true><<<tiles_a + tiles_b, 128, 0, stream>>>(
-            (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
-            (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
-            M_a, M_b, tiles_a, K, (int) src0_a->nb[1], (int) src0_b->nb[1]);
-        else       fp4_gemv_pair_hfma2_sm60<false><<<tiles_a + tiles_b, 128, 0, stream>>>(
-            (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
-            (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
-            M_a, M_b, tiles_a, K, (int) src0_a->nb[1], (int) src0_b->nb[1]);
-        return true;
-    }
-
-    const int rows_per_cta = (N > 4) ? 8 : 16;
-    const int tiles_a = (M_a + rows_per_cta - 1) / rows_per_cta;
-    const int tiles_b = (M_b + rows_per_cta - 1) / rows_per_cta;
-    auto launch_pair = [&](auto bn_tag, auto pad_tag) {
-        constexpr int  BN_S = decltype(bn_tag)::value;
-        constexpr bool PAD  = decltype(pad_tag)::value;
-        fp4_gemm_pair_smem_y_sm60<BN_S, PAD><<<tiles_a + tiles_b, 128, 0, stream>>>(
-            (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
-            (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
-            M_a, M_b, tiles_a, N, K, (int) src0_a->nb[1], (int) src0_b->nb[1],
-            (int) (dst_a->nb[1] / sizeof(float)), (int) (dst_b->nb[1] / sizeof(float)));
-    };
+    const int tiles_a = (M_a + 15) / 16;
+    const int tiles_b = (M_b + 15) / 16;
     if (pad_a) {
-        if (N <= 2)      launch_pair(std::integral_constant<int, 2>{}, std::true_type{});
-        else if (N <= 4) launch_pair(std::integral_constant<int, 4>{}, std::true_type{});
-        else             launch_pair(std::integral_constant<int, 8>{}, std::true_type{});
+        if (allow_fp16_acc) {
+            fp4_gemv_pair_hfma2_sm60<true, true><<<tiles_a + tiles_b, 128, 0, stream>>>(
+                (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
+                (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
+                M_a, M_b, tiles_a, K, (int) src0_a->nb[1], (int) src0_b->nb[1]);
+        } else {
+            fp4_gemv_pair_hfma2_sm60<true, false><<<tiles_a + tiles_b, 128, 0, stream>>>(
+                (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
+                (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
+                M_a, M_b, tiles_a, K, (int) src0_a->nb[1], (int) src0_b->nb[1]);
+        }
     } else {
-        if (N <= 2)      launch_pair(std::integral_constant<int, 2>{}, std::false_type{});
-        else if (N <= 4) launch_pair(std::integral_constant<int, 4>{}, std::false_type{});
-        else             launch_pair(std::integral_constant<int, 8>{}, std::false_type{});
+        fp4_gemv_pair_hfma2_sm60<false, false><<<tiles_a + tiles_b, 128, 0, stream>>>(
+            (const uint8_t *) wa_ptr, (const uint8_t *) wb_ptr, y_q_ptr, y_d_ptr,
+            (float *) dst_a->data, (float *) dst_b->data, sa_ptr, sb_ptr,
+            M_a, M_b, tiles_a, K, (int) src0_a->nb[1], (int) src0_b->nb[1]);
     }
     return true;
 }
