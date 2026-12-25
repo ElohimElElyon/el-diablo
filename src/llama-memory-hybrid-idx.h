@@ -134,6 +134,27 @@ private:
     std::vector<ggml_backend_buffer_ptr> kpool_raw_bufs;
     std::unordered_map<int32_t, ggml_tensor *> kpool_pooled_k;
     std::unordered_map<int32_t, ggml_tensor *> kpool_raw_k;
+    ggml_tensor * kpool_dev_cells = nullptr;
+    ggml_tensor * kpool_dev_idxs  = nullptr;
+
+    // Incremental device sync state for kpool_dev_cells / kpool_dev_idxs.
+    uint32_t     kpool_dev_synced   = 0;
+    uint32_t     kpool_dev_pad_lo   = 0;
+    uint32_t     kpool_dev_pad_hi   = 0;
+    llama_seq_id kpool_dev_seq      = -1;
+    uint32_t     kpool_dev_strm     = UINT32_MAX;
+    int32_t      kpool_dev_sentinel = -1;
+    int32_t      kpool_dev_dummy    = -1;
+
+    void kpool_dev_invalidate() {
+        kpool_dev_synced   = 0;
+        kpool_dev_pad_lo   = 0;
+        kpool_dev_pad_hi   = 0;
+        kpool_dev_seq      = -1;
+        kpool_dev_strm     = UINT32_MAX;
+        kpool_dev_sentinel = -1;
+        kpool_dev_dummy    = -1;
+    }
 
     void kpool_slots_reset();
     void kpool_slots_prune();
@@ -216,6 +237,13 @@ public:
 
     // Whether pools use compact VRAM pooled slots + CUDA_Host raw keys.
     bool is_compact_kpool() const { return mem != nullptr && mem->is_compact_kpool(); }
+    bool has_kpool_dev_cache() const {
+        return mem != nullptr && mem->kpool_dev_cells != nullptr && mem->kpool_dev_idxs != nullptr &&
+               mem->kpool_dev_cells->buffer != nullptr && mem->kpool_dev_idxs->buffer != nullptr;
+    }
+    uint32_t      get_kpool_dev_cap()   const { return mem ? mem->n_pool_cap      : 0; }
+    ggml_tensor * get_kpool_dev_cells() const { return mem ? mem->kpool_dev_cells : nullptr; }
+    ggml_tensor * get_kpool_dev_idxs()  const { return mem ? mem->kpool_dev_idxs  : nullptr; }
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
