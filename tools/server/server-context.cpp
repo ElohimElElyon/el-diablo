@@ -4709,15 +4709,54 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Skip draft-MTP prefill (and target nextn hidden-state capture) until within the
+        // prompt tail so long-prompt prefill runs at full RAW speed without losing draft quality.
+        bool skip_mtp_prefill = false;
+        if (spec) {
+            static const int64_t opt_mtp_prefill_tail = []() -> int64_t {
+                const char * g = std::getenv("NV_OPT");
+                if (g != nullptr && std::strcmp(g, "0") == 0) {
+                    return -1;
+                }
+                const char * e = std::getenv("NV_OPT_MTP_PREFILL_TAIL");
+                if (e == nullptr) {
+                    return 4096;
+                }
+                return std::atoll(e);
+            }();
+            const bool is_mtp_only = ctx_dft != nullptr && (model_dft == nullptr || model_dft == model_tgt);
+            if (is_mtp_only && opt_mtp_prefill_tail >= 0 && !has_output && !batch.view.tokens.empty()) {
+                skip_mtp_prefill = true;
+                for (const auto & tok : batch.view.tokens) {
+                    if (tok.seq_id < 0 || tok.seq_id >= (llama_seq_id) slots.size()) {
+                        skip_mtp_prefill = false;
+                        break;
+                    }
+                    const auto & sl = slots[tok.seq_id];
+                    if (sl.state != SLOT_STATE_PROCESSING_PROMPT || !sl.task ||
+                            (int64_t) sl.task->n_tokens() - (int64_t) sl.prompt.n_tokens() <= opt_mtp_prefill_tail) {
+                        skip_mtp_prefill = false;
+                        break;
+                    }
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        if (skip_mtp_prefill) {
+            llama_set_embeddings_nextn_skip(ctx_tgt, true);
+        }
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (skip_mtp_prefill) {
+            llama_set_embeddings_nextn_skip(ctx_tgt, false);
+        }
 
         if (ret != 0) {
             {
@@ -4776,11 +4815,13 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool all_dft_deferred = !batch.view.tokens.empty();
-            for (const auto & tok : batch.view.tokens) {
-                if (tok.seq_id < 0 || tok.seq_id >= (llama_seq_id) slots.size() || !slots[tok.seq_id].spec_dft_deferred) {
-                    all_dft_deferred = false;
-                    break;
+            bool all_dft_deferred = skip_mtp_prefill || !batch.view.tokens.empty();
+            if (!skip_mtp_prefill) {
+                for (const auto & tok : batch.view.tokens) {
+                    if (tok.seq_id < 0 || tok.seq_id >= (llama_seq_id) slots.size() || !slots[tok.seq_id].spec_dft_deferred) {
+                        all_dft_deferred = false;
+                        break;
+                    }
                 }
             }
             if (!all_dft_deferred) {

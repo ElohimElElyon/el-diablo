@@ -207,6 +207,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.embeddings_nextn_skip   = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -1629,6 +1630,10 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     }
 }
 
+void llama_context::set_embeddings_nextn_skip(bool value) {
+    cparams.embeddings_nextn_skip = value;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -2297,7 +2302,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     auto * t_logits  = res->get_logits();
     auto * t_embd    = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
-    auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+    auto * t_h_nextn = (cparams.embeddings_nextn && !cparams.embeddings_nextn_skip) ? res->get_h_nextn() : nullptr;
 
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
@@ -2686,7 +2691,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             state_src->synchronize();
         }
     }
-    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    const bool write_h_nextn = cparams.embeddings_nextn_dev && !cparams.embeddings_nextn_skip && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
@@ -2752,7 +2757,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
-        auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+        auto * t_h_nextn = (cparams.embeddings_nextn && !cparams.embeddings_nextn_skip) ? res->get_h_nextn()  : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
@@ -3479,7 +3484,7 @@ llm_graph_params llama_context::graph_params(
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
-        /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+        /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && !cparams.embeddings_nextn_skip) ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
@@ -5219,6 +5224,10 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_embeddings_nextn_skip(llama_context * ctx, bool value) {
+    ctx->set_embeddings_nextn_skip(value);
 }
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
