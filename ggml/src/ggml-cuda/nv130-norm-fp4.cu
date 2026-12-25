@@ -4895,8 +4895,8 @@ static __device__ __forceinline__ float hc_sigmoid_ftz_sm60(float x) {
 // BN==1: 4 warps/CTA (128 threads, 3 rows/CTA, 8 lanes/super4 = 4 super4/warp -> 4 iters at K=8192).
 // BN>=2: 1 warp/CTA (32 threads, 4 super4/warp, zero SMEM, zero __syncthreads()).
 // Two lanes cover each 32-element block, so yds.y (-32*sum_32) is doubled.
-template <int BN>
-__launch_bounds__((BN == 1) ? 128 : 32, 8)
+template <int BN, int NW = 1>
+__launch_bounds__(NW * 32, (NW >= 8) ? 4 : 8)
 static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
         const super_q8_0_x4 * __restrict__ W,
         const hc_y_h2_blk   * __restrict__ Y_h2,
@@ -4911,11 +4911,12 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
         const float bias) {
 #if NV130
     if constexpr (BN == 1) {
-        const int row0 = blockIdx.x * 3;
+        constexpr int NR_N1 = 3;
+        const int row0 = blockIdx.x * NR_N1;
         if (row0 >= M) {
             return;
         }
-        float acc[3] = { 0.0f, 0.0f, 0.0f };
+        float acc[NR_N1] = { 0.0f, 0.0f, 0.0f };
 
         const int warp       = threadIdx.x >> 5;
         const int lane       = threadIdx.x & 31;
@@ -4924,16 +4925,16 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
         const int blk        = idx >> 1;
         const int hb         = idx & 1;
 
-        for (int s = warp * 4 + sup_in_w; s < n_sup; s += 16) {
+        for (int s = warp * 4 + sup_in_w; s < n_sup; s += NW * 4) {
             const hc_y_h2_blk * yb = Y_h2 + (s << 2) + blk;
             const uint4  y0  = __ldg(reinterpret_cast<const uint4 *>(yb->yh) + hb * 2 + 0);
             const uint4  y1  = __ldg(reinterpret_cast<const uint4 *>(yb->yh) + hb * 2 + 1);
             const float2 yds = __ldg(&yb->yds);
 
-            uint2 q0[3], q1[3];
-            float dw[3];
+            uint2 q0[NR_N1], q1[NR_N1];
+            float dw[NR_N1];
             #pragma unroll
-            for (int r = 0; r < 3; ++r) {
+            for (int r = 0; r < NR_N1; ++r) {
                 const int rr = (row0 + r < M) ? (row0 + r) : (M - 1);
                 const super_q8_0_x4 * sp = W + int64_t(rr) * stride_sup + s;
                 q0[r] = __ldg(reinterpret_cast<const uint2 *>(sp->qs) + idx * 2 + 0);
@@ -4944,7 +4945,7 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
             const half2 * h0 = reinterpret_cast<const half2 *>(&y0);
             const half2 * h1 = reinterpret_cast<const half2 *>(&y1);
             #pragma unroll
-            for (int r = 0; r < 3; ++r) {
+            for (int r = 0; r < NR_N1; ++r) {
                 half2 we, wo;
                 no_int8x4_to_half2x2_sub_raw(q0[r].x, we, wo);
                 half2 ha = __hfma2(wo, h0[1], __hmul2(we, h0[0]));
@@ -4962,7 +4963,7 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
             }
         }
 
-        __shared__ float s_w[3][4];
+        __shared__ float s_w[NR_N1][NW];
         auto wred = [](float v) {
             v += __shfl_xor_sync(0xffffffffu, v, 16);
             v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -4972,17 +4973,21 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
             return v;
         };
         #pragma unroll
-        for (int r = 0; r < 3; ++r) {
+        for (int r = 0; r < NR_N1; ++r) {
             const float v = wred(acc[r]);
             if (lane == 0) {
                 s_w[r][warp] = v;
             }
         }
         __syncthreads();
-        if (threadIdx.x < 3) {
+        if (threadIdx.x < NR_N1) {
             const int r = row0 + threadIdx.x;
             if (r < M) {
-                const float sum = s_w[threadIdx.x][0] + s_w[threadIdx.x][1] + s_w[threadIdx.x][2] + s_w[threadIdx.x][3];
+                float sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    sum += s_w[threadIdx.x][w];
+                }
                 const float sv  = sum * scale + bias;
                 scale_dst[r] = sv;
                 if (r < n_lo) {
@@ -5004,13 +5009,14 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
         acc[t] = 0.0f;
     }
     {
+        const int warp        = threadIdx.x >> 5;
         const int lane        = threadIdx.x & 31;
         const int sup_in_warp = lane >> 3;
         const int idx_in_sup  = lane & 7;
         const int blk_in_sup  = idx_in_sup >> 1;
         const int half_in_blk = idx_in_sup & 1;
 
-        for (int s = sup_in_warp; s < n_sup; s += 4) {
+        for (int s = warp * 4 + sup_in_warp; s < n_sup; s += NW * 4) {
             const super_q8_0_x4 * sp = row_W + s;
             const uint2 q0 = __ldg(reinterpret_cast<const uint2 *>(sp->qs) + idx_in_sup * 2 + 0);
             const uint2 q1 = __ldg(reinterpret_cast<const uint2 *>(sp->qs) + idx_in_sup * 2 + 1);
@@ -5045,16 +5051,46 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
             }
         }
 
-        #pragma unroll
-        for (int t = 0; t < BN; ++t) {
-            float v = acc[t];
-            v += __shfl_xor_sync(0xffffffffu, v, 16);
-            v += __shfl_xor_sync(0xffffffffu, v, 8);
-            v += __shfl_xor_sync(0xffffffffu, v, 4);
-            v += __shfl_xor_sync(0xffffffffu, v, 2);
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
-            if (lane == 0) {
-                const float sv = v * scale + bias;
+        if constexpr (NW == 1) {
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                float v = acc[t];
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (lane == 0) {
+                    const float sv = v * scale + bias;
+                    scale_dst[int64_t(t) * M + row] = sv;
+                    if (row < n_lo) {
+                        silu_dst[int64_t(t) * n_lo + row] = sv * hc_sigmoid_ftz_sm60(sv);
+                    }
+                }
+            }
+        } else {
+            __shared__ float s_w[BN][NW];
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                float v = acc[t];
+                v += __shfl_xor_sync(0xffffffffu, v, 16);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                if (lane == 0) {
+                    s_w[t][warp] = v;
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x < BN) {
+                const int t = threadIdx.x;
+                float sum = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    sum += s_w[t][w];
+                }
+                const float sv = sum * scale + bias;
                 scale_dst[int64_t(t) * M + row] = sv;
                 if (row < n_lo) {
                     silu_dst[int64_t(t) * n_lo + row] = sv * hc_sigmoid_ftz_sm60(sv);
@@ -5878,21 +5914,25 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
     }
 
     if (y_h2 != nullptr) {
-        auto launch_p = [&](auto bn_tag) {
+        if (nt == 1) {
+            const unsigned int grid_p = (unsigned int) ((M + 2) / 3);
+            q8_0_hc_down_scale_silu_packed_sm60<1, 8><<<grid_p, 256, 0, ctx.stream()>>>(
+                reinterpret_cast<const super_q8_0_x4 *>(w_ptr), y_h2,
+                (float *) scale_node->data, (float *) silu_node->data,
+                (int) M, n_lo, n_sup, n_sup, (int) (K >> 5), scale, bias);
+            return silu_idx - i;
+        }
+        auto launch_p = [&](auto bn_tag, auto nw_tag) {
             constexpr int BN = decltype(bn_tag)::value;
-            constexpr int NTHREADS_DOWN = (BN == 1) ? 128 : 32;
-            const unsigned int grid_p = (BN == 1) ? (unsigned int) ((M + 2) / 3) : (unsigned int) M;
-            q8_0_hc_down_scale_silu_packed_sm60<BN><<<grid_p, NTHREADS_DOWN, 0, ctx.stream()>>>(
-                reinterpret_cast<const super_q8_0_x4 *>(w_ptr),
-                y_h2,
-                (float *) scale_node->data,
-                (float *) silu_node->data,
+            constexpr int NW = decltype(nw_tag)::value;
+            q8_0_hc_down_scale_silu_packed_sm60<BN, NW><<<(unsigned int) M, NW * 32, 0, ctx.stream()>>>(
+                reinterpret_cast<const super_q8_0_x4 *>(w_ptr), y_h2,
+                (float *) scale_node->data, (float *) silu_node->data,
                 (int) M, n_lo, n_sup, n_sup, (int) (K >> 5), scale, bias);
         };
-        if      (nt == 1) launch_p(std::integral_constant<int, 1>{});
-        else if (nt == 2) launch_p(std::integral_constant<int, 2>{});
-        else if (nt == 3) launch_p(std::integral_constant<int, 3>{});
-        else              launch_p(std::integral_constant<int, 4>{});
+        if      (nt == 2) launch_p(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
+        else if (nt == 3) launch_p(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
+        else              launch_p(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
         return silu_idx - i;
     }
 
