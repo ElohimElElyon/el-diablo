@@ -29,6 +29,9 @@ static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
     if ((M & 63) != 0 || (K & 63) != 0 || N < 32) {
         return CUBLAS_GEMM_DEFAULT;
     }
+    if (K <= 256 && M >= 2048 && N >= 512) {
+        return CUBLAS_GEMM_ALGO2;
+    }
     if (N < 256) {
         return (M >= 16384 && N < 128) ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_ALGO5;
     }
@@ -36,9 +39,10 @@ static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
         return (M >= 4096) ? CUBLAS_GEMM_ALGO6 : CUBLAS_GEMM_ALGO5;
     }
     if (N > 1024) {
-        if (M < 2048) return CUBLAS_GEMM_ALGO5;
+        if (M < 1024) return CUBLAS_GEMM_ALGO5;
+        if (M < 2048) return CUBLAS_GEMM_DEFAULT;
+        if (M <= 2048) return CUBLAS_GEMM_ALGO5;
         if (M >= 16384) return CUBLAS_GEMM_ALGO6;
-        if (M <= 4608) return CUBLAS_GEMM_ALGO6;
         return CUBLAS_GEMM_ALGO3;
     }
     if (N > 512) {
@@ -54,7 +58,7 @@ static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
     if (M > 5632 && M <= 6656) {
         return CUBLAS_GEMM_ALGO3;
     }
-    if (M >= 2048) {
+    if (M > 2048) {
         return CUBLAS_GEMM_ALGO6;
     }
     return CUBLAS_GEMM_ALGO5;
