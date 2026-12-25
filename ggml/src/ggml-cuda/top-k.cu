@@ -1419,7 +1419,11 @@ static void top_k_radix_cuda(
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (nv_opt_topk_1cta() && nv_is_130(cc) && nrows > 0 && k > 0 && k <= ncols) {
-        if (ncols <= 17 * 1024 && nrows <= 56) {
+        static const int reg12_max = []() {
+            const char * e = std::getenv("NV_OPT_TOPK_REG12_MAX");
+            return e ? std::atoi(e) : (9 * 1024);
+        }();
+        if (ncols <= reg12_max && nrows <= 56) {
             if (ncols <= 5 * 1024) {
                 top_k_radix_1row_reg12_sm60<5><<<(int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
             } else if (ncols <= 9 * 1024) {
@@ -1429,7 +1433,7 @@ static void top_k_radix_cuda(
             }
             return;
         }
-        if (ncols > 17 * 1024) {
+        if (ncols > reg12_max) {
             // Use 1-CTA 12-bit candidate kernel when SMs are saturated (nrows >= 32 for <=64k, >= 56 for larger),
             // otherwise spread each row across SMs with 3-kernel multi-CTA 12-bit candidate path (<= 256k+!).
             if (nrows >= 56 || (nrows >= 32 && ncols <= 65536)) {
