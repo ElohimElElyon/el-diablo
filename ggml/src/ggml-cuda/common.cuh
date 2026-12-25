@@ -1582,6 +1582,7 @@ struct ggml_backend_cuda_context {
     int          fp4_x_f16_nc         = 0;
     int          fp4_x_f16_k          = 0;
     int          fp4_x_f16_lds        = 0;
+    uint64_t     fp4_x_f16_tick       = 0;
 
     // 2-slot LRU cache for NV130 packed-Y activations (y16 for Q4_K/Q5_K/Q6_K/IQ4_XS, q8_0_h2 for Q8_0 small-N).
     static constexpr int    Y_PACK_CACHE_SLOTS      = 2;
@@ -1717,6 +1718,43 @@ struct ggml_backend_cuda_context {
         yh_out          = base;
         yds_out         = reinterpret_cast<float2 *>(base + yh_off);
         return true;
+    }
+
+    half * fp4_x_f16_cache_reserve(const void * src_data, size_t src_nbytes, int nc, int k, int lds) {
+        if (curr_stream_no != 0 || src_data == nullptr || nc <= 0 || k <= 0 || lds < k) {
+            return nullptr;
+        }
+        const size_t need = (size_t) nc * (size_t) lds * sizeof(half);
+        if (need == 0 || need > FP4_X_F16_CACHE_MAX_BYTES) {
+            return nullptr;
+        }
+        if (need > fp4_x_f16_cap_bytes) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream(), &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+                return nullptr;
+            }
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need + (384ULL << 20)) {
+                return nullptr;
+            }
+            if (fp4_x_f16_buf != nullptr) {
+                CUDA_CHECK(cudaFree(fp4_x_f16_buf));
+                fp4_x_f16_buf = nullptr;
+                fp4_x_f16_cap_bytes = 0;
+            }
+            if (cudaMalloc(&fp4_x_f16_buf, need) != cudaSuccess) {
+                fp4_x_f16_buf = nullptr;
+                return nullptr;
+            }
+            fp4_x_f16_cap_bytes = need;
+        }
+        fp4_x_f16_src_data   = src_data;
+        fp4_x_f16_src_nbytes = src_nbytes;
+        fp4_x_f16_nc         = nc;
+        fp4_x_f16_k          = k;
+        fp4_x_f16_lds        = lds;
+        ++fp4_x_f16_tick;
+        return fp4_x_f16_buf;
     }
 
     void fp4_x_f16_cache_invalidate_tensor(const ggml_tensor * t) {

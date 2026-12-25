@@ -2376,25 +2376,17 @@ static void ggml_cuda_mul_mat_cublas_impl(
                 ctx.fp4_x_f16_src_data == src1->data &&
                 ctx.fp4_x_f16_nc == (int) ne11 && ctx.fp4_x_f16_k == (int) ne10 && ctx.fp4_x_f16_lds == (int) s11) {
                 src1_ptr = (const cuda_t *) ctx.fp4_x_f16_buf;
-            } else {
-                if (x_f16_bytes > ctx.fp4_x_f16_cap_bytes) {
-                    if (ctx.fp4_x_f16_buf != nullptr) {
-                        CUDA_CHECK(cudaFree(ctx.fp4_x_f16_buf));
-                        ctx.fp4_x_f16_buf = nullptr;
-                        ctx.fp4_x_f16_cap_bytes = 0;
-                    }
-                    CUDA_CHECK(cudaMalloc(&ctx.fp4_x_f16_buf, x_f16_bytes));
-                    ctx.fp4_x_f16_cap_bytes = x_f16_bytes;
-                }
+            } else if (half * cbuf = ctx.fp4_x_f16_cache_reserve(src1->data, ggml_nbytes(src1), (int) ne11, (int) ne10, (int) s11)) {
                 const auto convert_func = traits::convert(src1->type);
                 GGML_ASSERT(convert_func != nullptr);
-                convert_func(src1->data, (cuda_t *) ctx.fp4_x_f16_buf, src1_ne, main_stream);
-                ctx.fp4_x_f16_src_data   = src1->data;
-                ctx.fp4_x_f16_src_nbytes = ggml_nbytes(src1);
-                ctx.fp4_x_f16_nc         = (int) ne11;
-                ctx.fp4_x_f16_k          = (int) ne10;
-                ctx.fp4_x_f16_lds        = (int) s11;
-                src1_ptr = (const cuda_t *) ctx.fp4_x_f16_buf;
+                convert_func(src1->data, (cuda_t *) cbuf, src1_ne, main_stream);
+                src1_ptr = (const cuda_t *) cbuf;
+            } else {
+                src1_alloc.alloc(src1_ne);
+                const auto convert_func = traits::convert(src1->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src1->data, src1_alloc.get(), src1_ne, main_stream);
+                src1_ptr = src1_alloc.get();
             }
         } else {
             src1_alloc.alloc(src1_ne);
@@ -4186,11 +4178,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 };
                 const uint64_t q8c_tick_before    = cuda_ctx->q8_1_cache_tick;
                 const uint64_t ypack_tick_before  = cuda_ctx->y_pack_cache_tick;
+                const uint64_t xf16_tick_before   = cuda_ctx->fp4_x_f16_tick;
                 const ggml_tensor * fp4_node_before = cuda_ctx->fp4_packed_node;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
                     const ggml_op last_op = cgraph->nodes[i + nodes_to_skip]->op;
+                    const bool wrote_xf16 = (cuda_ctx->fp4_x_f16_tick != xf16_tick_before && cuda_ctx->fp4_x_f16_src_data != nullptr);
+                    const void * saved_xf16_src = wrote_xf16 ? cuda_ctx->fp4_x_f16_src_data : nullptr;
                     const bool keep_last_q8c = cuda_ctx->q8_1_cache_tick != q8c_tick_before &&
                         (((node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY || node->op == GGML_OP_ADD ||
                            node->op == GGML_OP_SCALE || node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_CONT) &&
@@ -4228,6 +4223,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 invalidate_fp4_packed(cgraph->nodes[k]);
                             }
                         }
+                    }
+                    if (wrote_xf16) {
+                        cuda_ctx->fp4_x_f16_src_data = saved_xf16_src;
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;

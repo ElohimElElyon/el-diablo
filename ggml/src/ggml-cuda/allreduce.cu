@@ -652,28 +652,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    // Copy-engine path: pinned host staging + device scratch, sized for the
-    // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
-    // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
-    // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
-    for (size_t i = 0; i < n_devices; ++i) {
-        ggml_cuda_set_device(p->devices[i]);
-        if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
-            GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
-                           __func__, p->copy_bytes);
-            ggml_cuda_ar_pipeline_free(p);
-            return nullptr;
-        }
-        if (cudaMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != cudaSuccess) {
-            GGML_LOG_ERROR("%s: cudaMalloc for copy scratch failed (%zu bytes) on device %d\n",
-                           __func__, p->copy_bytes, p->devices[i]);
-            ggml_cuda_ar_pipeline_free(p);
-            return nullptr;
-        }
-    }
-
+    // Copy-engine / P2P scratch (`dev_tmp` and optional `host_large`) are
+    // allocated lazily on first actual AR call so weight-only meta backends
+    // consume 0 MiB of VRAM and tight-VRAM contexts scale `copy_bytes` down.
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
-                  "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
+                  "%zu KB chunked kernel staging (lazy <= %zu MB scratch)\n",
                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20);
 
     return p;
@@ -895,6 +878,60 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+static bool ggml_cuda_ar_ensure_scratch(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        bool                    need_host_large) {
+    if (p->dev_tmp[0] != nullptr && (!need_host_large || p->host_large[0].host != nullptr)) {
+        return true;
+    }
+    for (int i = 0; i < p->n_devices; ++i) {
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cuda_ctx->stream(), &st) != cudaSuccess || st != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+    }
+    if (p->dev_tmp[0] == nullptr) {
+        size_t min_free = SIZE_MAX;
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < min_free) {
+                min_free = free_b;
+            }
+        }
+        if (min_free < (256ULL << 20)) {
+            p->copy_bytes = 4 * 1024 * 1024;
+        } else if (min_free < (512ULL << 20)) {
+            p->copy_bytes = 16 * 1024 * 1024;
+        }
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->dev_tmp[i]), p->copy_bytes) != cudaSuccess) {
+                for (int j = 0; j < i; ++j) {
+                    ggml_cuda_set_device(p->devices[j]);
+                    CUDA_CHECK(cudaFree(p->dev_tmp[j]));
+                    p->dev_tmp[j] = nullptr;
+                }
+                return false;
+            }
+        }
+    }
+    if (need_host_large && p->host_large[0].host == nullptr) {
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
+                for (int j = 0; j < i; ++j) {
+                    p->host_large[j].free();
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -931,7 +968,8 @@ bool ggml_cuda_ar_allreduce(
     //   - Large AR (>= 256 KB FP16 wire, e.g. pp512/pp2048): 4-chunk 2-stream LocF16 + cudaMemcpyPeerAsync
     //     DMA engine (-27..30% latency vs P2P STG), or optional Q8_0 wire via NV_OPT_AR_Q8=1 (-53% latency).
     if (input_type == GGML_TYPE_F32 && use_bf16 && p->use_fp16_wire && p->p2p_ok &&
-            p->ar_mode == 1 && p->copy_bytes >= 4 * sizeof(half)) {
+            p->ar_mode == 1 && ggml_cuda_ar_ensure_scratch(p, backends, false) &&
+            p->copy_bytes >= 4 * sizeof(half)) {
         static const bool opt_ar_dma = []() {
             const char * e = getenv("NV_OPT_AR_DMA");
             return e == nullptr || e[0] != '0';
@@ -1109,9 +1147,10 @@ bool ggml_cuda_ar_allreduce(
     // Decide between copy-engine and chunked kernel paths based on the working
     // type's actual byte count.  No upper bound: copy_outer slices reductions
     // larger than copy_bytes into copy_bytes-sized pieces.
-    const bool use_copy_engine =
+    bool use_copy_engine =
         p->copy_threshold > 0 &&
-        nbytes >= p->copy_threshold;
+        nbytes >= p->copy_threshold &&
+        ggml_cuda_ar_ensure_scratch(p, backends, true);
 
     // BF16 inactive-shard zeroing: when use_bf16 is on, the combined kernel
     // (chunked kernel path) and the combined add kernel (copy_engine path)

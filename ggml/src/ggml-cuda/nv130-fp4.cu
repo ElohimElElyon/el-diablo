@@ -2843,22 +2843,11 @@ bool ggml_cuda_mul_mat_fp4(
                 ctx.fp4_x_f16_nc == N && ctx.fp4_x_f16_k == K && ctx.fp4_x_f16_lds == lds) {
                 x_cache_hit = true;
                 x_f16_ptr = ctx.fp4_x_f16_buf;
+            } else if (half * cbuf = ctx.fp4_x_f16_cache_reserve(src1->data, ggml_nbytes(src1), N, K, lds)) {
+                x_f16_ptr = cbuf;
             } else {
-                if (x_f16_bytes > ctx.fp4_x_f16_cap_bytes) {
-                    if (ctx.fp4_x_f16_buf != nullptr) {
-                        CUDA_CHECK(cudaFree(ctx.fp4_x_f16_buf));
-                        ctx.fp4_x_f16_buf = nullptr;
-                        ctx.fp4_x_f16_cap_bytes = 0;
-                    }
-                    CUDA_CHECK(cudaMalloc(&ctx.fp4_x_f16_buf, x_f16_bytes));
-                    ctx.fp4_x_f16_cap_bytes = x_f16_bytes;
-                }
-                x_f16_ptr = ctx.fp4_x_f16_buf;
-                ctx.fp4_x_f16_src_data   = src1->data;
-                ctx.fp4_x_f16_src_nbytes = ggml_nbytes(src1);
-                ctx.fp4_x_f16_nc         = N;
-                ctx.fp4_x_f16_k          = K;
-                ctx.fp4_x_f16_lds        = lds;
+                x_f16_pool.alloc((size_t) nc_max * K);
+                x_f16_ptr = x_f16_pool.ptr;
             }
         } else {
             x_f16_pool.alloc((size_t) nc_max * K);

@@ -3950,10 +3950,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + 3);
         }
 
-        // Pack C Phase 1C (NV130): MUL_MAT(w_down_inject Q8_0, xn) -> SCALE -> [VIEWs] -> SILU(lo), N=1..4.
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
+        // Pack C Phase 1C (NV130): MUL_MAT(w_down[_inject] Q8_0/F16, xn) -> SCALE -> [VIEWs] -> SILU(lo).
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                (cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16) &&
                 cgraph->nodes[i]->src[0]->ne[0] >= 4096 && cgraph->nodes[i]->src[0]->ne[1] <= 512 &&
-                cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4 &&
+                ((cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) ||
+                 (cgraph->nodes[i]->src[1]->ne[1] >= 16 && cgraph->nodes[i]->src[1]->ne[1] <= 65535)) &&
                 i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
                 cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
             const int max_walk = std::min(i + 5, cgraph->n_nodes);
@@ -3967,15 +3969,32 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], const_cast<ggml_tensor *>(cand));
                     }
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], const_cast<ggml_tensor *>(cand));
+                    if (cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16 && k + 2 < cgraph->n_nodes &&
+                            cgraph->nodes[k + 1]->op == GGML_OP_MUL_MAT &&
+                            cgraph->nodes[k + 1]->src[0]->type == GGML_TYPE_F16 &&
+                            cgraph->nodes[k + 1]->src[0]->ne[0] == cgraph->nodes[i]->src[0]->ne[0] &&
+                            cgraph->nodes[k + 1]->src[0]->ne[1] <= 8 &&
+                            cgraph->nodes[k + 1]->src[1] == cgraph->nodes[i]->src[1] &&
+                            cgraph->nodes[k + 2]->op == GGML_OP_SCALE &&
+                            cgraph->nodes[k + 2]->src[0] == cgraph->nodes[k + 1]) {
+                        ggml_tensor * inj_s = cgraph->nodes[k + 2];
+                        if (cgraph->nodes[i]->src[1]) {
+                            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], inj_s);
+                        }
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[i + 1], inj_s);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(cand), inj_s);
+                    }
                 }
                 break;
             }
         }
 
-        // Pack C Phase 1B: MUL_MAT(w_up, lo) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE (N=1..4).
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
-                cgraph->nodes[i]->src[0]->ne[0] == 256 &&
-                cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) {
+        // Pack C Phase 1B: MUL_MAT(w_up, lo) -> [RESHAPE/VIEW...] -> DSV4_HC_PRE.
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
+                ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[0]->ne[0] == 256) ||
+                 (cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16  && cgraph->nodes[i]->src[0]->ne[0] == 320)) &&
+                ((cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) ||
+                 (cgraph->nodes[i]->src[1]->ne[1] >= 16 && cgraph->nodes[i]->src[1]->ne[1] <= 65535))) {
             const int max_look = std::min(i + 5, cgraph->n_nodes - 1);
             for (int k = i + 1; k <= max_look; ++k) {
                 const ggml_op op = cgraph->nodes[k]->op;
