@@ -458,6 +458,161 @@ static __global__ void lightning_indexer_kernel_vec_f16_indexed(
     GGML_UNUSED(THREADS_PER_BLOCK);
 }
 
+// NV130 (sm_60) 16-lane half-warp HFMA2 indexed lightning indexer (F16 K, n_embd=128, n_head=4).
+// Each 16-lane half-warp loads 1 full 256B K row per LDG.128 (uint4 = 4 half2/lane), keeps K in half2
+// registers across batches, stages Q[4][128] in 1 KB SMEM while K loads are in flight, and uses a
+// 7-SHFL 4-head segmented butterfly reduction (5.7x fewer SHFLs/key/warp vs 32-lane FP32 path).
+template <int WARPS_PER_BLOCK, int K_PER_HW>
+static __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
+lightning_indexer_kernel_vec_f16_indexed_hfma2_sm60(
+        const char    * __restrict__ Q,
+        const char    * __restrict__ K_src,
+        const int32_t * __restrict__ idxs,
+        const char    * __restrict__ M,
+        float         * __restrict__ dst,
+        float w_val,
+        int n_batch, int64_t n_kv,
+        size_t nb1,
+        size_t nbq1, size_t nbq2,
+        size_t nbk1,
+        size_t nbm1,
+        bool is_range_mask) {
+#if NV130
+    constexpr int HWARPS_PER_BLOCK = WARPS_PER_BLOCK * 2;
+    constexpr int K_VECS_PER_BLOCK = HWARPS_PER_BLOCK * K_PER_HW;
+
+    const int i_warp = threadIdx.y;
+    const int i_lane = threadIdx.x;
+    const int tid    = i_warp * 32 + i_lane;
+    const int hw     = (i_warp << 1) | (i_lane >> 4);
+    const int hl     = i_lane & 15;
+
+    const int64_t start_kv_block = int64_t(blockIdx.x) * K_VECS_PER_BLOCK;
+    const int64_t start_kv_hw    = start_kv_block + hw * K_PER_HW;
+
+    int32_t r0_single = 0;
+    int32_t r1_single = (int32_t) n_kv;
+    const bool single_range = (n_batch == 1) && is_range_mask;
+    if (single_range) {
+        const int32_t * mr = reinterpret_cast<const int32_t *>(M);
+        r0_single = __ldg(mr);
+        r1_single = __ldg(mr + 1);
+        if (start_kv_block >= r1_single || start_kv_block + K_VECS_PER_BLOCK <= r0_single) {
+            if (tid < K_VECS_PER_BLOCK) {
+                const int64_t i_kv = start_kv_block + tid;
+                if (i_kv < n_kv) {
+                    dst[i_kv] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+
+    // Issue all K LDG.128 loads first so HBM2 latency overlaps Q->SMEM staging.
+    uint4 k_u4[K_PER_HW];
+    #pragma unroll
+    for (int k = 0; k < K_PER_HW; ++k) {
+        const int64_t i_kv = start_kv_hw + k;
+        if (i_kv < n_kv && (!single_range || (i_kv >= r0_single && i_kv < r1_single))) {
+            const int32_t row = __ldg(idxs + i_kv);
+            const uint4 * kp = reinterpret_cast<const uint4 *>(K_src + int64_t(row) * nbk1);
+            k_u4[k] = __ldg(kp + hl);
+        } else {
+            k_u4[k] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    __shared__ alignas(16) uint4 q_sh[4][16];
+    __shared__ float dst_shared[K_VECS_PER_BLOCK];
+
+    for (int i_batch = 0; i_batch < n_batch; ++i_batch) {
+        const char * q_base = Q + int64_t(i_batch) * nbq2;
+        if (tid < 128) {
+            const int i_head = tid >> 5;
+            const int i_u2   = tid & 31;
+            const float4 qf  = __ldg(reinterpret_cast<const float4 *>(q_base + int64_t(i_head) * nbq1) + i_u2);
+            const half2  h0  = __float22half2_rn(make_float2(qf.x, qf.y));
+            const half2  h1  = __float22half2_rn(make_float2(qf.z, qf.w));
+            uint2 u2;
+            u2.x = *reinterpret_cast<const uint32_t *>(&h0);
+            u2.y = *reinterpret_cast<const uint32_t *>(&h1);
+            reinterpret_cast<uint2 *>(q_sh[i_head])[i_u2] = u2;
+        }
+        __syncthreads();
+
+        const uint4 q0 = q_sh[0][hl];
+        const uint4 q1 = q_sh[1][hl];
+        const uint4 q2 = q_sh[2][hl];
+        const uint4 q3 = q_sh[3][hl];
+
+        const half2 qh00 = *reinterpret_cast<const half2 *>(&q0.x), qh01 = *reinterpret_cast<const half2 *>(&q0.y),
+                    qh02 = *reinterpret_cast<const half2 *>(&q0.z), qh03 = *reinterpret_cast<const half2 *>(&q0.w);
+        const half2 qh10 = *reinterpret_cast<const half2 *>(&q1.x), qh11 = *reinterpret_cast<const half2 *>(&q1.y),
+                    qh12 = *reinterpret_cast<const half2 *>(&q1.z), qh13 = *reinterpret_cast<const half2 *>(&q1.w);
+        const half2 qh20 = *reinterpret_cast<const half2 *>(&q2.x), qh21 = *reinterpret_cast<const half2 *>(&q2.y),
+                    qh22 = *reinterpret_cast<const half2 *>(&q2.z), qh23 = *reinterpret_cast<const half2 *>(&q2.w);
+        const half2 qh30 = *reinterpret_cast<const half2 *>(&q3.x), qh31 = *reinterpret_cast<const half2 *>(&q3.y),
+                    qh32 = *reinterpret_cast<const half2 *>(&q3.z), qh33 = *reinterpret_cast<const half2 *>(&q3.w);
+
+        const bool odd = (hl & 1) != 0;
+        const bool hi2 = (hl & 2) != 0;
+
+        #pragma unroll
+        for (int k = 0; k < K_PER_HW; ++k) {
+            const half2 k0 = *reinterpret_cast<const half2 *>(&k_u4[k].x);
+            const half2 k1 = *reinterpret_cast<const half2 *>(&k_u4[k].y);
+            const half2 k2 = *reinterpret_cast<const half2 *>(&k_u4[k].z);
+            const half2 k3 = *reinterpret_cast<const half2 *>(&k_u4[k].w);
+
+            half2 a0 = __hmul2(qh00, k0); a0 = __hfma2(qh01, k1, a0); a0 = __hfma2(qh02, k2, a0); a0 = __hfma2(qh03, k3, a0);
+            half2 a1 = __hmul2(qh10, k0); a1 = __hfma2(qh11, k1, a1); a1 = __hfma2(qh12, k2, a1); a1 = __hfma2(qh13, k3, a1);
+            half2 a2 = __hmul2(qh20, k0); a2 = __hfma2(qh21, k1, a2); a2 = __hfma2(qh22, k2, a2); a2 = __hfma2(qh23, k3, a2);
+            half2 a3 = __hmul2(qh30, k0); a3 = __hfma2(qh31, k1, a3); a3 = __hfma2(qh32, k2, a3); a3 = __hfma2(qh33, k3, a3);
+
+            const float2 f0 = __half22float2(a0); const float s0 = f0.x + f0.y;
+            const float2 f1 = __half22float2(a1); const float s1 = f1.x + f1.y;
+            const float2 f2 = __half22float2(a2); const float s2 = f2.x + f2.y;
+            const float2 f3 = __half22float2(a3); const float s3 = f3.x + f3.y;
+
+            const float p01 = (odd ? s1 : s0) + __shfl_xor_sync(0xffffffffu, odd ? s0 : s1, 1);
+            const float p23 = (odd ? s3 : s2) + __shfl_xor_sync(0xffffffffu, odd ? s2 : s3, 1);
+            float qsum = (hi2 ? p23 : p01) + __shfl_xor_sync(0xffffffffu, hi2 ? p01 : p23, 2);
+            qsum += __shfl_xor_sync(0xffffffffu, qsum, 4);
+            qsum += __shfl_xor_sync(0xffffffffu, qsum, 8);
+            qsum = fmaxf(qsum, 0.0f);
+            qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
+            qsum += __shfl_xor_sync(0xffffffffu, qsum, 2);
+
+            if (hl == 0) {
+                dst_shared[hw * K_PER_HW + k] = qsum * w_val;
+            }
+        }
+        __syncthreads();
+
+        if (tid < K_VECS_PER_BLOCK) {
+            const int64_t i_kv = start_kv_block + tid;
+            if (i_kv < n_kv) {
+                float * dst_base = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + int64_t(i_batch) * nb1);
+                if (is_range_mask) {
+                    const int32_t * mr = reinterpret_cast<const int32_t *>(M + int64_t(i_batch) * nbm1);
+                    const int32_t lo = single_range ? r0_single : __ldg(mr);
+                    const int32_t hi = single_range ? r1_single : __ldg(mr + 1);
+                    dst_base[i_kv] = (i_kv >= lo && i_kv < hi) ? dst_shared[tid] : -INFINITY;
+                } else {
+                    const half * m_base = reinterpret_cast<const half *>(M + int64_t(i_batch) * nbm1);
+                    dst_base[i_kv] = dst_shared[tid] + __half2float(__ldg(m_base + i_kv));
+                }
+            }
+        }
+        if (i_batch + 1 < n_batch) {
+            __syncthreads();
+        }
+    }
+#else
+    GGML_UNUSED_VARS(Q, K_src, idxs, M, dst, w_val, n_batch, n_kv, nb1, nbq1, nbq2, nbk1, nbm1, is_range_mask);
+#endif
+}
+
 // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
@@ -1305,6 +1460,22 @@ bool ggml_cuda_lightning_indexer_fused_f16(
     }
     if (dst->ne[0] != n_kv || dst->ne[1] != n_batch || dst->ne[2] != 1 || dst->ne[3] != 1) {
         return false;
+    }
+
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    static const bool opt_li_hfma2 = nv_opt_global() && nv_env_enabled("NV_OPT_LI_HFMA2");
+    if (!is_fp8 && opt_li_hfma2 && nv_is_130(cc) &&
+            (k_src->nb[1] % 16) == 0 && ((uintptr_t) k_src->data % 16) == 0) {
+        constexpr int WARPS_PER_BLOCK  = 4;
+        constexpr int K_PER_HW         = 4;
+        constexpr int K_VECS_PER_BLOCK = WARPS_PER_BLOCK * 2 * K_PER_HW;
+        const dim3 block(32, WARPS_PER_BLOCK);
+        const dim3 grid((unsigned int) ((n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK), 1, 1);
+        lightning_indexer_kernel_vec_f16_indexed_hfma2_sm60<WARPS_PER_BLOCK, K_PER_HW><<<grid, block, 0, ctx.stream()>>>(
+            (const char *) q->data, (const char *) k_src->data, (const int32_t *) idxs->data,
+            (const char *) mask->data, (float *) dst->data, w_val, (int) n_batch, n_kv,
+            dst->nb[1], q->nb[1], q->nb[2], k_src->nb[1], mask->nb[1], is_range_mask);
+        return true;
     }
 
     constexpr int WARPS_PER_BLOCK  = 8;
