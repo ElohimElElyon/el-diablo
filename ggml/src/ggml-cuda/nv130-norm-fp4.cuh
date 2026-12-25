@@ -45,7 +45,8 @@ int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
 // Writes add_dst = a + b (preserving skip connections), mul_dst, and packed activation scratch/cache.
 bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                                            const ggml_cgraph *         cgraph,
-                                           int                         i);
+                                           int                         i,
+                                           bool                        require_ar = false);
 
 // NV130 (sm_60): 1-CTA-per-row (4 warps along K) Q8_0 super4 x Q8_1 GEMV for small-M large-K
 // matrices (e.g. Qwen4 hc_down_inject M=260, K=8192) that underfill 56 SMs with 4-row CTAs.
@@ -93,7 +94,8 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
 // Returns nodes_to_skip (> 0) on hit, or 0 on fallback.
 int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
                                             const ggml_cgraph *         cgraph,
-                                            int                         i);
+                                            int                         i,
+                                            bool                        require_ar = false);
 
 // NV130 (sm_60): Fused hc_down_inject (Q8_0 super4 MUL_MAT, M<=512, K>=4096, N=1..4) + SCALE + VIEWs + SILU(lo).
 // Uses subnormal HFMA2 (zero software dp4a) and eliminates 81 standalone scale_silu launches/tok.

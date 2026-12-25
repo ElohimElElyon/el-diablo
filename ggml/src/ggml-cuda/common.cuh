@@ -1573,6 +1573,22 @@ struct ggml_backend_cuda_context {
     float * mmvf_splitk_ws = nullptr;
     int   * mmvf_splitk_retire = nullptr;
 
+    // Cross-subgraph deferred P2P AllReduce add state (small-P2P FP16 wire).
+    struct ggml_cuda_ar_pending {
+        float      * loc      = nullptr;
+        const half * peer     = nullptr;
+        int64_t      ne       = 0;
+        int          slot     = -1;
+        bool         consumed = false;
+    };
+    ggml_cuda_ar_pending ar_pending;
+
+    // NV130 multi-CTA add_rms_norm scratch (32 monotonic counters + 256 partial sumsq floats).
+    static constexpr int MCTA_CNT_SLOTS   = 32;
+    static constexpr int MCTA_PART_FLOATS = 256;
+    unsigned * mcta_cnt  = nullptr;
+    float    * mcta_part = nullptr;
+
     // 1-slot lazy cache for NV130 Path 4 FP16-converted src1 across shared-input projections.
     static constexpr size_t FP4_X_F16_CACHE_MAX_BYTES = 24 * 1024 * 1024;
     half *       fp4_x_f16_buf        = nullptr;

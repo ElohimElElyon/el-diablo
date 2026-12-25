@@ -54,6 +54,9 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    float      * ar_loc  = nullptr;
+    const half * ar_peer = nullptr;
+    int64_t      ar_ne   = 0;
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];

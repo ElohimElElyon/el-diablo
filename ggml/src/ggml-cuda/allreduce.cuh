@@ -27,3 +27,6 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Flush any deferred P2P AllReduce add pending on this device context.
+void ggml_cuda_ar_flush_pending(ggml_backend_cuda_context & ctx);
+
