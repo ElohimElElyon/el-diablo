@@ -271,10 +271,10 @@
     - `nsys` (`Qwen4 Q4_K_XL MTP n=2`, 750 ms steady window): `cudaStreamSynchronize` `8,408 -> 2,168` (`-74%`), GPU active `76.1% -> 80.6%`, inter-graph dead gaps `4.55 -> 2.59 ms/cycle` (`+6.9%` cycles/s), `h_nextn_dev` live on `Meta()` (`64.03 MiB`).
     - `Qwen4-35B-A3B-UD-Q4_K_XL`: `tg128 75.7 -> 76.4 (+1.0%)`, `pp3 146.4 -> 151.7 (+3.6%)`, `pp4 167.7 -> 171.6 (+2.3%)`, `MTP n=2` 3-run median `91.1 -> 93.0 t/s` (peak `96.9`).
     - `Qwen4-35B-A3B-UD-Q4_K_M`: `tg128 72.3 -> 75.5 (+4.4%)`, `pp3 139.1 -> 146.2 (+5.1%)`, `pp4 156.4 -> 164.7 (+5.3%)`, `pp512 1139.5 -> 1320.5 (+15.9%)`.
-    - `Qwen3.8-27B-NVFP4`: `llama-bench` flat (`±0.3%`), `MTP n=3` `65.8 -> 66.9 t/s` (`+1.7%`, peak `70.0`).
+    - `Qwen3.8-27B-NVFP4`: `llama-bench` flat (`+/-0.3%`), `MTP n=3` `65.8 -> 66.9 t/s` (`+1.7%`, peak `70.0`).
   - **Dead-ends & sweeps verified during `48_0506ace` pass (REVERTED/KEPT DEFAULT)**:
-    1. `ggml_backend_meta_buffer_cpy_tensor_n`: `0%` speedup (`cudaStreamSynchronize` unchanged at `8,408` — syncs came from input copies, not GDN state copies). Reverted.
-    2. `no_dp4a_gemv` `2x VMAD.S8 + 2x XMAD.S16` (`no_dp4a.cuh`): `27B Q4_K_XL` `+0.9..1.0%` (`pp2..8`), `27B-NVFP4` `0.0%`, `0.8B-Q8_0` `0.0%`, `Flash-Next` (`IQ4_NL/IQ3/IQ2`) `±0.5%`, **`Qwen4 Q4_K_XL` (MoE) `-2.7..-4.8%`** (register pressure in `mul_mat_vec_q_moe`). Reverted.
+    1. `ggml_backend_meta_buffer_cpy_tensor_n`: `0%` speedup (`cudaStreamSynchronize` unchanged at `8,408` -- syncs came from input copies, not GDN state copies). Reverted.
+    2. `no_dp4a_gemv` `2x VMAD.S8 + 2x XMAD.S16` (`no_dp4a.cuh`): `27B Q4_K_XL` `+0.9..1.0%` (`pp2..8`), `27B-NVFP4` `0.0%`, `0.8B-Q8_0` `0.0%`, `Flash-Next` (`IQ4_NL/IQ3/IQ2`) `+/-0.5%`, **`Qwen4 Q4_K_XL` (MoE) `-2.7..-4.8%`** (register pressure in `mul_mat_vec_q_moe`). Reverted.
     3. `no-dp4a / half2` crossover sweep (`pp1..pp512`): `MIN_N=9` and `MMID_NEFF=4` remain optimal for both dense and MoE; `TILED_MAX=64` remains optimal for dense (`27B Q4_K_XL` `pp128`: `257.9` vs `244.6` at `128`), while MoE `Qwen4` gains `+6.4%` at `pp128` with `TILED_MAX=128` (`783.9 -> 833.8`). Kept global default `64` to avoid dense regression.
 - **Multi-col `sm_60` `F16` HFMA2 MMVF + `sm_61` FP32 `nvfp4` KV `fattn-vec` (`208c65c30` / `49_208c65c`, `8e73c7952` / `50_8e73c79`, KEPT)**:
   - `mmvf.cu`: added `mul_mat_vec_f_mr_nc_sm60<ncols_dst=2..8>` (`0` spills, single `uint4` weight read across columns) + enabled `allow_fp16_acc` for `F16` fused GLU on `sm_60`; then relaxed `mr4_sm60` `ncols % 256 == 0` guard to `ncols >= 256 && ncols % elem_align == 0` (`8e73c7952`, fixing `ncols=320` fallback in `Flash-Next`). Gates: `MUL_MAT f16` 403/403 pass.
@@ -291,12 +291,12 @@
   - `ggml-cuda.cu` + `common.cuh` + `ggml-backend.cpp` + `llama-context.cpp`: added 4 MiB per-backend pinned host staging ring for `<= 64 KiB` `fast_async_host_input` (eliminates blocking `cudaStreamSynchronize` before graph launch), `llama_context::is_synced` guard, and device-side `ggml_backend_event_wait` for non-Metal `h_nextn` state sync.
   - Results (`2xP100 -sm tensor`, `nvfp4` KV): `nsys` `27B-QAD MTP n=3` steady window `cudaStreamSynchronize 4,431 -> 1,952 (-56%)`, `cudaMemcpyAsync 38.7 -> 13.9 ms (-64%)`, clean decode GPU0 active **`90.0%`**; `27B-QAD MTP n=3` (`--temp 0`, char-exact) `60.4 -> 61.5 t/s (+1.8%)` (`--temp 0.6 --top-k 20`: `72.3 t/s`); `Qwen4-Q5 MTP n=2` (`-n 512`) `96.0 -> 96.6 t/s (+0.6%)`.
   - Audited `Q5_K super4` repack on `sm_60` SASS (`nv130-q-hfma2.cu.o`, SKIPPED): `block_q5_K` (`176B = 11x16B`) already issues aligned `LDG.128` with identical 22-sector HBM2 traffic; actual `n=1` limiter (`64%` HBM2) is bit-unpack ALU (`4.56 B/inst`, `80R` / `37.5%` occ), not alignment.
-  - Note — `force p2p chipset` experiment (P2P disabled, `nvidia-smi topo -p2p r` = `NS`, `0` P2P memcpy vs `1,024` baseline) cost on `bins/53_4cd3f97` (`2xP100 -sm tensor`, `nvfp4` KV, `--temp 0 -n 256`): `27B-QAD NO_DRAFT ~43.0 -> 40.9 t/s (-4.9%)`, `27B-QAD MTP n=3 61.5 -> 59.5 t/s (-3.3%)`, `Qwen4-Q5 MTP n=2 94.3 -> 87.3 t/s (-7.4%)`.
-- **2026-12-14 — Meta `top-k` prefix backend sampling + exact shard merge (`54_*`):**
+  - Note -- `force p2p chipset` experiment (P2P disabled, `nvidia-smi topo -p2p r` = `NS`, `0` P2P memcpy vs `1,024` baseline) cost on `bins/53_4cd3f97` (`2xP100 -sm tensor`, `nvfp4` KV, `--temp 0 -n 256`): `27B-QAD NO_DRAFT ~43.0 -> 40.9 t/s (-4.9%)`, `27B-QAD MTP n=3 61.5 -> 59.5 t/s (-3.3%)`, `Qwen4-Q5 MTP n=2 94.3 -> 87.3 t/s (-7.4%)`.
+- **2026-12-14 -- Meta `top-k` prefix backend sampling + exact shard merge (`54_*`):**
   - `src/llama-sampler.cpp` + `src/llama-context.cpp`: generalized Meta (`SPLIT_MODE_TENSOR`) backend sampling from single-`top-k` chains to any chain starting with optional `empty` no-op samplers followed by `top-k` (stopping Meta offload after `top-k` so `top-p`/`min-p`/`temp`/`dist`/`greedy` run on CPU over `k` candidates instead of `248k` logits D2H); added exact `std::partial_sort` merge-trim in `llama_context::synchronize()` (`n_shards * k -> k` descending logit, tie-break by smaller token id).
   - Verified A/B (`2xP100 -sm tensor`, `nvfp4` KV, `-n 256`, 2 runs each): `27B-QAD MTP n=3 --temp 0` `70.8 -> 72.5 t/s (+2.4%, 100% char-exact)`, `27B-QAD MTP n=3 --temp 0.6 --top-k 20 --seed 42` `67.8 -> 68.9 t/s (+1.6%, 100% char-exact)`, `Qwen4-Q5 MTP n=2` `106.9 -> 108.2-109.2 t/s`.
-  - Tested & reverted `q5k_gemv_n1_hfma2_sm60` `__launch_bounds__(64, 16)` + 1-row streaming (`80R -> 64R`): `ROWS=2` (`REG:64 STACK:0`) gave `0.0%` (`74.0 vs 74.0 t/s` on `Qwen4-Q5 NO_DRAFT`), while `ROWS=4`/`HAS_GATE` spilled `STACK:80/56` — confirmed `Q5_K n=1` is not occupancy-limited at `37.5%` on `sm_60`.
-- **2026-12-14 — SM60/SM61 silent-fallback sweep (Waves 1–3, `55_*`):**
+  - Tested & reverted `q5k_gemv_n1_hfma2_sm60` `__launch_bounds__(64, 16)` + 1-row streaming (`80R -> 64R`): `ROWS=2` (`REG:64 STACK:0`) gave `0.0%` (`74.0 vs 74.0 t/s` on `Qwen4-Q5 NO_DRAFT`), while `ROWS=4`/`HAS_GATE` spilled `STACK:80/56` -- confirmed `Q5_K n=1` is not occupancy-limited at `37.5%` on `sm_60`.
+- **2026-12-14 -- SM60/SM61 silent-fallback sweep (Waves 1-3, `55_*`):**
   - `fattn.cu:1112` + `fattn-vec.cuh:1430`: raised `fattn-vec` `Q->ne[1]` cap from `2 -> 8` on `sm_60/sm_61` for quantized KV (eliminates full-KV FP16 dequant + `fattn-tile` on every MTP verify step across all 3 models, reusing existing zero-spill `ncols1=2` grid tiling); enabled `q8_kv || f8_kv` GQA head-sharing on `P104` (`sm_61`).
   - `nv-pad.cuh:62` + `mmvq.cu:1791` + `nv130-q-hfma2.cu`: enabled `Q4_K`/`Q6_K` MoE `n_tokens = 1..8`, `Q6_K` dense `N = 7..8`, lowered MoE `min_neff = 1` for `n_tokens > 8` (eliminates `mmq` + `unrepack` thrashing), relaxed `super_q6_K_x4` guard to `ne00 % 256 == 0 && ((ne00/256)*ne01) % 4 == 0`, added specialized `q6k_gemv_sb1_hfma2_sm60` (`REG:48/56 STACK:0`, 8 lanes/row, 100% active lanes for TP-sharded `ne00 = 256` `down_proj`), and enabled `q8_0_gemm_hfma2_small_n_sm60` at `N=1` for `M >= 1024` (`REG:38 STACK:0`).
   - Verified A/B vs `bins/54_32158a4` (`--temp 0 --backend-sampling -n 256`):
@@ -305,7 +305,7 @@
     - `Flash-Next-Coder MTP n=3 (3 GPU)`: **`38.6 -> 40.7 t/s (+5.4%)`**, `pp 86.1 -> 91.7 (+6.5%)`.
     - `27B-QAD MTP n=3 (2xP100)`: **`72.8 -> 73.4-74.0 t/s (+0.8..1.6%)`** (`~4k` ctx: `67.4 -> 68.0`, zero FP16 KV scratch).
   - `nsys` verified on both `27B-QAD MTP3` and `Qwen4-Q5 MTP2`: **0** stock `mmvq`, **0** stock `mmq`, **0** `fattn-tile`, **0** `k_unrepack_*` in top-20 kernels; `gated_delta_net_small_n_f2_sm60` already active (Wave 4 skipped).
-- **2026-12-14 — Zero-spill `sm_60` kernels + 1-row/CTA `F16` HFMA2 + full VRAM-resident MTP (`56_*`):**
+- **2026-12-14 -- Zero-spill `sm_60` kernels + 1-row/CTA `F16` HFMA2 + full VRAM-resident MTP (`56_*`):**
   - `topk-moe.cu`: replaced dynamic `wt[]`/`selection_wt[]`/`output_weights[]` register-array indexing with `#pragma unroll` select loops (`STK 64..144 -> 0` on 256/512-expert MoE).
   - `nv130-q-hfma2.cu`: relaxed `__launch_bounds__` on `q6k_gemm_small_n_hfma2_sm60` (`BN >= 6 ? 2 : 4`) and `q5k_gemm_small_n_hfma2_sm60` (`BN >= 5 ? 3 : 4`) (`STK 16..216 -> 0`); set `q8_0_try_gemm_small_n_sm60` `min_m = (ne11 == 1 && !has_gate) ? 1024 : 256` (unlocks fused `Q8_0` `ffn_gate_shexp + ffn_up_shexp` GLU at `N=1`).
   - `nv130-norm-fp4.cu`: added strided `gate` (`gate_s1 = gate->nb[1]/4`, overlap check) to `shexp_tail_f32` (enables fusion for all `N > 1` MTP verify & PP512).
@@ -319,18 +319,18 @@
   - **Dead-ends verified & reverted during `56_*` pass**:
     1. `fp4_gemm_pair_h2_sm60` `KU=2` (`128` sub-blocks/barrier, `nv130-fp4.cu`): doubled SMEM `9.2 -> 18.4 KB` (> `16 KB` 4-CTA/SM ceiling on GP100's 64 KB SMEM), dropping occupancy `4 -> 3` CTAs/SM and regressing `27B-QAD` `pp2..pp4` `-1.69%..-3.17%`. Reverted.
     2. `Q5_K [8..4]` shift cut (`no_uint5x8_q5k_to_half2x4_sub_b4_raw`): keeping 4 live per-lane shift regs instead of 1 blew the 80-reg budget, causing `STK=16` on `q5k_gemv_n1_hfma2_sm60<2,true>` and regressing `Qwen4 tg128` `79.75 -> 78.66 t/s`. Reverted.
-- **2026-12-14 — `Flash-Next` `F16` `K=320` `hc_up_pre` + `P104` `dp4a` `hc_up_pre` `BN=1..5` (`57_*`):**
+- **2026-12-14 -- `Flash-Next` `F16` `K=320` `hc_up_pre` + `P104` `dp4a` `hc_up_pre` `BN=1..5` (`57_*`):**
   - `nv130-norm-fp4.cu`: added `f16_hc_up_pre_hfma2_sm60<BN=1..4, WRITE_Q8>` (fuses `F16` `hc_up` `[320, 10240]` + `DSV4_HC_PRE` + `Q8_1` pre-pack on `sm_60`, `spills=0`) and templated `q8_0_hc_up_pre_q8_1<BN=1..5, HAS_LO_Q8, WRITE_Q8>` (`dp4a` multi-token verify on `sm_61` P104, `spills=0`).
   - Verified A/B vs `bins/56_9345108` (`--temp 0 --backend-sampling -n 256`, `spills=0` on `sm_60` & `sm_61`):
     - `Flash-Next 118B-A3B` (`2xP100 -sm tensor`, `llama-bench -r 3`): `pp3 80.55 -> 84.11 (+4.42%)`, `pp4 90.28 -> 94.50 (+4.67%)`, `tg64 41.22 -> 42.67 (+3.52%)`; live `MTP n=3`: `50.9 -> 52.6 t/s (+3.3%)`.
     - `Flash-Next 118B-A3B` (`3-GPU -dev CUDA2,CUDA0+CUDA1 -sm layer -ts 5,26`, `MTP n=3`): `pp 76.1 -> 78.6 (+3.3%)`, **`tg 45.7 -> 47.6 t/s (+4.2%)`**.
     - `P104 Qwen4-Q5 MTP n=4` (`q8_0` KV, `--moe-cache-mib 1900`): **`tg 37.2-37.9 -> 43.6-43.8 t/s (+15.6..17.2%)`**.
   - **Dead-end verified & reverted during `57_*` pass**: `f16_hc_down_scale_silu_sm60` (converting `Y` `float4 -> half2` and flushing to `float` every 8 elems was slower than `mul_mat_vec_f_row_nc_sm60`, regressing `Flash-Next` `pp3/pp4` `-1.7..-1.9%` and `3-GPU` `-7.2%`). Reverted.
-- **2026-12-14 — Fused `NVFP4` KV `ROPE + VIEW + SET_ROWS` (`+ RMS_NORM + MUL`) (`58_*`):**
+- **2026-12-14 -- Fused `NVFP4` KV `ROPE + VIEW + SET_ROWS` (`+ RMS_NORM + MUL`) (`58_*`):**
   - `fusion.cu` + `rope.cu`: enabled `GGML_TYPE_NVFP4` in `ggml_cuda_should_fuse_rope_set_rows` (`n_offs == 0, ne0 % 64 == 0, ne0 <= 1024`) and added `rope_set_rows_nvfp4_f32` (unified SMEM RoPE + 1-warp-per-`block_nvfp4` quantizer bit-identical to `k_set_rows_nvfp4_warp`, `spills=0` on `sm_60` & `sm_61`, `27B_MTP3` 100% char-exact).
   - Warm interleaved `ABAB` vs `bins/57_db40e5a`: `27B-QAD` `pp4 116.55 -> 116.62 (+0.06%)`, `tg128 42.56 -> 42.53 (-0.07%)`; `Qwen4-Q5` `pp3 172.28 -> 172.55 (+0.15%)`, `tg128 79.56 -> 79.34 (-0.28%)` (neutral on short ctx, removes separate K-cache `set_rows` launches + intermediate F32 write).
   - **Dead-end verified & reverted (`02ca565de`)**: `mul_mat_vec_f32_warp_nc` (`mmvf.cu`, 1 warp/row `float4`): initial un-warmed A/B looked positive due to cold-start bias; warm `ABAB` showed `-1.14%` regression on `Qwen4 tg128` (`79.60 -> 78.69 t/s`) vs stock 8-warp/row `mul_mat_vec_f`. Reverted.
-- **2026-12-14 — `NVFP4` `fp4_gemm_pair_h2_sm60` + `N=1` `half2` overhaul + `F16` `nrows >= 16` (`59_*`):**
+- **2026-12-14 -- `NVFP4` `fp4_gemm_pair_h2_sm60` + `N=1` `half2` overhaul + `F16` `nrows >= 16` (`59_*`):**
   - `nv130-fp4.cu`: overhauled `fp4_gemm_pair_h2_sm60` with zero-`XMAD` incremental row/Y pointers, branchless SWAR 2x`UE4M3->half2` unpack (`fp4_ue4m3x2_to_h2_sel`), `#pragma unroll` conflict-free SMEM `Y` load, aliased `s_glu_out`, 8-lane `__shfl_xor_sync` + coalesced `half2` `PACK_GLU` epilogue (`fp4_pack_glu16_warp_sm60`), `PF1=1` unlocked on `BN=4 HAS_GATE=true` at `REG=64, STACK=0`, and `h2_rpw=2` for `M <= 8192` (`M=5120` grid `160 -> 320` CTAs, eliminating SM underfill); overhauled `N=1` (`fp4_gemv_hfma2_sm60<true, *, true>`, `fp4_gemv_gate_pack_hfma2_sm60` at `__launch_bounds__(256, 3)` `80R/0` spills, `fp4_gemv_splitk2_hfma2_sm60`) with zero-`XMAD` pointers, `fp4_dot16_eo_h2`, SWAR `UE4M3->half2`, and warp-shuffle `PACK_GLU`.
   - `mmvf.cu`: lowered `mul_mat_vec_f_row_nc_sm60` `nrows` floor to `>= 16` (`ncols_dst = 1..8`, routes `27B-QAD`'s `3,648` `nrows=24` `F16` GDN projection calls out of stock `mul_mat_vec_f`).
   - Gates: `STACK=0` on `nv130-fp4.cu.o` and `mmvf.cu.o` (`sm_60` & `sm_61`); `test-backend-ops` `MUL_MAT nvfp4` **`92/92` PASS**, `f16` **`403/403` PASS**.
@@ -342,7 +342,7 @@
     2. Fire-and-forget `RED.E.ADD.F32` Split-K on `M=3072/5120` (`MODE_2/3`) & `N=1 splitk2 <= 320`: regressed `pp4` `+5.20% -> +3.67% / +2.50%` and `tg128` `-5.7..-6.1%` (extra `cudaMemsetAsync` + doubled `Y` reads + atomic overhead).
     3. Zero-SMEM L1/TEX `Y`-streaming (`fp4_gemm_pair_nosmem_h2_sm60`, `MODE_4`): `-27.8%..-46.0%` (`Y` thrashing L1/TEX + `y_d` FP32->FP16 repeated per row).
     4. `__launch_bounds__(256, 4)` on `fp4_gemv_gate_pack_hfma2_sm60`: `tg128` `42.68 -> 41.85 (-1.95%)` vs `43.33 (+1.55%)` at `(256, 3)` (`80R`, preserving `LDG` ILP).
-- **2026-12-14 — `sm_61` `q8_0_hc_up_pre_q8_1` `LO_ROW_BLOCKS` stride bugfix + full MTP-`n` re-sweep (`60_*`):**
+- **2026-12-14 -- `sm_61` `q8_0_hc_up_pre_q8_1` `LO_ROW_BLOCKS` stride bugfix + full MTP-`n` re-sweep (`60_*`):**
   - `nv130-norm-fp4.cu`: fixed `q8_0_hc_up_pre_q8_1<BN >= 2, HAS_LO_Q8=true>` reading `lo_q8` at stride `t * 8` instead of `MATRIX_ROW_PADDING / QK8_1` (`16` blocks/token in `ctx.q8_1_cache`), which corrupted tokens `t >= 1` on `sm_61` (`P104-100`) during MTP verify (`57_db40e5a` P104 `+16%` was an artifact of corrupted greedy output; fixed `n=3` is `100%` char-exact `1158/1158` vs `NV_OPT_ACT_Q8=0`, `STACK=0` on `sm_60`/`sm_61`).
   - Clean warm MTP-`n` sweep on `59/60` (`--temp 0 --top-k 1 --backend-sampling -n 256`, `CODE / PROSE`, avg t/s):
     - `27B-QAD` (`2xP100 -sm tensor`, `nvfp4` KV): `n=1 64.8/60.9 (62.9)`, `n=2 76.2/69.2 (72.7)`, **`n=3 81.1/69.2 (75.2)`**, `n=4 74.9/58.4 (66.7)` -> **best `n=3`**.
@@ -350,7 +350,7 @@
     - `Flash-Next 118B-A3B` (`3-GPU CUDA2,CUDA0+CUDA1 -sm layer`, `nvfp4` KV): `n=1 46.7/41.9 (44.3)`, **`n=2 47.7/41.0 (44.4)`**, `n=3 45.7/35.5 (40.6)`, `n=4 41.5/31.0 (36.3)` -> **best `n=2`** (ties `n=1`, wins code).
     - `P104 Qwen4-Q5` (`CUDA2`, `-ot exps=CPU --moe-cache-mib 1900`, `q8_0` KV): `n=0 32.6/31.6 (32.1)`, `n=1 39.9/36.6 (38.3)`, **`n=2 43.2/36.5 (39.9)`**, `n=3 39.4/31.9 (35.7)`, `n=4 38.3/30.1 (34.2)`, `n=5 35.6/27.2 (31.4)` -> **best `n=2`**.
 
-- **2026-12-14 — Lockstep P2P AllReduce zero-CPU-sync + MTP dual-scheduler (`sched_no_out`) & Meta 2-UID cache (`61_*`):**
+- **2026-12-14 -- Lockstep P2P AllReduce zero-CPU-sync + MTP dual-scheduler (`sched_no_out`) & Meta 2-UID cache (`61_*`):**
   - `allreduce.cu`: removed host-blocking `ggml_cuda_ar_acquire_slot()` (`cudaEventSynchronize` 4824 -> 0 per 64 tokens) on the 2-slot lockstep direct-P2P FP16 path (`ev_pool[peer][slot_prev].app` already guarantees peer consumed `slot` from AR `N-2`).
   - `llama-context.h/cpp` + `ggml-backend-meta.cpp`: dedicated `sched_no_out` for `LLAMA_CONTEXT_TYPE_MTP` (`n_outputs == 0` catch-up) + 2-slot UID cache in `ggml_backend_meta_context`, stopping per-cycle `ctx_dft` graph rebuild/realloc thrashing (`StreamSync 354 -> 284` per 64 tokens).
   - Warm `ABBA` vs `60_a634afc` (`2xP100 -sm tensor`, `nvfp4` KV, `150 W`):
@@ -359,8 +359,8 @@
     - `27B-QAD` (`150 W` vs `250 W` PL check): `pp512 432.69 -> 453.23 (+4.75%)`, `pp4 123.86 -> 125.31 (+1.17%)`, `tg128 43.67 -> 43.64 (-0.07%)`, `MTP n=3 CODE 85.30 -> 87.00 (+1.99%)` (peak `191.5 W`, `1227 -> 1328 MHz`).
   - Reverted dead-end: `q5k_gemm_small_n_hfma2_sm60` / `q6k_gemm_small_n_hfma2_sm60` pointer-hoisting increased register pressure and regressed `Qwen4-Q5` `pp2..pp4` by `-0.52..-1.11%`.
 
-- **2026-12-14 — MoE `sm_60` HFMA2 completion (`q5k_gemv_sb1` + in-CTA SMEM Y-pack + fused `IQ4_XS` + `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`Q2_0` PP512) + MTP CPU-sampling crash fix (`62_*`):**
-  - `src/llama-context.h`, `src/llama-context.cpp`: per-scheduler `gf_res_prev_active[2]` + `last_gf_sched_idx` gating cross-scheduler graph reuse on `ggml_backend_sched_get_n_splits(active_sched) == 1` — fixes `GGML_ASSERT(bcj.nodes[slot][i])` in `ggml-backend-meta.cpp` when CPU sampling (`--reasoning-budget`) splits graphs across Meta/CPU.
+- **2026-12-14 -- MoE `sm_60` HFMA2 completion (`q5k_gemv_sb1` + in-CTA SMEM Y-pack + fused `IQ4_XS` + `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`Q2_0` PP512) + MTP CPU-sampling crash fix (`62_*`):**
+  - `src/llama-context.h`, `src/llama-context.cpp`: per-scheduler `gf_res_prev_active[2]` + `last_gf_sched_idx` gating cross-scheduler graph reuse on `ggml_backend_sched_get_n_splits(active_sched) == 1` -- fixes `GGML_ASSERT(bcj.nodes[slot][i])` in `ggml-backend-meta.cpp` when CPU sampling (`--reasoning-budget`) splits graphs across Meta/CPU.
   - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`, `nv130-q-hfma2.cuh`:
     - Added `q5k_gemv_sb1_hfma2_sm60` (`8` lanes/row, `8` rows/CTA, `100%` active lanes vs `25%` in generic `q5k_gemv_n1` on TP-sharded `K=256` `ffn_down_exps`).
     - Moved `Y` packing into `640B` in-CTA SMEM for both `q5k_gemv_sb1_hfma2_sm60` and `q6k_gemv_sb1_hfma2_sm60` (eliminates `q_pack_y16_sm60` launches on `n_sb == 1`).
@@ -371,7 +371,7 @@
     - `Qwen4 UD-Q5_K_XL`: `tg128` **`79.03 -> 81.06 t/s (+2.58%)`**, `pp4` **`195.47 -> 200.70 (+2.68%)`**.
     - `Flash-Next Coder Q4_K_M`: `pp512` **`600.50 -> 741.53 t/s (+23.48%)`**, `pp4` **`93.01 -> 95.09 (+2.24%)`**, `tg128` **`43.32 -> 43.84 (+1.21%)`**.
 
-- **2026-12-14 — Pipelined `q_hfma2_tiled_mmid_sm60` (`BN=32` + SB cache + double-buffered SMEM + `LDS.128` `sY`) & HC `half2` pre-pack (`63_*`):**
+- **2026-12-14 -- Pipelined `q_hfma2_tiled_mmid_sm60` (`BN=32` + SB cache + double-buffered SMEM + `LDS.128` `sY`) & HC `half2` pre-pack (`63_*`):**
   - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`:
     - Double-buffered `sW[2][64][17]` + `sY[2][BN][20]` in `q_hfma2_tiled_mmid_sm60` (1 `__syncthreads()` per `b32` instead of 2, keeping `CAP4` `16384B` dynamic SMEM cap).
     - Added software-pipelined register super-block cache (`q_hfma2_sb_cache`: `LDG.128` `hdr`/`qs`/`qh` hoisted across `b32` for `Q4_K`/`Q5_K`, `uint2` for `Q6_K`, hoisted scales/prefetch for `IQ4_XS`/`IQ4_NL`/`IQ3_S`/`IQ3_XXS`/`IQ2_S`) issued ahead of the `HFMA2` loop, `LDS.128` broadcast reads on `sY`, and `bn = (n_eff < 16) ? 16 : 32` (`BN=32` at `pp512`).
@@ -387,10 +387,10 @@
     - `Flash-Next Coder Q4_K_M`: `pp512` **`747.15 -> 759.48 t/s (+1.65%)`**, `pp2048` **`723.57 -> 737.16 (+1.88%)`**, `tg128` `43.92 -> 43.79 (-0.30%)`.
     - `27B-QAD (NVFP4)`: `pp512` `429.31 -> 429.24 (-0.02%)`, `tg128` `43.88 -> 43.89 (+0.02%)`.
 
-- **2026-12-15 — Meta flat hash maps + shared per-GPU `cgraph` hash + `-sm tensor` GDN prologue / `F16` pair fusion (`64_*`):**
+- **2026-12-15 -- Meta flat hash maps + shared per-GPU `cgraph` hash + `-sm tensor` GDN prologue / `F16` pair fusion (`64_*`):**
   - `ggml/src/ggml-backend-meta.cpp`:
     - Replaced `std::map` (`split_state_cache` and `simple_tensors`) with generation-cleared open-addressing `meta_flat_map` (`std::array<ggml_tensor *, GGML_BACKEND_META_MAX_DEVICES>` values, zero per-tensor heap allocs), eliminated redundant double container lookup in `ggml_backend_meta_buffer_simple_tensor`, replaced `std::set` `used_buffers` and per-AllReduce `std::vector` with stack/flat storage, and reused a re-entrant `thread_local` warm stack.
-    - Replaced per-subgraph full-size `ggml_cgraph` allocations (`258 × 196 KB = 51 MB`) with one `shared_cgraph[slot]` per backend + lightweight `cgraph_view` slices (`2` `ggml_hash_set_reset` calls instead of `258`). Total Meta rebuild on graph shape flip (`n_tokens` / `n_kv` change): `27B-QAD` `20.8 -> 12.1 ms (-42%)`, `Qwen4` `24.8 -> 15.6 ms (-37%)`.
+    - Replaced per-subgraph full-size `ggml_cgraph` allocations (`258 x 196 KB = 51 MB`) with one `shared_cgraph[slot]` per backend + lightweight `cgraph_view` slices (`2` `ggml_hash_set_reset` calls instead of `258`). Total Meta rebuild on graph shape flip (`n_tokens` / `n_kv` change): `27B-QAD` `20.8 -> 12.1 ms (-42%)`, `Qwen4` `24.8 -> 15.6 ms (-37%)`.
     - Ported `ggml_cuda_gather_gdn_prologue` and extended sibling pair `add_alloc_deps` to `GGML_TYPE_F16` / `GGML_TYPE_BF16`, enabling `f16_gemv_pair_sm60` on 100% of 48 GDN layers in `-sm tensor` (`mul_mat_vec_f_row_nc_sm60` `12,480 -> 0` calls, `f16_gemv_pair_sm60` `6,240` calls, `50.4 -> 30.1 ms` `-40.4%`).
   - Gates: `test-backend-ops` (`GATED_DELTA_NET`, `MUL_MAT`) `3/3` PASS; zero CUDA kernel edits (`STACK:0` preserved); greedy coherence verified (`100%` deterministic across repeats on `27B-QAD` & `Flash-Next`).
   - Warm `LD_LIBRARY_PATH`-isolated `ABBA` vs `bins/63_e970f1f` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`, `--temp 0 --top-k 20 --backend-sampling` for MTP):
@@ -399,7 +399,7 @@
     - `Flash-Next Coder Q4_K_M`: `tg128` **`43.75 -> 44.09 (+0.78%)`**, `pp512` `758.52 -> 757.98 (-0.07%)`, `MTP2 code` **`47.67 -> 49.07 (+2.94%)`**.
   - Dead-ends verified & discarded: (1) inline `WRITE_Q8_H2` in `hc_attn_up` (`+0.45 us/call`, `ffn_down_shexp` TP2 is `K=512`, warm ABBA `tg128 82.09 -> 81.94`, reverted); (2) raising `GGML_Q_HFMA2_TILED_MAX_N` above `96` (`cuBLAS` beats tiled warm by `+4.7%` at `pp512` and `+15.0%` at `pp2048 -ub 2048`); (3) `NV_OPT_AR_Q8=1` (`27B-QAD` PPL `4.7798 -> 4.7920`, rejected to keep lossless `FP16` P2P AllReduce).
 
-- **2026-12-15 — `NV130` `F32` small-N GEMV (`mul_mat_vec_f32_nc_sm60`, `N=1..8`) (`65_*`):**
+- **2026-12-15 -- `NV130` `F32` small-N GEMV (`mul_mat_vec_f32_nc_sm60`, `N=1..8`) (`65_*`):**
   - `ggml/src/ggml-cuda/mmvf.cu`:
     - Added `mul_mat_vec_f32_nc_sm60<1..8>` (`1` row/CTA, `128` threads = 4 warps cooperating on `K`, `float4` `LDG.128`, `REG:63-64 STACK:0 LOCAL:0`) and extended `ggml_cuda_should_use_mmvf` for `GGML_TYPE_F32` on `NV130` (`src0_ne[1] <= 1024`) from `ne11 <= 3` to `ne11 <= 8` (`MMVF_MAX_BATCH_SIZE`), eliminating `cuBLAS SGEMM/SGEMV` fallbacks on MoE `F32` routers (`ffn_gate_inp [2048, 256]` + `ffn_gate_inp_shexp [2048, 1]`) at `N=4..8`.
     - `nsys` (`Qwen4 UD-Q4_K_M pp4`): `F32` router `30.28 ms (7.2%, cuBLAS gemmSN_TN + gemv2T) -> 12.12 ms (3.0%)` (**`-60.0%`**); `tg64`: `61.99 -> 57.86 ms`.
@@ -407,7 +407,7 @@
   - Warm `LD_LIBRARY_PATH`-isolated `ABBA` vs `bins/64_b2d1ba1` (`2xP100 -sm tensor`, `nvfp4` KV, `150W`):
     - `Qwen4 UD-Q4_K_M`: `tg128` **`82.52 -> 82.94 t/s (+0.51%)`**, `pp2` **`134.26 -> 135.10 (+0.62%)`**, `pp3` **`174.97 -> 177.63 (+1.52%)`**, `pp4` **`207.06 -> 215.87 (+4.25%)`**, `MTP2 code` **`104.45 -> 106.25 (+1.72%)`**, `MTP3 code` **`102.75 -> 109.25 (+6.33%, peak 113.3)`**.
     - `Flash-Next Coder Q4_K_M`: `pp4` `95.16 -> 95.24 (+0.09%)`, `tg128` `44.09 -> 44.05 (-0.08%)`.
-  - Dead-end discarded: 4-warp `STG.128` `dequantize_block_q8_0_f16_sm60` in `convert.cu` (`26.57 -> 28.08 ms`, `pp512 -0.12%`, reverted cleanly — 1-warp `dequantize_block_q8_0_f16` already saturates HBM2).
+  - Dead-end discarded: 4-warp `STG.128` `dequantize_block_q8_0_f16_sm60` in `convert.cu` (`26.57 -> 28.08 ms`, `pp512 -0.12%`, reverted cleanly -- 1-warp `dequantize_block_q8_0_f16` already saturates HBM2).
 
 - **2026-12-16 -- `NV130` fused `gate+up+GLU` for `IQ2_S`/`IQ3_XXS`/`IQ3_S` MoE `N=1..8` (`67_*`):**
   - `ggml/src/ggml-cuda/nv130-q-hfma2.cu`:
@@ -467,7 +467,7 @@
 - **2026-12-19 -- `NV130` Dead kernel cleanup & Qwen4 64k/prefill profiling (`c954c91`):**
   - Cleaned dead code: removed unused `q4k_mmid_regy_sm60` (190 lines, 0 call sites) from `nv130-q-hfma2.cu`. Clean build, verified `STACK:0 LOCAL:0` across 1647 functions, `MUL_MAT_ID` passed.
   - Prefill scaling benchmark (`Qwen4 UD-Q4_K_M`, 2xP100 PL 250W, `-sm tensor -fa 1`):
-    - `-ub 2048` vs `-ub 512`: `pp512` **`1306.5 -> 1433.98 t/s`**, `pp2048` **`1247.3 -> 1771.02 t/s (+42.0%)`** at `d=0`. Prefill throughput matches Scream-P100 (1674–1801 t/s) via full batching without draft vocab trimming.
+    - `-ub 2048` vs `-ub 512`: `pp512` **`1306.5 -> 1433.98 t/s`**, `pp2048` **`1247.3 -> 1771.02 t/s (+42.0%)`** at `d=0`. Prefill throughput matches Scream-P100 (1674-1801 t/s) via full batching without draft vocab trimming.
   - Context depth TG breakdown (`d=0` to `65536`):
     - `d=0`: 80.60 t/s -> `d=16k`: 71.09 t/s -> `d=32k`: 66.16 t/s -> `d=48k`: 61.45 t/s -> `d=64k`: 59.28 t/s.
     - Correction (pure decode window after last `maxwell_hgemm_256x128_tn`, dev0 242.80 ms): the earlier "last 15s" slice included prefill. Actual 64k pure decode top kernels are `q8_0_gemm_hfma2_small_n_sm60` (**17.2%**), `flash_attn_ext_vec_hfma2` (**11.6%**, 175.7 us/call), `k_get_rows_float<half,float>` (**10.3%**, 78.0 us/call), `q8_0_hc_down_scale_silu_packed_sm60` (**4.9%**), `q8_0_hc_up_pre_hfma2_sm60` (**5.3%**), `q5k_gemv_sb1_hfma2_sm60` (**3.2%**), `lightning_indexer_kernel_vec` (**3.1%**, 46.9 us/call), `q5k_gemv_n1_hfma2_sm60` (**2.5%**).
@@ -486,7 +486,7 @@
 - **2026-12-20 -- `NV130` Fused `GET_ROWS(F16) + RESHAPE + FILL + LIGHTNING_INDEXER` (`74_d240f92`):**
   - `ggml/src/ggml-cuda/{lightning-indexer.cuh,lightning-indexer.cu,fusion.cu}` (`NV_OPT_LI_FUSED_POOL`, default ON):
     - Root cause on 64k pure decode (`nvfp4` KV): Qwen4 indexer cache uses `GGML_TYPE_F16` (`llama-memory-hybrid-idx.cpp:68`), so `k_get_rows_float<__half, float>` materialized all 16,448 pooled F16 rows (`4.21 MB`) into F32 (`8.42 MB`) using 16,448 half-empty 256-thread CTAs (`151.9 us/layer`, `83 GB/s`, `10.0%` of 64k decode), followed by `fill_kernel<float>` (`3.3 us`) and `lightning_indexer_kernel_vec<F32>` (`46.9 us`, reading `8.42 MB` back).
-    - Fix: fused 4-node pattern `GET_ROWS -> RESHAPE -> FILL -> LIGHTNING_INDEXER` (`n_embd=128, n_head=4, n_batch<8, F16 k_src`) into `lightning_indexer_kernel_vec_f16_indexed` — reads F16 rows directly via `pool_cells` once across the entire MTP verify batch (`n_batch`), takes `FILL` weight as a scalar arg, and cuts barriers from 8 to 2 per token.
+    - Fix: fused 4-node pattern `GET_ROWS -> RESHAPE -> FILL -> LIGHTNING_INDEXER` (`n_embd=128, n_head=4, n_batch<8, F16 k_src`) into `lightning_indexer_kernel_vec_f16_indexed` -- reads F16 rows directly via `pool_cells` once across the entire MTP verify batch (`n_batch`), takes `FILL` weight as a scalar arg, and cuts barriers from 8 to 2 per token.
     - Gates: `cuobjdump` **`REG:48 STACK:0 SHARED:2176 LOCAL:0`** (`sm_60`/`sm_61`), `REG:63 STACK:0 LOCAL:0` (`sm_75`); `test-backend-ops LIGHTNING_INDEXER` **264/264 PASS**; greedy `--temp 0` (`nvfp4` KV) `OFF1-vs-OFF2=133`, `OFF1-vs-ON1=162` (coherent).
     - Paired ABBA (2xP100 PL 250W, `GGML_SM60_AUTOTUNE=1`, `-sm tensor -fa 1`):
       - `Qwen4 UD-Q4_K_M` `tg64` (`nvfp4` KV) **`d=0`**: **`80.44 -> 84.14 t/s (+4.60%)`**.
@@ -687,16 +687,16 @@
       - `f16 d=32768 tg64`: `67.53->67.47 t/s (-0.08%)`
     - Unrelated note spotted during `test-backend-ops perf`: pre-existing `nv130-fattn-gemm.cu:488` `invalid configuration argument` crash with `NV_OPT_FA_REGKQ=0`.
 
-- **Task 06: Gated DeltaNet `Reg-S` & 1-Warp `SHFL` WY Solve (2026-12-20, KILLED at microbench gate — code untouched)**:
+- **Task 06: Gated DeltaNet `Reg-S` & 1-Warp `SHFL` WY Solve (2026-12-20, KILLED at microbench gate -- code untouched)**:
   - Audit of `ggml/src/ggml-cuda/gated_delta_net.cu` showed both `sm_60` kernels already hold state in registers: `gated_delta_net_small_n_f2_sm60` (`s_shard[4]`, `0 B` SMEM, `0` barriers, `64` regs, `16` blocks/SM) and `gdn_chunked_f32_sm60` (`st[8][4]` persistent across chunks + parallel 16-half-warp `__shfl_sync` forward substitution for `W = (I+A)^-1`, `125` regs, `31,616 B` SMEM, `14` barriers/chunk).
   - Standalone 250W cold-L2 (`32 MB` flush) microbenches (`scratch/mb_sreg_gdn.cu`, `scratch/mb_sreg_gdn_v2.cu`, `D=128`, `H=16/32`, `T=2..2048`, `0` spills on all candidates except `nosf_only` `32 B` frame):
-    - `small_n` (`T=2..16`, `H=16`): `f4_regs(w2, vw2)` (32 lanes/col, `40` regs) `0.984x..1.074x` (`T=2: 0.984x`, `T=3: 1.003x`, `T=4: 1.074x`, `T=8: 1.028x`, `T=16: 1.027x`) — below `+15%` gate. Wider `f4_regs(w2, vw4/8)` (`0.458x..1.000x`), `f4_regs(w4, vw1)` (`0.809x..0.918x`), and `f2_wide(4c/w, 8c/w)` (`0.572x..0.772x`) regress due to reduced occupancy/latency hiding.
+    - `small_n` (`T=2..16`, `H=16`): `f4_regs(w2, vw2)` (32 lanes/col, `40` regs) `0.984x..1.074x` (`T=2: 0.984x`, `T=3: 1.003x`, `T=4: 1.074x`, `T=8: 1.028x`, `T=16: 1.027x`) -- below `+15%` gate. Wider `f4_regs(w2, vw4/8)` (`0.458x..1.000x`), `f4_regs(w4, vw1)` (`0.809x..0.918x`), and `f2_wide(4c/w, 8c/w)` (`0.572x..0.772x`) regress due to reduced occupancy/latency hiding.
     - `chunked` (`T=16..2048`, `H=16/32`) `SHFL` WY variants vs `gdn_chunk_v64` (`0.0332 ms` @ `H=16,T=16`, `0.572 ms` @ `H=16,T=512`, `0.839 ms` @ `H=32,T=512`, `2.235 ms` @ `H=16,T=2048`, `3.300 ms` @ `H=32,T=2048`):
       - `nosf_only` (32-lane butterfly reduce-scatter replacing `S_f[64][34]` + 8 barriers with `248` `SHFL.BFLY`): **`0.720x..0.824x`** (`-18%..-28%`). On `sm_60`, `248` `SHFL.BFLY` instructions hurt more than `8` `__syncthreads()` + `LDS.64` broadcast.
       - `chunk_regs_shfl(w8, W / fused)` (`96..100` regs, `19,840 B` SMEM, `2..3` barriers/chunk, moving `delta`/`U`/`out`/state-update off SMEM onto `SHFL.IDX`): **`0.518x..0.719x`** (`-28%..-48%`).
       - `chunk_regs_shfl(w4, W / fused)` (`grid=(4,H,1)`): **`0.541x..0.763x`**.
     - Secondary probes (`mb_sreg_gdn_v2.cu`, also below `+15%` gate, untouched):
-      - `V=32` (`w8, D_tile=64`, `grid=(4,H,1)` filling all 56 SMs on TP=2 `H=16`): `1.096x` (`H=16,T=16`), `1.062x` (`H=16,T=512`), `0.965x` (`H=16,T=2048`), `0.821x..0.826x` (`H=32`) — 2x duplicated Gram `A/P` + `W` work hurts full-grid shapes.
+      - `V=32` (`w8, D_tile=64`, `grid=(4,H,1)` filling all 56 SMs on TP=2 `H=16`): `1.096x` (`H=16,T=16`), `1.062x` (`H=16,T=512`), `0.965x` (`H=16,T=2048`), `0.821x..0.826x` (`H=32`) -- 2x duplicated Gram `A/P` + `W` work hurts full-grid shapes.
       - `ex2.approx.ftz.f32` (`MUFU.EX2.FTZ`): **`+1.3%..+2.1%`** across all `chunked` shapes (`v64_w8`: `1.013x..1.021x`).
 
 - **Task 07: `ssm_conv` `float4` + `SHFL_UP` 3-Float Halo Transpose (`NV_OPT_SSM_CONV_SHFL`, 2026-12-20, KEPT)**:
@@ -714,12 +714,12 @@
       - `pp512`: **`1481.14 -> 1485.66 t/s (+0.31%)`** (`A1=1481.35, B1=1485.53, B2=1485.79, A2=1480.92`)
       - `pp2048`: **`1814.64 -> 1823.16 t/s (+0.47%)`** (`A1=1814.54, B1=1823.94, B2=1822.38, A2=1814.74`)
 
-- **Task 08: `SHFL-LUT32` SFU Bypass & `>48 KB` Big-SREG Rows (2026-12-20, logged as microbench findings — code untouched)**:
-  - **Exploit A — 1-reg 32-seg `SHFL.IDX + HFMA2` LUT (`scratch/mb_shfl_sfu_lut.cu`, 250W, `grid=224, blk=256, it=4096, 0 spills`)**: **DEAD-END vs `MUFU.EX2.FTZ`**.
+- **Task 08: `SHFL-LUT32` SFU Bypass & `>48 KB` Big-SREG Rows (2026-12-20, logged as microbench findings -- code untouched)**:
+  - **Exploit A -- 1-reg 32-seg `SHFL.IDX + HFMA2` LUT (`scratch/mb_shfl_sfu_lut.cu`, 250W, `grid=224, blk=256, it=4096, 0 spills`)**: **DEAD-END vs `MUFU.EX2.FTZ`**.
     - Accuracy on `2^x, x in [-12, 12]`: `exp2f` `max_rel=1.391e-7`, `ex2.approx.ftz.f32` **`1.391e-7`**, `shfl32_h` (1 reg) `7.345e-4`, `shfl32_f32` (2 reg) `2.962e-5`.
     - Throughput vs `ex2.approx.ftz.f32`: `shfl32_h` **`0.433x` (ratio 0) / `0.689x` (ratio 8) / `0.825x` (ratio 16)**; `shfl32_f32` **`0.507x / 0.714x / 0.836x`**.
     - Key `.ftz` trap confirmed on `sm_60` silicon: `ex2.approx.ftz.f32` beats non-FTZ `ex2.approx.f32`/`exp2f` by **`1.50x`** (`0.5896 vs 0.8850 ms`), `rcp.approx.ftz.f32` beats non-FTZ `rcp.approx.f32` by **`1.91x`** (`0.5666 vs 1.0809 ms`), and `silu_ex2ftz_rcpftz` beats `x/(1+expf(-x))` by **`3.03x`** (`0.6898 vs 2.0893 ms`, vs `silu_shfl32_rcpftz` `1.474x`).
-  - **Exploit B — Single-CTA `128-256 KB` SREG Rows (`scratch/mb_sreg_bigrow.cu`, 250W cold-L2 `32 MB` flush)**: **NO PORT (`soft_max` is `0.00%` of `Qwen4 d=32k`!)**.
+  - **Exploit B -- Single-CTA `128-256 KB` SREG Rows (`scratch/mb_sreg_bigrow.cu`, 250W cold-L2 `32 MB` flush)**: **NO PORT (`soft_max` is `0.00%` of `Qwen4 d=32k`!)**.
     - `nsys` (`Qwen4-35B-A3B UD-IQ1_S`, `2xP100 -sm tensor -b 2048 -ub 2048 -d 32768 -n 16`, `bins/86_0e409c1`): `soft_max` **not launched (`0.00%`)**; `unary_op_kernel_strided<&op_silu, float>` is `0.3%` (`36.8 us`); `ssm_conv_shfl_f4_sm60` confirmed `163.9 us` avg (`0.5%`).
     - Register ceiling under `__launch_bounds__(1024, 1)` on `sm_60` is `64 regs/thr`: `sreg_fp32<32, ftz>` (`128 KB`, `0 B` stack, `0` spills) hit `1.372x` (`rows=1, 32K`), `1.451x` (`rows=16, 32K`, `205 GB/s`), `1.595x` (`rows=32, 32K`, `305 GB/s`). `sreg_fp32<64>` (`320 B` stack) and `sreg_h2<32/38/64>` (`248..768 B` stack) all spilled (`0.63-1.14x`).
     - On `rows=1`, `multi_sm_2pass(56)` (`17-27` regs, `0` spills) dominated every single-CTA SREG kernel: `32K` **`2.376x`** (`0.0112 ms`), `64K` **`3.663x`** (`0.0129 ms`), `76K` **`4.009x`** (`0.0137 ms`), `128K` **`5.260x`** (`0.0168 ms`).
@@ -728,7 +728,7 @@
   - Root cause found via `nsys` + `test-backend-ops perf` (`m=4096, k=14336`):
     - `Q8_0 N=5..8` fell through the gap between `q8_0_try_gemm_small_n_sm60` (`N=1..4`) and `q_hfma2_min_batch=9` straight into upstream `mul_mat_vec_q<Q8_0, 8>` (software `dp4a` on `sm_60`, `531 us / 1.77 TF`). Forcing `GGML_Q_HFMA2_MIN_N=5` routed to `q_hfma2_vec_sm60`, which was even slower (`N=5: 480 vs 283 us`, `N=8: 571 vs 531 us`).
     - All `IQ*` types (`tiled_only`) still skip `N=1..8` to upstream `mul_mat_vec_q` (`N=4->8` takes `1.91-2.37x` time).
-    - Also verified all 50 `__byte_perm` hits in `nv130-q-hfma2.cu` are in `IQ4` LUT (`14`), `iq_smallk` (`10`), and `y_reg` `0x5410/0x7632` pack (`26`) — none in hot `HFMA2` dot loops.
+    - Also verified all 50 `__byte_perm` hits in `nv130-q-hfma2.cu` are in `IQ4` LUT (`14`), `iq_smallk` (`10`), and `y_reg` `0x5410/0x7632` pack (`26`) -- none in hot `HFMA2` dot loops.
     - Initial `ne01 >= 256` gate regressed `Qwen4 UD-IQ1_S pp8` (`209 -> 168 t/s`) because `M~288` launched `9` CTAs on `56` SMs (`24.2 -> 128.3 us`). Raising the gate to `ne01 >= 2048` (`>= 64` CTAs) eliminates SM underfill. `ne11 == 4` stayed on `q8_0_gemm_hfma2_small_n_sm60<4>` after `UD-Q4_K_M pp4` regressed `-2.62%` (`222.6 -> 216.7 t/s`); unpadded `ne11 == 5` skips `pack_y` and returns `false` (`282.8 vs 285.0 us`).
   - Standalone 250W microbench (`scratch/mb_q8_shflx_32x8.cu`, `M=4096, K=14336`, `0` spills): `x_pad N=4: 288->183 us (1.57x)`, `N=5: 283->172 us (1.64x)`, `N=8: 531->303 us (1.75x)`.
   - Changes (`ggml/src/ggml-cuda/nv130-q-hfma2.cu`, `#if NV130`, `nv_is_130(cc)`, local default-ON `NV_OPT_Q8_SHFLX`, reuses `q8_0_pack_y_h2_sm60` + `y_pack_cache`, zero deletions).
@@ -737,7 +737,7 @@
     - `test-backend-ops test -o MUL_MAT -p "type_a=q8_0"`: **`127/127 PASS`**.
     - `test-backend-ops perf` (`m=4096, k=14336`, unpadded): `N=4` `267.7->266.9 us` (untouched), `N=5` `282.8->282.8 us` (untouched), **`N=8` `531.23->408.72 us` (`1.77->2.30 TF, +30.0%`)**.
     - Warmed paired ABBA `llama-bench` (`NV_OPT_Q8_SHFLX=0` vs `1`, `2xP100 250W -sm tensor -fa 1 -b 512 -ub 512 -t 8 -r 5`):
-      - `Qwen4 UD-IQ1_S`: `pp4/5/6/8` flat (`±0.2%`, `M~288` stays on `mul_mat_vec_q`).
+      - `Qwen4 UD-IQ1_S`: `pp4/5/6/8` flat (`+/-0.2%`, `M~288` stays on `mul_mat_vec_q`).
       - `Qwen4 UD-Q4_K_M`: `pp4` `222.88->222.22 t/s` (`-0.30%`, untouched), **`pp8` `308.71->310.70 t/s (+0.65%)`** (`A1=308.83, B1=310.48, B2=310.92, A2=308.58`).
 
 - **`FP8` `r1k8` `launch_bounds(128,4)` Fix (`fp8_gemm_r1k8_sm60`, 2026-12-20, KEPT)**:
@@ -782,7 +782,7 @@
 - **Bugfix: `nv130-fattn-gemm.cu:488` `invalid configuration argument` crash (2026-12-20, KEPT)**:
   - Root cause: `nv130_fa_accum_o` placed `total_cols = n_q_h * NQ` on `grid_a.y` (`maxGridSize[1] = 65535`). On `test-backend-ops perf -o FLASH_ATTN_EXT` (`nh=16, nb=5776`), `total_cols = 92416 > 65535`.
   - Fix (`ggml/src/ggml-cuda/nv130-fattn-gemm.cu:313,479`): swapped `grid_a` axes so `col = blockIdx.x` and `d2` chunk = `blockIdx.y`.
-  - Verification: `test-backend-ops test -o FLASH_ATTN_EXT -p "type_K=f16"` **`2003/2003 PASS`**; full `test-backend-ops perf -o FLASH_ATTN_EXT` **`2/2 backends passed — OK`**.
+  - Verification: `test-backend-ops test -o FLASH_ATTN_EXT -p "type_K=f16"` **`2003/2003 PASS`**; full `test-backend-ops perf -o FLASH_ATTN_EXT` **`2/2 backends passed -- OK`**.
 
 - **`IQ4_XS` `iq4_eval_b32_sm60` `3x LDG.64` Coalescing (2026-12-20, KEPT)**:
   - Root cause: `nsys` on `Qwen4 UD-Q4_K_M pp4` showed `iq4_gemv_warp_hfma2_sm60<2,true,true>` running at `284 GB/s` (`62.77 us`, `3.01 ms`) vs `Q4_K`/`Q5_K`'s `427 GB/s`, issuing 7 scalar/u32 loads per `b32` (`d`, `scales_h`, `scales_l`, 4x `u32 qs`). `block_iq4_xs` is 136 B (8-byte aligned).
@@ -856,7 +856,7 @@
 - **Lossless `backend_sampling` with `--reasoning-budget` (`bins/99_2446f5e`, 2026-12-20, KEPT)**:
   - Root cause: `common/sampling.cpp:436` forced `params.backend_sampling = false` whenever `rbudget != nullptr` (even for `--reasoning-budget 0` passthrough), causing `ctx_tgt` to copy full sharded vocab logits D2H (`1.49 MB` x `36` + `993 KB` x `20` = `11.14 ms / 28 rnd` on `Flash-Next mtp_n2`).
   - Fix (`common/reasoning-budget.{h,cpp}`, `common/sampling.cpp`, `NV_OPT_RBUDGET_BACKEND` default ON): added `common_reasoning_budget_get_forced_token`; when `rbudget` is in `REASONING_BUDGET_FORCING`, `common_sampler_sample` returns the forced token directly before backend/CPU `top_k` sampling (fixes `</think>` falling outside GPU `top_k(40)` and leaking `[Start thinking]`).
-  - Verification: `test-reasoning-budget` **`12/12 OK`**, `test-sampling` **`OK`**, **`think=(0,0)` on 36/36 runs**; `nsys` (`scratch/nsys_fn_rbudget_on.sqlite`) confirmed **`1.49 MB` and `993 KB` D2H copies dropped to `0`**, replaced by `80 B` (`0.43 ms`) — **`18,624x` less D2H per verify round**.
+  - Verification: `test-reasoning-budget` **`12/12 OK`**, `test-sampling` **`OK`**, **`think=(0,0)` on 36/36 runs**; `nsys` (`scratch/nsys_fn_rbudget_on.sqlite`) confirmed **`1.49 MB` and `993 KB` D2H copies dropped to `0`**, replaced by `80 B` (`0.43 ms`) -- **`18,624x` less D2H per verify round**.
   - Paired ABBA (`coding -n 384`, `2xP100 250W -sm tensor`, `--reasoning-budget 0 --backend-sampling`, `NV_OPT_RBUDGET_BACKEND=0` vs `1`):
     - **`Qwen4 UD-Q4_K_XL`**: `none` **`80.1 -> 82.1 t/s (+2.50%, 12.48 -> 12.18 ms/r, -0.30 ms/r)`** (`pp 234.3->245.2 +4.65%`), `mtp_n2` `110.5 -> 113.8 t/s (+2.99%, 21.00->21.18 ms/r)`, `dflash2_n3` **`25.24 -> 24.62 ms/r (-0.62 ms/r, -2.45%)`**.
     - **`Flash-Next Q4_K_M`**: `none` `48.2 -> 48.1 (+0.04 ms/r)`, `mtp_n2` **`74.0 -> 75.0 t/s (+1.35%, 32.57 -> 32.40 ms/r, -0.17 ms/r)`**, `dflash2_n3` **`37.72 -> 37.16 ms/r (-0.57 ms/r, -1.50%)`**.
@@ -900,7 +900,7 @@
     2. `src/models/qwen35.cpp:717` and `src/models/qwen35moe.cpp:696` assigned `res->t_h_nextn = cur` before `ggml_get_rows(ctx0, cur, inp_out_ids)`, causing `GGML_ASSERT(ggml_are_same_layout(src, dst))` whenever `ctx_dft` ran `n_tokens > 1, n_outputs == 1` with `embeddings_nextn_masked=true` (`qwen4exp.cpp:673` already had the fix). Fixed both to match `qwen4exp.cpp`.
   - Opt-in `NV_OPT_MTP_FUSE_CATCHUP=1` (default **OFF**): skips redundant `MTP::process()` catch-up decode on single-seq pure-KV MTP rounds and folds accepted tokens `1..n_acc` + `id_last` into `draft()` step `0` (with `flush_pending()` for `ngram-simple` preemption, `h_out_row=0` for masked `dev_rows`, and `ctx_dft` 2-bucket `sched_no_out` routing for `N=1` vs `N>1`).
   - `nsys` `27B-QAD` (`-n 128`, `150W`, `FUSE=0` vs `1`): **`143,106 -> 139,246` launches (`-3,860`)**, **`4303.00 -> 4228.37 ms` GPU kernel time (`-74.63 ms, -1.73%`)**, **`24,496 -> 23,960` AllReduces (`-536`)**, but `0.5-5 ms` host gaps rose **`151 -> 163`** (`+12` rebuilds from 2-slot `Meta stc_compute[2]`).
-  - Clean ANSI-stripped paired ABBA (`llama-cli -n 384 --temp 0 --reasoning-budget 0`, `150W`, `24/24` runs `0` errors, `ms/r = ml / tg * 1000`, `±0.1%` repeatability, with `ctx_dft` 2-bucket cache):
+  - Clean ANSI-stripped paired ABBA (`llama-cli -n 384 --temp 0 --reasoning-budget 0`, `150W`, `24/24` runs `0` errors, `ms/r = ml / tg * 1000`, `+/-0.1%` repeatability, with `ctx_dft` 2-bucket cache):
     - **`Flash-Next Q4_K_M`**: prose `31.23 -> 30.86 ms/r` (**`-1.20%`**, `dft 3.77->3.68`), code `32.08 -> 31.71 ms/r` (**`-1.15%`**, `dft 3.76->3.81`).
     - **`Qwen4 UD-Q4_K_XL`**: prose `20.26 -> 20.30 ms/r` (`+0.17%`, `dft 2.92->2.98`), code `20.04 -> 20.21 ms/r` (`+0.86%`, `dft 2.93->3.13`).
     - **`Qwen3.8-27B NVFP4-QAD`**: prose `37.87 -> 38.22 ms/r` (`+0.92%`, `dft 5.69->6.02`), code `38.22 -> 38.56 ms/r` (`+0.87%`, `dft 5.68->6.11`).
@@ -959,7 +959,7 @@
     - Routing `NQ=1` `i32_sel` to `fattn-tile` forced full-cache `NVFP4 -> F16` dequant per token (`tg64 @ 196k` `66.94 -> 42.12 t/s`); routing `NQ=1` to `fattn-vec` keeps `NVFP4` in registers and restores/beats `tg64`.
   - **Final implementation (`11 files, +327/-51`)**: `top_k_sel_idx_kernel` in `top-k-mask.cu` emits flat `KV_max`-compatible `I32` `[rows | counts]` (0 B dense `[n_kv, n_tokens]` mask, `0` `compact_mask`), `q_chunk=256` chunking in `qwen4exp.cpp` when `n_pool * n_tokens > 8M` with hoisted chunk views, `fattn-tile` sparse for prefill (`maskh == nullptr`), and `fattn-vec` for `NQ=1` decode. Runtime toggle: `NV_OPT_FA_QSA=0`.
   - **Next `pp2048 @ 200k` bottleneck found (`prof_qsa0_d65k.sqlite`)**: `lightning_indexer_kernel_tile` runs in **`GGML_TYPE_F32`** (`79 ms/step` at `65k`, `~237 ms/step` at `196k`, `mem_idx = 1600 MiB` at `320k`), plus `pool_mask` PCIe upload (`201 MiB/step` at `196k`) and `top_k_radix` (`17 ms/step` at `65k`). Address in Task 02 (compact `kpool` `F16`/`F8` `mem_idx`).
-  - **Gates**: `cuobjdump` `STACK:0 LOCAL:0` (`sm_60/61/75`: `top_k_sel_idx_kernel` `REG:40/40/53`, `flash_attn_ext_vec_hfma2` `nvfp4` `d=256`); `test-backend-ops` `FLASH_ATTN_EXT` `4496/4496` & `TOP_K_MASK` `3/3` PASS; `llama-perplexity` (`README.md`, 2 chunks, `n_ctx=2048`, `nvfp4` KV) `1.8038 ± 0.05791 -> 1.7962 ± 0.05725`; greedy `--temp 0` coherent Python.
+  - **Gates**: `cuobjdump` `STACK:0 LOCAL:0` (`sm_60/61/75`: `top_k_sel_idx_kernel` `REG:40/40/53`, `flash_attn_ext_vec_hfma2` `nvfp4` `d=256`); `test-backend-ops` `FLASH_ATTN_EXT` `4496/4496` & `TOP_K_MASK` `3/3` PASS; `llama-perplexity` (`README.md`, 2 chunks, `n_ctx=2048`, `nvfp4` KV) `1.8038 +/- 0.05791 -> 1.7962 +/- 0.05725`; greedy `--temp 0` coherent Python.
   - **`Qwen4 UD-Q4_K_XL` (`2xP100 150W -sm tensor -fa 1 -ctk/-ctv nvfp4 -b/-ub 2048 -t 8`)**:
     - `d=0`: `pp2048 1807.43 -> 1830.45 (+1.27%)`, `tg64 85.10 -> 85.03 (-0.08%)`.
     - `d=32768`: `pp2048 1551.30 -> 1580.55 (+1.89%)`, `tg64 76.28 -> 77.82 (+2.02%)`.
@@ -1129,7 +1129,7 @@
     - `test-backend-ops` `MUL_MAT type_a=nvfp4`: **`92/92 PASS`**.
     - `nsys` `27B-QAD tg64` (`qad_tg64.sqlite` vs `qad_tg64_t15.sqlite`): `gate_pack` **`101.75 -> 96.41 us (-5.2%, 6.512 -> 6.170 ms/tok)`**; `attn_gate` `splitk2` `28.00 us` (`1.064 ms/tok`) -> `fp4_gemv_hfma2` `28.27 us` (`1.074 ms/tok`); `dev0` **`21.271 -> 20.869 ms/tok (-0.402 ms/tok)`** (`tg64` `42.69 -> 43.52 t/s` under `nsys`).
     - `27B-QAD` `llama-bench` ABBA (`-b 2048 -ub 2048, -p 1 -n 128, r=3`): **`pp1` `43.41 -> 44.25 t/s (+1.92%)`**, **`tg128` `44.82 -> 45.89 t/s (+2.38%, +1.07 t/s)`**.
-  - **Note on next `27B-QAD` bottleneck**: `g=192` `attn_gate` (`8.85 MB`) runs at `28.27 us` (`313 GB/s`) vs `g=320` `ssm_out` (`8.85 MB`) at `22.7 us` (`390 GB/s`) — `mb_fp4_body2.cu` showed `2w x 4r` (`b=64, g=384`) hits `20.49 us` (`432 GB/s`). Also `mul_mat_scale_dense` runs `94x/tok` (`0.384 ms/tok`) after `fp8_mr4`.
+  - **Note on next `27B-QAD` bottleneck**: `g=192` `attn_gate` (`8.85 MB`) runs at `28.27 us` (`313 GB/s`) vs `g=320` `ssm_out` (`8.85 MB`) at `22.7 us` (`390 GB/s`) -- `mb_fp4_body2.cu` showed `2w x 4r` (`b=64, g=384`) hits `20.49 us` (`432 GB/s`). Also `mul_mat_scale_dense` runs `94x/tok` (`0.384 ms/tok`) after `fp8_mr4`.
 
 - **Task 14: Fold `F8_E4M3` Weight Scale into `mmvf` / `mul_mat_vec_f_mr4_sm60` (`118_868fbd0`, code `868fbd083`, 2026-12-21, KEPT)**:
   - **Changes (`2 files, +20/-9`, `ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/mmvf.cu`)**:

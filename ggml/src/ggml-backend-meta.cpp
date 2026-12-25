@@ -3823,8 +3823,16 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
             continue;
         }
         // Gather sibling Q8_0 projections sharing src1 (e.g. wqkv_z + ssm_beta_alpha, Q + K + V).
-        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
+        static const bool opt_meta_q8_gather = []() {
+            const char * g = std::getenv("NV_OPT");
+            if (g && std::strcmp(g, "0") == 0) return false;
+            const char * v = std::getenv("NV_OPT_Q");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
+        if (opt_meta_q8_gather &&
+                cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->type == GGML_TYPE_F32 &&
                 cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[1]->type == GGML_TYPE_F32 &&
+                ggml_get_src_scale(cgraph->nodes[i], 0) == nullptr &&
                 cgraph->nodes[i]->src[0]->ne[1] >= 1024 && (cgraph->nodes[i]->src[0]->ne[0] % 128) == 0 &&
                 cgraph->nodes[i]->src[0]->ne[2] == 1 && cgraph->nodes[i]->src[0]->ne[3] == 1 &&
                 cgraph->nodes[i]->src[1]->ne[2] == 1 && cgraph->nodes[i]->src[1]->ne[3] == 1 &&
@@ -3839,7 +3847,8 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
                 if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
                         cand->src[0]->type != GGML_TYPE_Q8_0 || cand->src[1] != mm0->src[1] ||
                         cand->src[0]->ne[0] != mm0->src[0]->ne[0] ||
-                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1) {
+                        cand->src[0]->ne[2] != 1 || cand->src[0]->ne[3] != 1 ||
+                        ggml_get_src_scale(cand, 0) != nullptr) {
                     continue;
                 }
                 if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&

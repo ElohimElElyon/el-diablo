@@ -2720,37 +2720,6 @@ static __device__ __forceinline__ void qk_decode_hdr_sm60(
         m1  = u2f_nocvt((lo & ((sz >> 8) & 63u)) | (hi & (((sw >> 12) & 0xFu) | ((sz >> 10) & 0x30u))));
     }
 }
-
-static __device__ __forceinline__ void qk_load_y_sb_sm60(
-        const float * yp, int y0_off, float scale_mul,
-        half2 yh0[4], half2 yh1[4], float & amax_s, float & sum_y0, float & sum_y1) {
-    const float4 f00 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off +  0));
-    const float4 f01 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off +  4));
-    const float4 f10 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 32));
-    const float4 f11 = __ldg(reinterpret_cast<const float4 *>(yp + y0_off + 36));
-
-    const float amax0 = fmaxf(
-        fmaxf(fmaxf(fabsf(f00.x), fabsf(f00.y)), fmaxf(fabsf(f00.z), fabsf(f00.w))),
-        fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)), fmaxf(fabsf(f01.z), fabsf(f01.w))));
-    const float amax1 = fmaxf(
-        fmaxf(fmaxf(fabsf(f10.x), fabsf(f10.y)), fmaxf(fabsf(f10.z), fabsf(f10.w))),
-        fmaxf(fmaxf(fabsf(f11.x), fabsf(f11.y)), fmaxf(fabsf(f11.z), fabsf(f11.w))));
-    const float amax = fmaxf(amax0, amax1);
-    const float inv  = (amax > 1e-30f) ? __fdividef(32768.0f, amax) : 0.0f;
-    amax_s = scale_mul * amax;
-    sum_y0 = (f00.x + f00.y + f00.z + f00.w) + (f01.x + f01.y + f01.z + f01.w);
-    sum_y1 = (f10.x + f10.y + f10.z + f10.w) + (f11.x + f11.y + f11.z + f11.w);
-
-    yh0[0] = __float22half2_rn(make_float2(f00.x * inv, f00.z * inv));
-    yh0[1] = __float22half2_rn(make_float2(f00.y * inv, f00.w * inv));
-    yh0[2] = __float22half2_rn(make_float2(f01.x * inv, f01.z * inv));
-    yh0[3] = __float22half2_rn(make_float2(f01.y * inv, f01.w * inv));
-
-    yh1[0] = __float22half2_rn(make_float2(f10.x * inv, f10.z * inv));
-    yh1[1] = __float22half2_rn(make_float2(f10.y * inv, f10.w * inv));
-    yh1[2] = __float22half2_rn(make_float2(f11.x * inv, f11.z * inv));
-    yh1[3] = __float22half2_rn(make_float2(f11.y * inv, f11.w * inv));
-}
 #endif
 
 // Specialized n_sb == 1 (ne00 == 256, e.g. TP-sharded MoE down_proj): 8 lanes/row -> 8 rows/CTA, 100% active lanes, in-CTA SMEM Y-pack (zero pack launch).

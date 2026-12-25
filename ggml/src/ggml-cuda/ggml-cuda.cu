@@ -1303,6 +1303,10 @@ const void * ggml_cuda_get_router_f16_weight(const ggml_tensor * t, cudaStream_t
     if (it != ctx->router_f16_cache.end()) {
         return it->second;
     }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
     ggml_cuda_set_device(ctx->device);
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (256ULL << 20)) {

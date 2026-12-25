@@ -1337,12 +1337,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    static const int64_t opt_moe_topk = []() {
-        const char * e = std::getenv("NV_MOE_TOPK");
-        return e ? (int64_t) std::atoi(e) : 0;
-    }();
-    const int64_t k_used = (opt_moe_topk > 0 && opt_moe_topk <= n_expert) ? opt_moe_topk : n_expert_used;
-
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1350,7 +1344,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, k_used,
+            n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,

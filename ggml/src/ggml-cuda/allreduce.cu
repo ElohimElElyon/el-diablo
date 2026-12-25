@@ -413,6 +413,7 @@ struct ggml_cuda_ar_pipeline {
     bool     p2p_ok;
     int      ar_mode;        // 1 = 2-kernel direct P2P FP16, 2 = upstream chunked/copy
     bool     last_used_copy_engine;
+    bool     last_used_small_p2p;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -795,6 +796,14 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
     // stays pure-copy and avoids an in-stream copy->compute engine switch every
     // AR.  dev_tmp is single-buffered: the AR stream waits cross-stream on the
     // prior AR's add_kernel-done event before overwriting it.
+    if (p->last_used_small_p2p) {
+        for (int i = 0; i < 2; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
+        }
+        p->dev_tmp_kernel_done_valid = true;
+        p->last_used_small_p2p       = false;
+    }
     for (int i = 0; i < 2; ++i) {
         const int peer = 1 - i;
         ggml_cuda_set_device(p->devices[i]);
@@ -937,11 +946,21 @@ bool ggml_cuda_ar_allreduce(
                 ? (int64_t) (slot_half_bytes / sizeof(ggml_cuda_ar_q8_0_blk)) * 32
                 : (int64_t) (slot_half_bytes / sizeof(half));
             const int n_sub = 4;
+            const bool fence_small_p2p = p->last_used_small_p2p;
+            if (fence_small_p2p) {
+                for (int i = 0; i < n; ++i) {
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    ggml_cuda_set_device(p->devices[i]);
+                    CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx->stream()));
+                }
+                p->dev_tmp_kernel_done_valid = true;
+                p->last_used_small_p2p       = false;
+            }
             for (int64_t off = 0; off < ne; off += slot_cap_elems) {
                 const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
                 const int slot = ggml_cuda_ar_acquire_slot(p).slot;
                 const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
-                const bool wait_copy = (off == 0) && p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
+                const bool wait_copy = (off == 0) && (p->last_used_copy_engine || fence_small_p2p) && p->dev_tmp_kernel_done_valid;
                 const int align_e = use_q8 ? 32 : 4;
                 const int sub_base = ((chunk_ne / n_sub) / align_e) * align_e;
 
@@ -981,6 +1000,9 @@ bool ggml_cuda_ar_allreduce(
                         }
                         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c * 2], stream));
                         CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[i][slot].cpy[c * 2], 0));
+                        if (c == 0 && wait_copy) {
+                            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[peer], 0));
+                        }
                         CUDA_CHECK(cudaMemcpyPeerAsync(peer_ptr, p->devices[peer], loc_ptr, p->devices[i], sub_bytes, p->streams[i]));
                         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c * 2 + 1], p->streams[i]));
                     }
@@ -1065,6 +1087,7 @@ bool ggml_cuda_ar_allreduce(
                 CUDA_CHECK(cudaGetLastError());
             }
             p->dev_tmp_kernel_done_valid = false;
+            p->last_used_small_p2p       = true;
         }
         return true;
     }
