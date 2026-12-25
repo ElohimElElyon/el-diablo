@@ -328,6 +328,10 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
         }
         return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
     }
+    if (nv_is_130(cc)) {
+        // NV130 D=256 ncols=8 (Qwen4 QSA): full-row K/V bursts (nbatch_K=256, nbatch_fa=32, 3 CTAs/SM, 21.5 KB SMEM).
+        GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 3,  32, 256)
+    }
     if (fast_fp16_available(cc)) {
         return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
     }
@@ -342,6 +346,9 @@ static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config(const int D
     return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
 #endif // RDNA
 #else
+#if NV130
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256,  8, 256, 3,  32, 256)
+#endif
 #ifdef FAST_FP16_AVAILABLE
     return ggml_cuda_fattn_tile_get_config_nvidia_fp16(DKQ, DV, ncols);
 #else
