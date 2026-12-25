@@ -794,8 +794,11 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
 }
 
 // NV130 (sm_60) & NV134 (sm_61) pure-FP32 chunked WY prefill kernel for S_v=128, !KDA, !keep_rs.
-// Processes C=16 tokens per chunk over V=64 value columns per block (2 blocks/head -> 1 wave up to H=48)
-// using 4-pass D_tile=32 staging (31,616 B smem -> 2 blocks/SM) and register-resident base_out.
+// Processes C=16 tokens per chunk over V value columns per block using 4-pass D_tile=32 staging
+// and register-resident base_out.
+// THREE_SLICE=false: V=64 (2 blocks/head -> 32 blocks for H=16, 48 blocks for H=24).
+// THREE_SLICE=true:  3 uneven slices V=(48,40,40) (3 blocks/head -> 48 blocks for H=16, <=56 SMs, 1 CTA/SM).
+template <bool THREE_SLICE>
 static __global__ void __launch_bounds__(256, 2)
 gdn_chunked_f32_sm60(const float * __restrict__ q,
                      const float * __restrict__ k,
@@ -820,15 +823,17 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
                      const uint3                rq3_magic,
                      float                      scale) {
 #if NV130 || NV134
-    constexpr int D = 128;
-    constexpr int C = 16;
-    constexpr int V = 64;
+    constexpr int D   = 128;
+    constexpr int C   = 16;
+    constexpr int V   = THREE_SLICE ? 48 : 64; // max V columns per CTA
+    constexpr int NV  = V / 8;                 // 6 (3-slice) or 8 (2-slice) rows per warp
+    constexpr int NVP = V / 16;                // 3 (3-slice) or 4 (2-slice) tiles per thread in step 2b/5
 
     struct alignas(16) smem_t {
         float Q_f[C][130]; // float2-aligned, stride 130 (2 mod 32) -> bank-conflict-free LDS.64
         float K_f[C][130];
         union {
-            float S_f[V][34]; // 64*34*4 = 8704 B, stride 34 (2 mod 32) -> bank-conflict-free LDS.64
+            float S_f[V][34]; // stride 34 (2 mod 32) -> bank-conflict-free LDS.64
             struct {
                 float W[C][C];
                 float U[C][V];
@@ -845,10 +850,11 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
     const int lane = threadIdx.x; // 0..31
     const int warp = threadIdx.y; // 0..7
 
-    const int slice = blockIdx.x; // 0..1
+    const int slice = blockIdx.x; // 0..1 (2-slice) or 0..2 (3-slice)
     const int h     = blockIdx.y;
     const int seq   = blockIdx.z;
-    const int v0    = slice * V;
+    const int v0    = THREE_SLICE ? (slice == 0 ? 0 : (slice == 1 ? 48 : 88)) : (slice * 64);
+    const int v_len = THREE_SLICE ? (slice == 0 ? 48 : 40) : 64;
 
     const uint32_t iq1 = fastmodulo((uint32_t) h, neqk1_magic);
     const uint32_t iq3 = fastdiv((uint32_t) seq, rq3_magic);
@@ -861,21 +867,25 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
     const float * b_base = beta + (int64_t) seq * sb3 + (int64_t) h * sb1;
     float *       out    = dst + ((int64_t) seq * n_tokens * H + h) * D + v0;
 
-    // Persistent 4x8 FP32 state tile: d = lane*4..lane*4+3, vc = warp*8..warp*8+7.
+    // Persistent 4xNV FP32 state tile: d = lane*4..lane*4+3, vc = warp*NV..warp*NV+NV-1.
     const int sd = lane * 4;
-    const int sv = warp * 8;
-    float st[8][4];
+    const int sv = warp * NV;
+    float st[NV][4];
     {
         const float * s_in = curr_state + soff;
         const bool s_in_aligned = ((((uintptr_t) s_in) & 15) == 0);
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-            const float * p = s_in + (v0 + sv + c) * D + sd;
-            if (s_in_aligned) {
-                const float4 f4 = *reinterpret_cast<const float4 *>(p);
-                st[c][0] = f4.x; st[c][1] = f4.y; st[c][2] = f4.z; st[c][3] = f4.w;
+        for (int c = 0; c < NV; ++c) {
+            if (!THREE_SLICE || sv + c < v_len) {
+                const float * p = s_in + (v0 + sv + c) * D + sd;
+                if (s_in_aligned) {
+                    const float4 f4 = *reinterpret_cast<const float4 *>(p);
+                    st[c][0] = f4.x; st[c][1] = f4.y; st[c][2] = f4.z; st[c][3] = f4.w;
+                } else {
+                    st[c][0] = p[0]; st[c][1] = p[1]; st[c][2] = p[2]; st[c][3] = p[3];
+                }
             } else {
-                st[c][0] = p[0]; st[c][1] = p[1]; st[c][2] = p[2]; st[c][3] = p[3];
+                st[c][0] = 0.0f; st[c][1] = 0.0f; st[c][2] = 0.0f; st[c][3] = 0.0f;
             }
         }
     }
@@ -993,23 +1003,29 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
             }
         }
 
-        // 2b. Project KS = K@S (warps 0..3) and QS = Q@S (warps 4..7) in 4 D_tile=32 passes, 2x4 tile/thread.
-        float f00 = 0.0f, f01 = 0.0f, f02 = 0.0f, f03 = 0.0f;
-        float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f, f13 = 0.0f;
+        // 2b. Project KS = K@S (warps 0..3) and QS = Q@S (warps 4..7) in 4 D_tile=32 passes, 2xNVP tile/thread.
+        float f0[NVP];
+        float f1[NVP];
+#pragma unroll
+        for (int p = 0; p < NVP; ++p) {
+            f0[p] = 0.0f;
+            f1[p] = 0.0f;
+        }
         {
             const float2 * m0p = reinterpret_cast<const float2 *>(is_q ? s.Q_f[pt0] : s.K_f[pt0]);
             const float2 * m1p = reinterpret_cast<const float2 *>(is_q ? s.Q_f[pt1] : s.K_f[pt1]);
-            const float2 * s0p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 +  0]);
-            const float2 * s1p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 16]);
-            const float2 * s2p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 32]);
-            const float2 * s3p = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + 48]);
+            const float2 * sp[NVP];
+#pragma unroll
+            for (int p = 0; p < NVP; ++p) {
+                sp[p] = reinterpret_cast<const float2 *>(s.scratch.S_f[vc0 + p * 16]);
+            }
 
 #pragma unroll 1
             for (int pass = 0; pass < 4; ++pass) {
                 if ((lane >> 3) == pass) {
                     const int sd_lo = (lane & 7) * 4;
 #pragma unroll
-                    for (int c = 0; c < 8; ++c) {
+                    for (int c = 0; c < NV; ++c) {
                         *reinterpret_cast<float2 *>(&s.scratch.S_f[sv + c][sd_lo + 0]) = make_float2(st[c][0], st[c][1]);
                         *reinterpret_cast<float2 *>(&s.scratch.S_f[sv + c][sd_lo + 2]) = make_float2(st[c][2], st[c][3]);
                     }
@@ -1021,24 +1037,18 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
                 for (int i = 0; i < 16; ++i) {
                     const float2 m0 = m0p[m_off + i];
                     const float2 m1 = m1p[m_off + i];
-                    const float2 sv0 = s0p[i];
-                    const float2 sv1 = s1p[i];
-                    const float2 sv2 = s2p[i];
-                    const float2 sv3 = s3p[i];
-                    f00 = fmaf(m0.x, sv0.x, f00); f00 = fmaf(m0.y, sv0.y, f00);
-                    f01 = fmaf(m0.x, sv1.x, f01); f01 = fmaf(m0.y, sv1.y, f01);
-                    f02 = fmaf(m0.x, sv2.x, f02); f02 = fmaf(m0.y, sv2.y, f02);
-                    f03 = fmaf(m0.x, sv3.x, f03); f03 = fmaf(m0.y, sv3.y, f03);
-                    f10 = fmaf(m1.x, sv0.x, f10); f10 = fmaf(m1.y, sv0.y, f10);
-                    f11 = fmaf(m1.x, sv1.x, f11); f11 = fmaf(m1.y, sv1.y, f11);
-                    f12 = fmaf(m1.x, sv2.x, f12); f12 = fmaf(m1.y, sv2.y, f12);
-                    f13 = fmaf(m1.x, sv3.x, f13); f13 = fmaf(m1.y, sv3.y, f13);
+#pragma unroll
+                    for (int p = 0; p < NVP; ++p) {
+                        const float2 svp = sp[p][i];
+                        f0[p] = fmaf(m0.x, svp.x, f0[p]); f0[p] = fmaf(m0.y, svp.y, f0[p]);
+                        f1[p] = fmaf(m1.x, svp.x, f1[p]); f1[p] = fmaf(m1.y, svp.y, f1[p]);
+                    }
                 }
                 __syncthreads();
             }
         }
 
-        // Convert KS -> delta in smem; keep QS * decay * scale (base_out) in f00..f13 registers for warps 4..7.
+        // Convert KS -> delta in smem; keep QS * decay * scale (base_out) in f0/f1 registers for warps 4..7.
         {
             const float d0 = expf(s.prefix[pt0]);
             const float d1 = expf(s.prefix[pt1]);
@@ -1049,19 +1059,20 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
                 const float * vp1 = v_base + (t0 + pt1) * sv2 + vc0;
                 const bool vld0 = (pt0 < valid);
                 const bool vld1 = (pt1 < valid);
-                s.delta[pt0][vc0 +  0] = vld0 ? (b0 * (vp0[ 0] - d0 * f00)) : 0.0f;
-                s.delta[pt0][vc0 + 16] = vld0 ? (b0 * (vp0[16] - d0 * f01)) : 0.0f;
-                s.delta[pt0][vc0 + 32] = vld0 ? (b0 * (vp0[32] - d0 * f02)) : 0.0f;
-                s.delta[pt0][vc0 + 48] = vld0 ? (b0 * (vp0[48] - d0 * f03)) : 0.0f;
-                s.delta[pt1][vc0 +  0] = vld1 ? (b1 * (vp1[ 0] - d1 * f10)) : 0.0f;
-                s.delta[pt1][vc0 + 16] = vld1 ? (b1 * (vp1[16] - d1 * f11)) : 0.0f;
-                s.delta[pt1][vc0 + 32] = vld1 ? (b1 * (vp1[32] - d1 * f12)) : 0.0f;
-                s.delta[pt1][vc0 + 48] = vld1 ? (b1 * (vp1[48] - d1 * f13)) : 0.0f;
+#pragma unroll
+                for (int p = 0; p < NVP; ++p) {
+                    const bool col_ok = !THREE_SLICE || (vc0 + p * 16 < v_len);
+                    s.delta[pt0][vc0 + p * 16] = (vld0 && col_ok) ? (b0 * (vp0[p * 16] - d0 * f0[p])) : 0.0f;
+                    s.delta[pt1][vc0 + p * 16] = (vld1 && col_ok) ? (b1 * (vp1[p * 16] - d1 * f1[p])) : 0.0f;
+                }
             } else {
                 const float s0 = (pt0 < valid) ? (d0 * scale) : 0.0f;
                 const float s1 = (pt1 < valid) ? (d1 * scale) : 0.0f;
-                f00 *= s0; f01 *= s0; f02 *= s0; f03 *= s0;
-                f10 *= s1; f11 *= s1; f12 *= s1; f13 *= s1;
+#pragma unroll
+                for (int p = 0; p < NVP; ++p) {
+                    f0[p] *= s0;
+                    f1[p] *= s1;
+                }
             }
         }
 
@@ -1082,44 +1093,59 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
         }
         __syncthreads();
 
-        // 4. U = W @ delta (256 threads x 4 outputs/thread).
+        // 4. U = W @ delta.
+        const bool hi_u = (!THREE_SLICE) || (lane < 16);
 #pragma unroll 1
         for (int j = 0; j < 2; ++j) {
             const int t = warp * 2 + j;
             float u0 = 0.0f, u1 = 0.0f;
             for (int i = 0; i <= t; ++i) {
                 const float wti = s.scratch.post.W[t][i];
-                u0 = fmaf(wti, s.delta[i][lane],      u0);
-                u1 = fmaf(wti, s.delta[i][lane + 32], u1);
+                u0 = fmaf(wti, s.delta[i][lane], u0);
+                if (hi_u) {
+                    u1 = fmaf(wti, s.delta[i][lane + 32], u1);
+                }
             }
-            s.scratch.post.U[t][lane]      = u0;
-            s.scratch.post.U[t][lane + 32] = u1;
+            s.scratch.post.U[t][lane] = u0;
+            if (hi_u) {
+                s.scratch.post.U[t][lane + 32] = u1;
+            }
         }
         __syncthreads();
 
-        // 5. Output out = base_out + P @ U (warps 4..7 already hold base_out in f00..f13).
+        // 5. Output out = base_out + P @ U (warps 4..7 already hold base_out in f0/f1).
         if (is_q) {
             if (pt0 < valid) {
                 for (int i = 0; i <= pt0; ++i) {
                     const float pti = s.P[pt0][i];
-                    f00 = fmaf(pti, s.scratch.post.U[i][vc0 +  0], f00);
-                    f01 = fmaf(pti, s.scratch.post.U[i][vc0 + 16], f01);
-                    f02 = fmaf(pti, s.scratch.post.U[i][vc0 + 32], f02);
-                    f03 = fmaf(pti, s.scratch.post.U[i][vc0 + 48], f03);
+#pragma unroll
+                    for (int p = 0; p < NVP; ++p) {
+                        f0[p] = fmaf(pti, s.scratch.post.U[i][vc0 + p * 16], f0[p]);
+                    }
                 }
                 float * op0 = out + (t0 + pt0) * H * D + vc0;
-                op0[ 0] = f00; op0[16] = f01; op0[32] = f02; op0[48] = f03;
+#pragma unroll
+                for (int p = 0; p < NVP; ++p) {
+                    if (!THREE_SLICE || (vc0 + p * 16 < v_len)) {
+                        op0[p * 16] = f0[p];
+                    }
+                }
             }
             if (pt1 < valid) {
                 for (int i = 0; i <= pt1; ++i) {
                     const float pti = s.P[pt1][i];
-                    f10 = fmaf(pti, s.scratch.post.U[i][vc0 +  0], f10);
-                    f11 = fmaf(pti, s.scratch.post.U[i][vc0 + 16], f11);
-                    f12 = fmaf(pti, s.scratch.post.U[i][vc0 + 32], f12);
-                    f13 = fmaf(pti, s.scratch.post.U[i][vc0 + 48], f13);
+#pragma unroll
+                    for (int p = 0; p < NVP; ++p) {
+                        f1[p] = fmaf(pti, s.scratch.post.U[i][vc0 + p * 16], f1[p]);
+                    }
                 }
                 float * op1 = out + (t0 + pt1) * H * D + vc0;
-                op1[ 0] = f10; op1[16] = f11; op1[32] = f12; op1[48] = f13;
+#pragma unroll
+                for (int p = 0; p < NVP; ++p) {
+                    if (!THREE_SLICE || (vc0 + p * 16 < v_len)) {
+                        op1[p * 16] = f1[p];
+                    }
+                }
             }
         }
         __syncthreads();
@@ -1130,15 +1156,17 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
         for (int j = 0; j < 2; ++j) {
             const int t = warp * 2 + j;
             const float dec = (t < valid) ? expf(g_end - s.prefix[t]) : 0.0f;
-            s.scratch.post.U[t][lane]      *= dec;
-            s.scratch.post.U[t][lane + 32] *= dec;
+            s.scratch.post.U[t][lane] *= dec;
+            if (hi_u) {
+                s.scratch.post.U[t][lane + 32] *= dec;
+            }
         }
         __syncthreads();
 
-        // 6. State update S = exp(g_end) * S + K^T @ U_dec (4x8 FP32 outer product).
+        // 6. State update S = exp(g_end) * S + K^T @ U_dec (4xNV FP32 outer product).
         const float chunk_decay = expf(g_end);
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
+        for (int c = 0; c < NV; ++c) {
             st[c][0] *= chunk_decay;
             st[c][1] *= chunk_decay;
             st[c][2] *= chunk_decay;
@@ -1148,24 +1176,42 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
         for (int t = 0; t < C; ++t) {
             const float2 k0 = *reinterpret_cast<const float2 *>(&s.K_f[t][sd + 0]);
             const float2 k1 = *reinterpret_cast<const float2 *>(&s.K_f[t][sd + 2]);
-            const float4 u0 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 0]);
-            const float4 u1 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 4]);
-            st[0][0] = fmaf(k0.x, u0.x, st[0][0]); st[0][1] = fmaf(k0.y, u0.x, st[0][1]);
-            st[0][2] = fmaf(k1.x, u0.x, st[0][2]); st[0][3] = fmaf(k1.y, u0.x, st[0][3]);
-            st[1][0] = fmaf(k0.x, u0.y, st[1][0]); st[1][1] = fmaf(k0.y, u0.y, st[1][1]);
-            st[1][2] = fmaf(k1.x, u0.y, st[1][2]); st[1][3] = fmaf(k1.y, u0.y, st[1][3]);
-            st[2][0] = fmaf(k0.x, u0.z, st[2][0]); st[2][1] = fmaf(k0.y, u0.z, st[2][1]);
-            st[2][2] = fmaf(k1.x, u0.z, st[2][2]); st[2][3] = fmaf(k1.y, u0.z, st[2][3]);
-            st[3][0] = fmaf(k0.x, u0.w, st[3][0]); st[3][1] = fmaf(k0.y, u0.w, st[3][1]);
-            st[3][2] = fmaf(k1.x, u0.w, st[3][2]); st[3][3] = fmaf(k1.y, u0.w, st[3][3]);
-            st[4][0] = fmaf(k0.x, u1.x, st[4][0]); st[4][1] = fmaf(k0.y, u1.x, st[4][1]);
-            st[4][2] = fmaf(k1.x, u1.x, st[4][2]); st[4][3] = fmaf(k1.y, u1.x, st[4][3]);
-            st[5][0] = fmaf(k0.x, u1.y, st[5][0]); st[5][1] = fmaf(k0.y, u1.y, st[5][1]);
-            st[5][2] = fmaf(k1.x, u1.y, st[5][2]); st[5][3] = fmaf(k1.y, u1.y, st[5][3]);
-            st[6][0] = fmaf(k0.x, u1.z, st[6][0]); st[6][1] = fmaf(k0.y, u1.z, st[6][1]);
-            st[6][2] = fmaf(k1.x, u1.z, st[6][2]); st[6][3] = fmaf(k1.y, u1.z, st[6][3]);
-            st[7][0] = fmaf(k0.x, u1.w, st[7][0]); st[7][1] = fmaf(k0.y, u1.w, st[7][1]);
-            st[7][2] = fmaf(k1.x, u1.w, st[7][2]); st[7][3] = fmaf(k1.y, u1.w, st[7][3]);
+            if constexpr (NV == 6) {
+                const float2 u0 = *reinterpret_cast<const float2 *>(&s.scratch.post.U[t][sv + 0]);
+                const float2 u1 = *reinterpret_cast<const float2 *>(&s.scratch.post.U[t][sv + 2]);
+                const float2 u2 = *reinterpret_cast<const float2 *>(&s.scratch.post.U[t][sv + 4]);
+                st[0][0] = fmaf(k0.x, u0.x, st[0][0]); st[0][1] = fmaf(k0.y, u0.x, st[0][1]);
+                st[0][2] = fmaf(k1.x, u0.x, st[0][2]); st[0][3] = fmaf(k1.y, u0.x, st[0][3]);
+                st[1][0] = fmaf(k0.x, u0.y, st[1][0]); st[1][1] = fmaf(k0.y, u0.y, st[1][1]);
+                st[1][2] = fmaf(k1.x, u0.y, st[1][2]); st[1][3] = fmaf(k1.y, u0.y, st[1][3]);
+                st[2][0] = fmaf(k0.x, u1.x, st[2][0]); st[2][1] = fmaf(k0.y, u1.x, st[2][1]);
+                st[2][2] = fmaf(k1.x, u1.x, st[2][2]); st[2][3] = fmaf(k1.y, u1.x, st[2][3]);
+                st[3][0] = fmaf(k0.x, u1.y, st[3][0]); st[3][1] = fmaf(k0.y, u1.y, st[3][1]);
+                st[3][2] = fmaf(k1.x, u1.y, st[3][2]); st[3][3] = fmaf(k1.y, u1.y, st[3][3]);
+                st[4][0] = fmaf(k0.x, u2.x, st[4][0]); st[4][1] = fmaf(k0.y, u2.x, st[4][1]);
+                st[4][2] = fmaf(k1.x, u2.x, st[4][2]); st[4][3] = fmaf(k1.y, u2.x, st[4][3]);
+                st[5][0] = fmaf(k0.x, u2.y, st[5][0]); st[5][1] = fmaf(k0.y, u2.y, st[5][1]);
+                st[5][2] = fmaf(k1.x, u2.y, st[5][2]); st[5][3] = fmaf(k1.y, u2.y, st[5][3]);
+            } else {
+                const float4 u0 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 0]);
+                const float4 u1 = *reinterpret_cast<const float4 *>(&s.scratch.post.U[t][sv + 4]);
+                st[0][0] = fmaf(k0.x, u0.x, st[0][0]); st[0][1] = fmaf(k0.y, u0.x, st[0][1]);
+                st[0][2] = fmaf(k1.x, u0.x, st[0][2]); st[0][3] = fmaf(k1.y, u0.x, st[0][3]);
+                st[1][0] = fmaf(k0.x, u0.y, st[1][0]); st[1][1] = fmaf(k0.y, u0.y, st[1][1]);
+                st[1][2] = fmaf(k1.x, u0.y, st[1][2]); st[1][3] = fmaf(k1.y, u0.y, st[1][3]);
+                st[2][0] = fmaf(k0.x, u0.z, st[2][0]); st[2][1] = fmaf(k0.y, u0.z, st[2][1]);
+                st[2][2] = fmaf(k1.x, u0.z, st[2][2]); st[2][3] = fmaf(k1.y, u0.z, st[2][3]);
+                st[3][0] = fmaf(k0.x, u0.w, st[3][0]); st[3][1] = fmaf(k0.y, u0.w, st[3][1]);
+                st[3][2] = fmaf(k1.x, u0.w, st[3][2]); st[3][3] = fmaf(k1.y, u0.w, st[3][3]);
+                st[4][0] = fmaf(k0.x, u1.x, st[4][0]); st[4][1] = fmaf(k0.y, u1.x, st[4][1]);
+                st[4][2] = fmaf(k1.x, u1.x, st[4][2]); st[4][3] = fmaf(k1.y, u1.x, st[4][3]);
+                st[5][0] = fmaf(k0.x, u1.y, st[5][0]); st[5][1] = fmaf(k0.y, u1.y, st[5][1]);
+                st[5][2] = fmaf(k1.x, u1.y, st[5][2]); st[5][3] = fmaf(k1.y, u1.y, st[5][3]);
+                st[6][0] = fmaf(k0.x, u1.z, st[6][0]); st[6][1] = fmaf(k0.y, u1.z, st[6][1]);
+                st[6][2] = fmaf(k1.x, u1.z, st[6][2]); st[6][3] = fmaf(k1.y, u1.z, st[6][3]);
+                st[7][0] = fmaf(k0.x, u1.w, st[7][0]); st[7][1] = fmaf(k0.y, u1.w, st[7][1]);
+                st[7][2] = fmaf(k1.x, u1.w, st[7][2]); st[7][3] = fmaf(k1.y, u1.w, st[7][3]);
+            }
         }
         __syncthreads();
     }
@@ -1173,12 +1219,14 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
     float * s_out = state_out + soff;
     const bool s_out_aligned = ((((uintptr_t) s_out) & 15) == 0);
 #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-        float * p = s_out + (v0 + sv + c) * D + sd;
-        if (s_out_aligned) {
-            *reinterpret_cast<float4 *>(p) = make_float4(st[c][0], st[c][1], st[c][2], st[c][3]);
-        } else {
-            p[0] = st[c][0]; p[1] = st[c][1]; p[2] = st[c][2]; p[3] = st[c][3];
+    for (int c = 0; c < NV; ++c) {
+        if (!THREE_SLICE || sv + c < v_len) {
+            float * p = s_out + (v0 + sv + c) * D + sd;
+            if (s_out_aligned) {
+                *reinterpret_cast<float4 *>(p) = make_float4(st[c][0], st[c][1], st[c][2], st[c][3]);
+            } else {
+                p[0] = st[c][0]; p[1] = st[c][1]; p[2] = st[c][2]; p[3] = st[c][3];
+            }
         }
     }
 #else
@@ -1475,12 +1523,25 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
         const uint3 neqk1_magic = init_fastdiv_values(neqk1);
         const uint3 rq3_magic   = init_fastdiv_values(rq3);
-        const dim3 grid_dims(2, H, n_seqs);
         const dim3 block_dims(32, 8, 1);
-        gdn_chunked_f32_sm60<<<grid_dims, block_dims, 0, stream>>>(
-            q_d, k_d, v_d, g_d, b_d, chunk_state_in, dst_d, state_d,
-            H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-            neqk1_magic, rq3_magic, scale);
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        static const bool opt_gdn_3s = []() {
+            const char * v = std::getenv("NV_OPT_GDN_3S");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
+        if (opt_gdn_3s && H * n_seqs * 3 <= nsm) {
+            const dim3 grid_dims(3, H, n_seqs);
+            gdn_chunked_f32_sm60<true><<<grid_dims, block_dims, 0, stream>>>(
+                q_d, k_d, v_d, g_d, b_d, chunk_state_in, dst_d, state_d,
+                H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                neqk1_magic, rq3_magic, scale);
+        } else {
+            const dim3 grid_dims(2, H, n_seqs);
+            gdn_chunked_f32_sm60<false><<<grid_dims, block_dims, 0, stream>>>(
+                q_d, k_d, v_d, g_d, b_d, chunk_state_in, dst_d, state_d,
+                H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+                neqk1_magic, rq3_magic, scale);
+        }
         return;
     }
     if (nv_opt_gdn() && (nv_is_130(cc) || nv_is_134(cc)) && S_v == 128 && !kda && !keep_rs) {

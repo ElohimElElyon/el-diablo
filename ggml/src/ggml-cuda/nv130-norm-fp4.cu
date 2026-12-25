@@ -5641,26 +5641,35 @@ int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
     if (i + 3 >= cgraph->n_nodes) {
         return 0;
     }
-    static const ggml_op ops4[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
-    static const ggml_op ops5[5] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
-    int out_idx = i + 3;
-    int n_skip  = 3;
-    const ggml_tensor * un = nullptr;
-    if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out_idx, 1)) {
-        un = cgraph->nodes[i + 2];
-    } else if (i + 4 < cgraph->n_nodes) {
-        out_idx = i + 4;
-        if (!ggml_can_fuse_subgraph(cgraph, i, 5, ops5, &out_idx, 1)) {
-            return 0;
-        }
-        un = cgraph->nodes[i + 3];
-        if (un->src[0] != cgraph->nodes[i + 2]) {
-            return 0;
-        }
-        n_skip = 4;
-    } else {
+    int n_views = 0;
+    while (n_views < 3 && i + 2 + n_views < cgraph->n_nodes &&
+           (cgraph->nodes[i + 2 + n_views]->op == GGML_OP_VIEW ||
+            cgraph->nodes[i + 2 + n_views]->op == GGML_OP_RESHAPE)) {
+        ++n_views;
+    }
+    const int un_idx  = i + 2 + n_views;
+    const int out_idx = i + 3 + n_views;
+    if (out_idx >= cgraph->n_nodes) {
         return 0;
     }
+    ggml_op ops[7];
+    ops[0] = GGML_OP_RMS_NORM;
+    ops[1] = GGML_OP_MUL;
+    for (int v = 0; v < n_views; ++v) {
+        ops[2 + v] = cgraph->nodes[i + 2 + v]->op;
+    }
+    ops[2 + n_views] = GGML_OP_UNARY;
+    ops[3 + n_views] = GGML_OP_MUL;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4 + n_views, ops, &out_idx, 1)) {
+        return 0;
+    }
+    const ggml_tensor * un = cgraph->nodes[un_idx];
+    for (int v = 0; v < n_views; ++v) {
+        if (cgraph->nodes[i + 3 + v]->src[0] != cgraph->nodes[i + 2 + v]) {
+            return 0;
+        }
+    }
+    const int n_skip = 3 + n_views;
     const ggml_tensor * rms  = cgraph->nodes[i];
     const ggml_tensor * mulw = cgraph->nodes[i + 1];
     const ggml_tensor * out  = cgraph->nodes[out_idx];

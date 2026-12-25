@@ -3941,13 +3941,21 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             params->add_alloc_dep(params->user_data, post, mul);
         }
 
-        // GDN norm_gated: RMS_NORM -> MUL(ssm_norm) -> UNARY(SILU|SIGMOID) -> MUL.
+        // GDN norm_gated: RMS_NORM -> MUL(ssm_norm) -> [0..3 VIEW/RESHAPE] -> UNARY(SILU|SIGMOID) -> MUL.
         if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM && i + 3 < cgraph->n_nodes &&
                 cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
-                cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
-                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
                 cgraph->nodes[i]->ne[0] == 128) {
-            add_alloc_deps(i, i + 3);
+            int nv = 0;
+            while (nv < 3 && i + 2 + nv < cgraph->n_nodes &&
+                   (cgraph->nodes[i + 2 + nv]->op == GGML_OP_VIEW ||
+                    cgraph->nodes[i + 2 + nv]->op == GGML_OP_RESHAPE)) {
+                ++nv;
+            }
+            if (i + 3 + nv < cgraph->n_nodes &&
+                    cgraph->nodes[i + 2 + nv]->op == GGML_OP_UNARY &&
+                    cgraph->nodes[i + 3 + nv]->op == GGML_OP_MUL) {
+                add_alloc_deps(i, i + 3 + nv);
+            }
         }
 
         // Pack C Phase 1C (NV130): MUL_MAT(w_down[_inject] Q8_0/F16, xn) -> SCALE -> [VIEWs] -> SILU(lo).
