@@ -776,6 +776,7 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * keep_i32      = nullptr; // I32 [n_sel + 1]      shared shape tensor for GGML_OP_TOP_K_MASK(I32)
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -959,7 +960,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (cparams.flash_attn && cparams.fused_qsa_indexed) {
         constexpr int64_t q_chunk = 256;
         const bool chunked = (n_tokens > q_chunk) && (n_pool * n_tokens > 8LL * 1024LL * 1024LL);
-        ggml_tensor * keep_i32 = ggml_cast(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, inp_kpool->n_sel + 1), 0.0f), GGML_TYPE_I32);
+        // top_k_mask(I32) uses src[0] solely for its shape/type and never reads its data.
+        // Reuse a zero-cost view of pool_idxs when large enough, else share one fill+cast across all QSA layers.
+        if (inp_kpool->keep_i32 == nullptr) {
+            if ((int64_t) kpool * n_pool >= (int64_t) inp_kpool->n_sel + 1) {
+                inp_kpool->keep_i32 = ggml_view_1d(ctx0, inp_kpool->pool_idxs, inp_kpool->n_sel + 1, 0);
+            } else {
+                inp_kpool->keep_i32 = ggml_cast(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, inp_kpool->n_sel + 1), 0.0f), GGML_TYPE_I32);
+            }
+        }
+        ggml_tensor * keep_i32 = inp_kpool->keep_i32;
 
         auto build_sel_idx_chunk = [&](ggml_tensor * q_c, ggml_tensor * w_c, ggml_tensor * mask_c, ggml_tensor * tail_c) -> ggml_tensor * {
             ggml_tensor * score_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, mask_c); // [n_pool, nt_c]

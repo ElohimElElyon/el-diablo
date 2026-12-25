@@ -304,12 +304,115 @@ static inline bool nv_opt_topk_1cta() {
 
 // Register-cached single-CTA 12/10/10 radix top-k for ncols <= ITEMS_PER_THR * 1024 (covers 64k pooled indexer).
 // One coalesced global load, zero global re-reads across passes/gather, exact tie-breaking in column order.
-template<int ITEMS_PER_THR>
+// Inline blk4-contiguous I32 sel_idx epilogue fused at the tail of 1-CTA top_k_radix_1row_reg12_sm60
+// and top_k_m12_fin_sm60 (eliminates the standalone top_k_sel_idx_wscan_kernel launch).
+template <int BS>
+static __device__ __forceinline__ void top_k_sel_idx_epilogue_blk4_sm60(
+        int           * row_dst,
+        const float   * __restrict__ score_row,
+        const int32_t * __restrict__ blocks,
+        const int32_t * __restrict__ extra_row,
+        int32_t       * __restrict__ sel_dst,
+        int           * __restrict__ s_warp,
+        const int row, const int nrows,
+        const int32_t n_kv, const int n_sel, const int n_top, const int n_pick,
+        const int n_extra, const int sb1, const bool has_score) {
+#if NV130
+    constexpr int NW = BS / 32;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t * dst_row = sel_dst + (int64_t) row * n_sel;
+    const int total = n_top + n_extra;
+    int cur = 0;
+
+    for (int base = 0; base < total; base += BS) {
+        const int i = base + tid;
+        int vn = 0;
+        int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+        bool v0 = false, v1 = false, v2 = false, v3 = false;
+
+        if (i < n_top) {
+            const int32_t p = *(volatile const int *) &row_dst[i];
+            if (p >= 0 && p < n_pick && (!has_score || __ldg(&score_row[p]) > -INFINITY)) {
+                const int4 b = __ldg(reinterpret_cast<const int4 *>(blocks + (int64_t) p * sb1));
+                c0 = b.x; c1 = b.y; c2 = b.z; c3 = b.w;
+                v0 = (c0 >= 0 && c0 < n_kv);
+                v1 = (c1 >= 0 && c1 < n_kv);
+                v2 = (c2 >= 0 && c2 < n_kv);
+                v3 = (c3 >= 0 && c3 < n_kv);
+                vn = int(v0) + int(v1) + int(v2) + int(v3);
+            }
+        } else if (i < total) {
+            c0 = __ldg(&extra_row[i - n_top]);
+            v0 = (c0 >= 0 && c0 < n_kv);
+            vn = int(v0);
+        }
+
+        int inc = vn;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) {
+                inc += n;
+            }
+        }
+        if (lane == 31) {
+            s_warp[warp] = inc;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            int wv = (lane < NW) ? s_warp[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < NW; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, wv, off);
+                if (lane >= off) {
+                    wv += n;
+                }
+            }
+            if (lane < NW) {
+                s_warp[lane] = wv;
+            }
+        }
+        __syncthreads();
+
+        int pos = cur + (warp > 0 ? s_warp[warp - 1] : 0) + (inc - vn);
+        if (v0) { if (pos < n_sel) dst_row[pos] = c0; ++pos; }
+        if (v1) { if (pos < n_sel) dst_row[pos] = c1; ++pos; }
+        if (v2) { if (pos < n_sel) dst_row[pos] = c2; ++pos; }
+        if (v3) { if (pos < n_sel) dst_row[pos] = c3; }
+
+        cur += s_warp[NW - 1];
+        if (base + BS < total) {
+            __syncthreads();
+        }
+    }
+
+    const int final_cnt = cur < n_sel ? cur : n_sel;
+    for (int j = final_cnt + tid; j < n_sel; j += BS) {
+        dst_row[j] = 0;
+    }
+    if (tid == 0) {
+        sel_dst[(int64_t) nrows * n_sel + row] = final_cnt;
+    }
+#else
+    GGML_UNUSED_VARS(row_dst, score_row, blocks, extra_row, sel_dst, s_warp, row, nrows, n_kv, n_sel, n_top, n_pick, n_extra, sb1, has_score);
+#endif
+}
+
+template<int ITEMS_PER_THR, bool FUSE_SEL = false>
 static __global__ __launch_bounds__(1024, 1) void top_k_radix_1row_reg12_sm60(
-        const float * __restrict__ src,
-        int         * __restrict__ dst,
+        const float   * __restrict__ src,
+        int           * __restrict__ dst,
         int ncols,
-        int k) {
+        int k,
+        const int32_t * __restrict__ blocks    = nullptr,
+        const int32_t * __restrict__ extra     = nullptr,
+        int32_t       * __restrict__ sel_dst   = nullptr,
+        int nrows = 1, int32_t n_kv = 0, int n_sel = 0, int n_pick = 0,
+        int n_extra = 0, int sb1 = 4, int se1 = 0, int extra_ne1 = 1, bool has_score = false) {
 #if NV130
     constexpr int BS       = 1024;
     constexpr int NWARPS   = BS / 32;
@@ -511,46 +614,52 @@ static __global__ __launch_bounds__(1024, 1) void top_k_radix_1row_reg12_sm60(
         }
     }
 
-    if (done) {
-        return;
+    if (!done) {
+        // Exact ascending column-order tie fill directly from registers.
+        int cur_pos = 0;
+        #pragma unroll
+        for (int i = 0; i < ITEMS_PER_THR; ++i) {
+            const int      col    = i * BS + tid;
+            const bool     valid  = col < ncols;
+            const bool     is_tie = valid && (keys[i] == threshold);
+            const unsigned tm     = __ballot_sync(0xffffffffu, is_tie);
+            if (lane == 0) {
+                s_wties[warp] = __popc(tm);
+            }
+            __syncthreads();
+
+            int w_excl = 0;
+            int w_tot  = 0;
+            #pragma unroll
+            for (int w = 0; w < NWARPS; ++w) {
+                const int c = s_wties[w];
+                if (w < warp) {
+                    w_excl += c;
+                }
+                w_tot += c;
+            }
+            const int t_pos = cur_pos + w_excl + __popc(tm & lane_lt);
+            if (is_tie && t_pos < rank) {
+                row_dst[k - rank + t_pos] = col;
+            }
+            cur_pos += w_tot;
+            __syncthreads();
+
+            if (cur_pos >= rank) {
+                break;
+            }
+        }
     }
 
-    // Exact ascending column-order tie fill directly from registers.
-    int cur_pos = 0;
-    #pragma unroll
-    for (int i = 0; i < ITEMS_PER_THR; ++i) {
-        const int      col    = i * BS + tid;
-        const bool     valid  = col < ncols;
-        const bool     is_tie = valid && (keys[i] == threshold);
-        const unsigned tm     = __ballot_sync(0xffffffffu, is_tie);
-        if (lane == 0) {
-            s_wties[warp] = __popc(tm);
-        }
+    if constexpr (FUSE_SEL) {
         __syncthreads();
-
-        int w_excl = 0;
-        int w_tot  = 0;
-        #pragma unroll
-        for (int w = 0; w < NWARPS; ++w) {
-            const int c = s_wties[w];
-            if (w < warp) {
-                w_excl += c;
-            }
-            w_tot += c;
-        }
-        const int t_pos = cur_pos + w_excl + __popc(tm & lane_lt);
-        if (is_tie && t_pos < rank) {
-            row_dst[k - rank + t_pos] = col;
-        }
-        cur_pos += w_tot;
-        __syncthreads();
-
-        if (cur_pos >= rank) {
-            break;
-        }
+        const int32_t * extra_row = extra ? (extra + (int64_t) (row % extra_ne1) * se1) : nullptr;
+        top_k_sel_idx_epilogue_blk4_sm60<BS>(
+            row_dst, row_src, blocks, extra_row, sel_dst, s_warp,
+            row, nrows, n_kv, n_sel, k, n_pick, n_extra, sb1, has_score);
     }
 #else
-    GGML_UNUSED_VARS(src, dst, ncols, k);
+    GGML_UNUSED_VARS(src, dst, ncols, k, blocks, extra, sel_dst, nrows, n_kv, n_sel, n_pick, n_extra, sb1, se1, extra_ne1, has_score);
 #endif
 }
 
@@ -1187,13 +1296,19 @@ static __global__ void top_k_m12_gather_sm60(
 #endif
 }
 
+template <bool FUSE_SEL = false>
 static __global__ void top_k_m12_fin_sm60(
         const float    * __restrict__ src,
         int            * __restrict__ dst,
         const int      * __restrict__ cnts,
         const uint32_t * __restrict__ cand_k,
         const int      * __restrict__ cand_i,
-        int ncols, int k) {
+        int ncols, int k,
+        const int32_t  * __restrict__ blocks    = nullptr,
+        const int32_t  * __restrict__ extra     = nullptr,
+        int32_t        * __restrict__ sel_dst   = nullptr,
+        int nrows = 1, int32_t n_kv = 0, int n_sel = 0, int n_pick = 0,
+        int n_extra = 0, int sb1 = 4, int se1 = 0, int extra_ne1 = 1, bool has_score = false) {
 #if NV130
     constexpr int BS    = 512;
     constexpr int NBINS = 1024;
@@ -1207,9 +1322,6 @@ static __global__ void top_k_m12_fin_sm60(
     const int ccnt    = cnts[(size_t) row * 4 + 1];
     const int b_th    = cnts[(size_t) row * 4 + 2];
     const int rk0     = cnts[(size_t) row * 4 + 3];
-    if (ccnt == 0) {
-        return;
-    }
 
     int * row_dst = dst + (size_t) row * k;
     const float * row_src = src + (size_t) row * ncols;
@@ -1223,194 +1335,209 @@ static __global__ void top_k_m12_fin_sm60(
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_pmask;
 
-    if (tid == 0) {
-        s_prefix = (uint32_t) b_th << 20;
-        s_pmask  = 0xFFFu << 20;
-        s_rank   = rk0;
-        s_gcnt   = g_base0;
-        s_done   = 0;
-        s_tcnt   = 0;
-    }
-    __syncthreads();
-
-    const bool use_cand = (ccnt <= TOPK_M12_MAX_CAND);
-    const uint32_t * ck = cand_k + (size_t) row * TOPK_M12_MAX_CAND;
-    const int      * ci = cand_i + (size_t) row * TOPK_M12_MAX_CAND;
-
-    constexpr int SHIFTS[2] = { 10, 0 };
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int shift = SHIFTS[pass];
-        s_hist[tid]       = 0;
-        s_hist[tid + 512] = 0;
+    auto finish_topk = [&]() {
+        if (ccnt == 0) {
+            return;
+        }
+        if (tid == 0) {
+            s_prefix = (uint32_t) b_th << 20;
+            s_pmask  = 0xFFFu << 20;
+            s_rank   = rk0;
+            s_gcnt   = g_base0;
+            s_done   = 0;
+            s_tcnt   = 0;
+        }
         __syncthreads();
 
-        const uint32_t pf = s_prefix;
-        const uint32_t pm = s_pmask;
-        const int      rk = s_rank;
+        const bool use_cand = (ccnt <= TOPK_M12_MAX_CAND);
+        const uint32_t * ck = cand_k + (size_t) row * TOPK_M12_MAX_CAND;
+        const int      * ci = cand_i + (size_t) row * TOPK_M12_MAX_CAND;
 
+        constexpr int SHIFTS[2] = { 10, 0 };
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int shift = SHIFTS[pass];
+            s_hist[tid]       = 0;
+            s_hist[tid + 512] = 0;
+            __syncthreads();
+
+            const uint32_t pf = s_prefix;
+            const uint32_t pm = s_pmask;
+            const int      rk = s_rank;
+
+            if (use_cand) {
+                for (int i = tid; i < ccnt; i += BS) {
+                    const uint32_t ky = ck[i];
+                    if ((ky & pm) == pf) {
+                        atomicAdd(&s_hist[(ky >> shift) & 1023u], 1);
+                    }
+                }
+            } else {
+                for (int col = tid; col < ncols; col += BS) {
+                    const uint32_t ky = top_k_float_to_ordered(__ldg(&row_src[col]));
+                    if ((ky & pm) == pf) {
+                        atomicAdd(&s_hist[(ky >> shift) & 1023u], 1);
+                    }
+                }
+            }
+            __syncthreads();
+
+            const int bh    = 1023 - tid * 2;
+            const int c0    = s_hist[bh];
+            const int c1    = s_hist[bh - 1];
+            const int sum_t = c0 + c1;
+            int inc = sum_t;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, inc, off);
+                if (lane >= off) {
+                    inc += n;
+                }
+            }
+            if (lane == 31) {
+                s_warp[warp] = inc;
+            }
+            __syncthreads();
+            if (warp == 0 && lane < 16) {
+                int wv = s_warp[lane];
+                #pragma unroll
+                for (int off = 1; off < 16; off <<= 1) {
+                    const int n = __shfl_up_sync(0xffffu, wv, off);
+                    if (lane >= off) {
+                        wv += n;
+                    }
+                }
+                s_warp[lane] = wv;
+            }
+            __syncthreads();
+
+            const int ti = inc + (warp > 0 ? s_warp[warp - 1] : 0);
+            const int tp = ti - sum_t;
+            const int p0 = tp, i0 = p0 + c0;
+            const int p1 = i0, i1 = ti;
+            if      (p0 < rk && i0 >= rk) { s_prefix = pf | (uint32_t(bh)     << shift); s_pmask = pm | (1023u << shift); s_rank = rk - p0; if (shift > 0 && i0 == rk) s_done = 1; }
+            else if (p1 < rk && (i1 >= rk || bh - 1 == 0)) { s_prefix = pf | (uint32_t(bh - 1) << shift); s_pmask = pm | (1023u << shift); s_rank = rk - p1; if (shift > 0 && i1 == rk) s_done = 1; }
+            __syncthreads();
+
+            if (s_done) {
+                break;
+            }
+        }
+
+        const uint32_t th = s_prefix;
+        const int      rk = s_rank;
+        const int      dn = s_done;
+        const uint32_t b_prefix = (uint32_t) b_th << 20;
+        const uint32_t b_mask   = 0xFFFu << 20;
         if (use_cand) {
             for (int i = tid; i < ccnt; i += BS) {
                 const uint32_t ky = ck[i];
-                if ((ky & pm) == pf) {
-                    atomicAdd(&s_hist[(ky >> shift) & 1023u], 1);
+                const bool is_gt  = dn ? (ky >= th) : (ky > th);
+                const unsigned gm = __ballot_sync(0xffffffffu, is_gt);
+                if (gm != 0u) {
+                    const int lead = __ffs(gm) - 1;
+                    int gb = 0;
+                    if (lane == lead) {
+                        gb = atomicAdd(&s_gcnt, __popc(gm));
+                    }
+                    gb = __shfl_sync(0xffffffffu, gb, lead);
+                    if (is_gt) {
+                        row_dst[gb + __popc(gm & lane_lt)] = ci[i];
+                    }
                 }
             }
+            if (dn) {
+                return;
+            }
+            __syncthreads();
+            for (int i = tid; i < ccnt; i += BS) {
+                if (ck[i] == th) {
+                    const int p = atomicAdd(&s_tcnt, 1);
+                    if (p < NBINS) {
+                        s_hist[p] = ci[i];
+                    }
+                }
+            }
+            __syncthreads();
+            const int n_ties = s_tcnt;
+            if (n_ties <= 64) {
+                for (int i = tid; i < n_ties; i += BS) {
+                    const int mc = s_hist[i];
+                    int lt = 0;
+                    for (int j = 0; j < n_ties; ++j) {
+                        if (s_hist[j] < mc) {
+                            ++lt;
+                        }
+                    }
+                    if (lt < rk) {
+                        row_dst[k - rk + lt] = mc;
+                    }
+                }
+                return;
+            }
+            __syncthreads();
         } else {
             for (int col = tid; col < ncols; col += BS) {
                 const uint32_t ky = top_k_float_to_ordered(__ldg(&row_src[col]));
-                if ((ky & pm) == pf) {
-                    atomicAdd(&s_hist[(ky >> shift) & 1023u], 1);
-                }
-            }
-        }
-        __syncthreads();
-
-        const int bh    = 1023 - tid * 2;
-        const int c0    = s_hist[bh];
-        const int c1    = s_hist[bh - 1];
-        const int sum_t = c0 + c1;
-        int inc = sum_t;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const int n = __shfl_up_sync(0xffffffffu, inc, off);
-            if (lane >= off) {
-                inc += n;
-            }
-        }
-        if (lane == 31) {
-            s_warp[warp] = inc;
-        }
-        __syncthreads();
-        if (warp == 0 && lane < 16) {
-            int wv = s_warp[lane];
-            #pragma unroll
-            for (int off = 1; off < 16; off <<= 1) {
-                const int n = __shfl_up_sync(0xffffu, wv, off);
-                if (lane >= off) {
-                    wv += n;
-                }
-            }
-            s_warp[lane] = wv;
-        }
-        __syncthreads();
-
-        const int ti = inc + (warp > 0 ? s_warp[warp - 1] : 0);
-        const int tp = ti - sum_t;
-        const int p0 = tp, i0 = p0 + c0;
-        const int p1 = i0, i1 = ti;
-        if      (p0 < rk && i0 >= rk) { s_prefix = pf | (uint32_t(bh)     << shift); s_pmask = pm | (1023u << shift); s_rank = rk - p0; if (shift > 0 && i0 == rk) s_done = 1; }
-        else if (p1 < rk && (i1 >= rk || bh - 1 == 0)) { s_prefix = pf | (uint32_t(bh - 1) << shift); s_pmask = pm | (1023u << shift); s_rank = rk - p1; if (shift > 0 && i1 == rk) s_done = 1; }
-        __syncthreads();
-
-        if (s_done) {
-            break;
-        }
-    }
-
-    const uint32_t th = s_prefix;
-    const int      rk = s_rank;
-    const int      dn = s_done;
-    const uint32_t b_prefix = (uint32_t) b_th << 20;
-    const uint32_t b_mask   = 0xFFFu << 20;
-    if (use_cand) {
-        for (int i = tid; i < ccnt; i += BS) {
-            const uint32_t ky = ck[i];
-            const bool is_gt  = dn ? (ky >= th) : (ky > th);
-            const unsigned gm = __ballot_sync(0xffffffffu, is_gt);
-            if (gm != 0u) {
-                const int lead = __ffs(gm) - 1;
-                int gb = 0;
-                if (lane == lead) {
-                    gb = atomicAdd(&s_gcnt, __popc(gm));
-                }
-                gb = __shfl_sync(0xffffffffu, gb, lead);
-                if (is_gt) {
-                    row_dst[gb + __popc(gm & lane_lt)] = ci[i];
-                }
-            }
-        }
-        if (dn) {
-            return;
-        }
-        __syncthreads();
-        for (int i = tid; i < ccnt; i += BS) {
-            if (ck[i] == th) {
-                const int p = atomicAdd(&s_tcnt, 1);
-                if (p < NBINS) {
-                    s_hist[p] = ci[i];
-                }
-            }
-        }
-        __syncthreads();
-        const int n_ties = s_tcnt;
-        if (n_ties <= 64) {
-            for (int i = tid; i < n_ties; i += BS) {
-                const int mc = s_hist[i];
-                int lt = 0;
-                for (int j = 0; j < n_ties; ++j) {
-                    if (s_hist[j] < mc) {
-                        ++lt;
+                const bool in_bin = (ky & b_mask) == b_prefix;
+                const bool is_gt  = in_bin && (dn ? (ky >= th) : (ky > th));
+                const unsigned gm = __ballot_sync(0xffffffffu, is_gt);
+                if (gm != 0u) {
+                    const int lead = __ffs(gm) - 1;
+                    int gb = 0;
+                    if (lane == lead) {
+                        gb = atomicAdd(&s_gcnt, __popc(gm));
+                    }
+                    gb = __shfl_sync(0xffffffffu, gb, lead);
+                    if (is_gt) {
+                        row_dst[gb + __popc(gm & lane_lt)] = col;
                     }
                 }
-                if (lt < rk) {
-                    row_dst[k - rk + lt] = mc;
-                }
             }
-            return;
-        }
-        __syncthreads();
-    } else {
-        for (int col = tid; col < ncols; col += BS) {
-            const uint32_t ky = top_k_float_to_ordered(__ldg(&row_src[col]));
-            const bool in_bin = (ky & b_mask) == b_prefix;
-            const bool is_gt  = in_bin && (dn ? (ky >= th) : (ky > th));
-            const unsigned gm = __ballot_sync(0xffffffffu, is_gt);
-            if (gm != 0u) {
-                const int lead = __ffs(gm) - 1;
-                int gb = 0;
-                if (lane == lead) {
-                    gb = atomicAdd(&s_gcnt, __popc(gm));
-                }
-                gb = __shfl_sync(0xffffffffu, gb, lead);
-                if (is_gt) {
-                    row_dst[gb + __popc(gm & lane_lt)] = col;
-                }
+            if (dn) {
+                return;
             }
+            __syncthreads();
         }
-        if (dn) {
-            return;
-        }
-        __syncthreads();
-    }
 
-    int cur = 0;
-    for (int base = 0; base < ncols && cur < rk; base += BS) {
-        const int col     = base + tid;
-        const bool is_tie = (col < ncols) && (top_k_float_to_ordered(__ldg(&row_src[col])) == th);
-        const unsigned tm = __ballot_sync(0xffffffffu, is_tie);
-        if (lane == 0) {
-            s_warp[warp] = __popc(tm);
-        }
-        __syncthreads();
-        int we = 0, wt = 0;
-        #pragma unroll
-        for (int w = 0; w < 16; ++w) {
-            const int c = s_warp[w];
-            if (w < warp) {
-                we += c;
+        int cur = 0;
+        for (int base = 0; base < ncols && cur < rk; base += BS) {
+            const int col     = base + tid;
+            const bool is_tie = (col < ncols) && (top_k_float_to_ordered(__ldg(&row_src[col])) == th);
+            const unsigned tm = __ballot_sync(0xffffffffu, is_tie);
+            if (lane == 0) {
+                s_warp[warp] = __popc(tm);
             }
-            wt += c;
+            __syncthreads();
+            int we = 0, wt = 0;
+            #pragma unroll
+            for (int w = 0; w < 16; ++w) {
+                const int c = s_warp[w];
+                if (w < warp) {
+                    we += c;
+                }
+                wt += c;
+            }
+            const int tp_ = cur + we + __popc(tm & lane_lt);
+            if (is_tie && tp_ < rk) {
+                row_dst[k - rk + tp_] = col;
+            }
+            cur += wt;
+            __syncthreads();
         }
-        const int tp_ = cur + we + __popc(tm & lane_lt);
-        if (is_tie && tp_ < rk) {
-            row_dst[k - rk + tp_] = col;
-        }
-        cur += wt;
+    };
+
+    finish_topk();
+
+    if constexpr (FUSE_SEL) {
         __syncthreads();
+        const int32_t * extra_row = extra ? (extra + (int64_t) (row % extra_ne1) * se1) : nullptr;
+        top_k_sel_idx_epilogue_blk4_sm60<BS>(
+            row_dst, row_src, blocks, extra_row, sel_dst, s_warp,
+            row, nrows, n_kv, n_sel, k, n_pick, n_extra, sb1, has_score);
     }
 #else
-    GGML_UNUSED_VARS(src, dst, cnts, cand_k, cand_i, ncols, k);
+    GGML_UNUSED_VARS(src, dst, cnts, cand_k, cand_i, ncols, k, blocks, extra, sel_dst, nrows, n_kv, n_sel, n_pick, n_extra, sb1, se1, extra_ne1, has_score);
 #endif
 }
 
@@ -1442,17 +1569,19 @@ static void top_k_radix_cuda(
             }
             const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
             const int bpr = std::max(1, std::min((nsm * 2) / (int) nrows, std::min(nsm, (ncols + 2047) / 2048)));
-            ggml_cuda_pool_alloc<int>      hists_alloc(pool, (size_t) nrows * TOPK_M12_BINS);
-            ggml_cuda_pool_alloc<int>      cnts_alloc (pool, (size_t) nrows * 4);
-            ggml_cuda_pool_alloc<uint32_t> ck_alloc   (pool, (size_t) nrows * TOPK_M12_MAX_CAND);
-            ggml_cuda_pool_alloc<int>      ci_alloc   (pool, (size_t) nrows * TOPK_M12_MAX_CAND);
-            CUDA_CHECK(cudaMemsetAsync(hists_alloc.get(), 0, (size_t) nrows * TOPK_M12_BINS * sizeof(int), stream));
-            CUDA_CHECK(cudaMemsetAsync(cnts_alloc.get(),  0, (size_t) nrows * 4 * sizeof(int), stream));
-            top_k_m12_hist_sm60<<<(int) nrows * bpr, 512, 0, stream>>>(src, hists_alloc.get(), ncols, bpr);
+            const size_t hists_elems = (size_t) nrows * TOPK_M12_BINS;
+            const size_t cnts_elems  = (size_t) nrows * 4;
+            ggml_cuda_pool_alloc<int>      hc_alloc(pool, hists_elems + cnts_elems);
+            ggml_cuda_pool_alloc<uint32_t> ck_alloc(pool, (size_t) nrows * TOPK_M12_MAX_CAND);
+            ggml_cuda_pool_alloc<int>      ci_alloc(pool, (size_t) nrows * TOPK_M12_MAX_CAND);
+            int * hists_ptr = hc_alloc.get();
+            int * cnts_ptr  = hists_ptr + hists_elems;
+            CUDA_CHECK(cudaMemsetAsync(hists_ptr, 0, (hists_elems + cnts_elems) * sizeof(int), stream));
+            top_k_m12_hist_sm60<<<(int) nrows * bpr, 512, 0, stream>>>(src, hists_ptr, ncols, bpr);
             top_k_m12_gather_sm60<<<(int) nrows * bpr, 512, 0, stream>>>(
-                src, hists_alloc.get(), dst, cnts_alloc.get(), ck_alloc.get(), ci_alloc.get(), ncols, k, bpr);
-            top_k_m12_fin_sm60<<<(int) nrows, 512, 0, stream>>>(
-                src, dst, cnts_alloc.get(), ck_alloc.get(), ci_alloc.get(), ncols, k);
+                src, hists_ptr, dst, cnts_ptr, ck_alloc.get(), ci_alloc.get(), ncols, k, bpr);
+            top_k_m12_fin_sm60<false><<<(int) nrows, 512, 0, stream>>>(
+                src, dst, cnts_ptr, ck_alloc.get(), ci_alloc.get(), ncols, k);
             return;
         }
     }
@@ -1579,4 +1708,119 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else                             // GGML_CUDA_USE_CUB
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
+}
+
+bool ggml_cuda_op_top_k_sel_idx_blk4(ggml_backend_cuda_context & ctx, ggml_tensor * top_k, ggml_tensor * sel) {
+    static const bool opt_en = nv_opt_global() && nv_env_enabled("NV_OPT_TOPK_SEL_EPI");
+    if (!opt_en || !nv_opt_topk_1cta()) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    if (!nv_is_130(cc)) {
+        return false;
+    }
+    if (sel->type != GGML_TYPE_I32 || !ggml_is_contiguous(sel)) {
+        return false;
+    }
+    const ggml_tensor * src0   = top_k->src[0];
+    const ggml_tensor * score  = sel->src[2];
+    const ggml_tensor * blocks = sel->src[3];
+    const ggml_tensor * extra  = sel->src[4];
+    if (src0 == nullptr || blocks == nullptr || sel->src[1] != top_k) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || !ggml_is_contiguous(src0) ||
+            top_k->type != GGML_TYPE_I32 || !ggml_is_contiguous(top_k)) {
+        return false;
+    }
+    if (score != nullptr && score != src0) {
+        return false;
+    }
+    if (top_k->ne[1] != sel->ne[1] || top_k->ne[2] != sel->ne[2] || top_k->ne[3] != sel->ne[3]) {
+        return false;
+    }
+    if (top_k->data == sel->data) {
+        return false;
+    }
+    const size_t si = sizeof(int32_t);
+    const int64_t sb0 = blocks->nb[0] / si;
+    const int64_t sb1 = blocks->nb[1] / si;
+    if (blocks->ne[0] != 4 || sb0 != 1 || (sb1 & 3) != 0 || (((uintptr_t) blocks->data) & 15u) != 0) {
+        return false;
+    }
+    int64_t n_extra = 0, se1 = 0, extra_ne1 = 1;
+    if (extra != nullptr) {
+        if (extra->type != GGML_TYPE_I32 || extra->nb[0] != si || extra->ne[2] != 1 || extra->ne[3] != 1) {
+            return false;
+        }
+        if (sel->ne[2] != 1 || sel->ne[3] != 1) {
+            return false;
+        }
+        n_extra   = extra->ne[0];
+        se1       = extra->nb[1] / si;
+        extra_ne1 = extra->ne[1];
+    }
+
+    const int64_t ncols  = src0->ne[0];
+    const int64_t nrows  = ggml_nrows(src0);
+    const int64_t k      = top_k->ne[0];
+    const int32_t n_kv   = ggml_get_op_params_i32(sel, 0);
+    const int64_t n_sel  = sel->ne[0] - 1;
+    const int64_t n_pick = blocks->ne[1];
+    if (nrows <= 0 || nrows > 31 || k <= 0 || k > ncols || n_sel < 0 || ncols > INT_MAX) {
+        return false;
+    }
+
+    static const int reg12_max = []() {
+        const char * e = std::getenv("NV_OPT_TOPK_REG12_MAX");
+        return e ? std::atoi(e) : (9 * 1024);
+    }();
+    const float   * src_d    = (const float *) src0->data;
+    int           * topk_d   = (int *) top_k->data;
+    const int32_t * blocks_d = (const int32_t *) blocks->data;
+    const int32_t * extra_d  = extra ? (const int32_t *) extra->data : nullptr;
+    int32_t       * sel_d    = (int32_t *) sel->data;
+    const bool      has_sc   = (score != nullptr);
+    cudaStream_t    stream   = ctx.stream();
+
+    if (ncols <= reg12_max) {
+        if (ncols <= 5 * 1024) {
+            top_k_radix_1row_reg12_sm60<5, true><<<(int) nrows, 1024, 0, stream>>>(
+                src_d, topk_d, (int) ncols, (int) k,
+                blocks_d, extra_d, sel_d, (int) nrows, n_kv, (int) n_sel, (int) n_pick,
+                (int) n_extra, (int) sb1, (int) se1, (int) extra_ne1, has_sc);
+        } else if (ncols <= 9 * 1024) {
+            top_k_radix_1row_reg12_sm60<9, true><<<(int) nrows, 1024, 0, stream>>>(
+                src_d, topk_d, (int) ncols, (int) k,
+                blocks_d, extra_d, sel_d, (int) nrows, n_kv, (int) n_sel, (int) n_pick,
+                (int) n_extra, (int) sb1, (int) se1, (int) extra_ne1, has_sc);
+        } else {
+            top_k_radix_1row_reg12_sm60<17, true><<<(int) nrows, 1024, 0, stream>>>(
+                src_d, topk_d, (int) ncols, (int) k,
+                blocks_d, extra_d, sel_d, (int) nrows, n_kv, (int) n_sel, (int) n_pick,
+                (int) n_extra, (int) sb1, (int) se1, (int) extra_ne1, has_sc);
+        }
+        return true;
+    }
+
+    const int nsm = ggml_cuda_info().devices[device].nsm;
+    const int bpr = std::max(1, std::min((nsm * 2) / (int) nrows, std::min(nsm, ((int) ncols + 2047) / 2048)));
+    const size_t hists_elems = (size_t) nrows * TOPK_M12_BINS;
+    const size_t cnts_elems  = (size_t) nrows * 4;
+    ggml_cuda_pool & pool = ctx.pool();
+    ggml_cuda_pool_alloc<int>      hc_alloc(pool, hists_elems + cnts_elems);
+    ggml_cuda_pool_alloc<uint32_t> ck_alloc(pool, (size_t) nrows * TOPK_M12_MAX_CAND);
+    ggml_cuda_pool_alloc<int>      ci_alloc(pool, (size_t) nrows * TOPK_M12_MAX_CAND);
+    int * hists_ptr = hc_alloc.get();
+    int * cnts_ptr  = hists_ptr + hists_elems;
+    CUDA_CHECK(cudaMemsetAsync(hists_ptr, 0, (hists_elems + cnts_elems) * sizeof(int), stream));
+    top_k_m12_hist_sm60<<<(int) nrows * bpr, 512, 0, stream>>>(src_d, hists_ptr, (int) ncols, bpr);
+    top_k_m12_gather_sm60<<<(int) nrows * bpr, 512, 0, stream>>>(
+        src_d, hists_ptr, topk_d, cnts_ptr, ck_alloc.get(), ci_alloc.get(), (int) ncols, (int) k, bpr);
+    top_k_m12_fin_sm60<true><<<(int) nrows, 512, 0, stream>>>(
+        src_d, topk_d, cnts_ptr, ck_alloc.get(), ci_alloc.get(), (int) ncols, (int) k,
+        blocks_d, extra_d, sel_d, (int) nrows, n_kv, (int) n_sel, (int) n_pick,
+        (int) n_extra, (int) sb1, (int) se1, (int) extra_ne1, has_sc);
+    return true;
 }

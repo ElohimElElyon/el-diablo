@@ -11,6 +11,7 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "lightning-indexer.cuh"
+#include "top-k.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -3287,6 +3288,26 @@ static int ggml_cuda_try_fuse_li_get_rows(ggml_backend_cuda_context * cuda_ctx, 
     return 3;
 }
 
+static int ggml_cuda_try_fuse_top_k_sel_idx(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_op ops[2] = { GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
+    const int out_idx = i + 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 2, ops, &out_idx, 1)) {
+        return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1)) {
+        return 0;
+    }
+    ggml_tensor * top_k = cgraph->nodes[i + 0];
+    ggml_tensor * sel   = cgraph->nodes[i + 1];
+    if (!ggml_cuda_op_top_k_sel_idx_blk4(*cuda_ctx, top_k, sel)) {
+        return 0;
+    }
+    return 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3294,6 +3315,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_TOP_K) {
+        if (int n = ggml_cuda_try_fuse_top_k_sel_idx(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_li_get_rows(cuda_ctx, cgraph, i)) {
