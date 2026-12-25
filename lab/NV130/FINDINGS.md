@@ -1346,3 +1346,38 @@
     - `Qwen4-35B-A3B-UD-Q4_K_XL` `llama-bench` (`d=262144` = `65536` pooled cols, `-b 2048 -ub 1024 -ctk/-ctv nvfp4 -r 2 -p 1024 -n 64`): `NV_OPT_TOPK_1CTA=0` -> `1`: `pp1024` **`1239.46 +/- 13.43 -> 1277.05 +/- 13.69 t/s (+3.03%, +37.59 t/s)`**, `tg64` `71.00 +/- 9.44 -> 70.69 +/- 9.19 t/s (-0.4%)`.
     - Microbench (`GPU 0`, `k=512`): `16k x 1` `33.0 -> 25.8 us`, `32k..196k x 1` `35.2..46.9 -> 31.0..32.0 us (1.13-1.47x)`, `196k x 16` `189.7 -> 92.4 us (2.05x)`, `64k x 64/256` `304.2/1051.5 -> 138.6/359.1 us (2.19/2.93x)`, `196k x 64/256` `596.8/2209.3 -> 350.2/900.9 us (1.70/2.45x)`.
 
+- **Dead-end: `NV130` `Q8_0` KV FA Drop-in + `cublasGemmStridedBatchedEx` Algo + Scalar Single-Pass Softmax (`2026-12-25`, REVERTED)**:
+  - **Tested changes (all `STACK:0 LOCAL:0`, `test-backend-ops FLASH_ATTN_EXT 4496/4496 PASS`)**:
+    1. `nv130_select_hgemm_algo` (`CUBLAS_GEMM_ALGO2/3/5/6`) in `nv130-fattn-gemm.cu` `cublasGemmStridedBatchedEx` (`CUDA_R_16F`, `CUBLAS_COMPUTE_16F`): **FAILED** with `CUBLAS_STATUS_NOT_SUPPORTED` on `sm_60` (`cublasGemmStridedBatchedEx` requires `CUBLAS_GEMM_DEFAULT`).
+    2. `nv130_fa_online_softmax` scalar `half` single-pass (`EPT=8`, `ex2.approx.ftz.f32`) + `nv130_fa_gather_kv_chunk_q8_0`: regressed `27B-QAD` `pp2048 @ d32768` (`2x P100`, `76-77C`, `-b 2048 -ub 2048 -sm tensor`):
+       - `f16/f16`: `361.04 -> 352.39 t/s (-2.4%)` (scalar 16-bit `LDG/STG` + `NT=128` at `chunk=1024` slower than `half2` coalesced `vec2`).
+       - `q8_0/q8_0`: `355.39 -> 329.73 t/s (-7.2%)` (`fattn-tile` `to_fp16` path beat chunked `q8_0` gather + scalar softmax).
+    3. `fattn-vec.cuh` `NV130` `Q8_0` PRMT+HFMA2 (`vec_dot_fattn_vec_KQ_q8_0_multi_hfma2`, `dequantize_V_q8_0_h2`, `REG:209` for `D=256 ncols2=8`): **0.0% decode delta** (`tg128 @ d0 45.91 -> 45.91`, `@ d16384 34.58 -> 34.59`, `@ d32768 31.24 -> 31.21 t/s`). Decode bottleneck is `fattn-vec` 16-bit `LDG.U16` + 1-row/warp + no fused `ROPE+SET_ROWS` for `Q8_0`, not `dp4a` ALU.
+  - **Accuracy note (`nv130-fattn-gemm.cu`)**: `CUBLAS_COMPUTE_16F` FP16 accumulation on long prefill (`27B-QAD`, `-c 4096 -ub 2048`) gives `Same top p = 97.09%` (`dPPL = -0.0015`, `Max KLD = 0.0494`) vs FP32-acc `NV_OPT_FA=0` (unchanged by `ex2.approx.ftz`). Motivates a custom KV-direct FP16->FP32 FA prefill GEMM later.
+  - **Key takeaway (`27B-QAD`, `2x P100`, `77C`)**: `f8_e4m3/f8_e4m3` KV (`KLD 0.000532`, `top1 98.97%`, `1.00 B/el`) beats both `q8_0` and `f16`: `tg128 @ d0=50.19 / d16384=47.48 / d32768=45.49 t/s` (**`+45.6%` over `q8_0` `31.24 t/s`**) and `pp2048 @ d32768=358.32 t/s`.
+
+- **Task 28: `NV130` Post-Audit Series (`169_aebe15f..174_6a603c9`, `2026-12-25`, KEPT)**:
+  - **Key shipped wins (`2x P100 @ 250 W`, lossless `NV_OPT_AR_Q8=0`)**:
+    1. `169_aebe15f`: small-P2P->DMA/copy AR cross-stream fence, CUDA Graph capture guard on router FP16 cache, `-400L` dead-kernel cleanup.
+    2. `170_c0135fd`: device-side `cudaStreamWaitEvent` on DMA AR wraparound, hoisted `fast_div_modulo` + `STS.32` in `q_mmid_regy64_sm60`, prefill FP16 MoE router (`Qwen4 pp2048 1897.70 -> 1961.16 t/s`).
+    3. `171_6e3a47d`: fused prefill HyperConnections (`M=256` `CUBLAS_GEMM_ALGO5` + 4-row tail/inject via VMM pool + FP16 `hc_up->hc_pre`) and lazy AR scratch (`Qwen4 pp2048 1960.87 -> 2059.37 t/s`, `Flash-Next pp512 925.63 -> 947.26 t/s`).
+    4. `173_9d4cff1`: 3-slice `gdn_chunked_f32_sm60<true>` (`V=(48,40,40)`, `48 <= 56` SMs, `REG:112, SHARED:28416, STACK:0`, `NV_OPT_GDN_3S`) + generalized `0..3 VIEW/RESHAPE` gated-norm fusion (`Qwen4 pp2048 ABBA 2069.47 -> 2079.50 t/s`).
+    5. `174_6a603c9`: deferred small-P2P FP16 AllReduce add (`NV_OPT_AR_DEFER`, transitive `slot 0/1` fencing without per-AR `ev.ker`, single-use `loc_wb` elision via global `cgraph->use_counts`) + direct `peer` fold in 4-CTA `dsv4_hc_post_rms_norm_mul_q8_1_f32` (`780/800` `ar_p2p_add` removed) + disjoint-column 8-CTA `BS=256` `add_rms_norm_mul_mcta_f32` (`NV_OPT_NORM_MCTA`, `REG:35, SHARED:48, STACK:0`, `1260/1280` `ar_p2p_add` removed): `27B-QAD tg128 ABBA 50.11 -> 51.08 t/s (+0.97 t/s)`, `Qwen4 tg128 ABBA 119.02 -> 121.96 t/s (+2.94 t/s)`.
+  - **Verified `174_6a603c9` 3-model suite (`250 W`, `LD_LIBRARY_PATH=$PWD/bins/174_6a603c9`)**:
+    - `Qwen4`: `pp2048 2076.29`, `pp512 1697.95`, `pp3 236.07`, `tg128 121.04` (`nvfp4` KV `119.99`), `tg64@32k 104.09 t/s`.
+    - `27B-QAD`: `pp512 455.42`, `tg128 51.11 t/s`.
+    - `Flash-Next` (`nvfp4` KV): `pp3 120.01`, `pp512 941.08`, `tg128 62.25 t/s`.
+  - **Architectural notes**:
+    - Snapshot `RUNPATH` trap: `bins/NN_<hash7>/llama-bench` embeds `RUNPATH = .../build-exp/bin`; always export `LD_LIBRARY_PATH=$PWD/bins/NN_<hash7>` for valid A/B runs.
+    - `ggml-backend-meta.cpp` copies global `use_counts` into every subgraph `cgraph_view`, proving exact single-use for AR `loc_wb` elision.
+    - In `27B-QAD`, `wqkv`, `wqkv_gate`, and `ssm_out` are `F8_E4M3` (`~5.39 ms/tok` across 48 layers, ~27% of decode), not `NVFP4`.
+  - **Dead-ends verified & reverted (`2026-12-25`, DO NOT REPEAT)**:
+    1. `fp4_gemv_gate_pack` warp-specialized `W`/`G` clamped to `__launch_bounds__(256, 4)` (`REG:64`): regressed `27B-QAD tg128 49.68 -> 46.74 t/s (-5.9%)`.
+    2. `q_mmid_regy_sm60<BN=96>` (`192` threads): regressed `Qwen4 pp2048 1960.17 -> 1892.94 t/s (-3.4%)`.
+    3. GDN prefill `V=32` (`64` CTAs on `56` SMs): regressed `Qwen4 pp2048 2066.3 -> 2053.7 t/s (-12.6 t/s)` (8 SMs took 2 CTAs + duplicated Gram/W solve); 3-slice `V=(48,40,40)` fits `48 <= 56` SMs cleanly.
+    4. Eager `ggml_build_forward_expand(gf, qkv_mixed/z)` in `src/models/qwen*.cpp`: regressed `27B-QAD tg128 50.15 -> 49.56 t/s (-0.59 t/s)` (`wqkv`/`z` are FP8, not NVFP4).
+    5. `q8_0_hc_down_scale_silu_packed_sm60<BN=1, NR=1>` (`260` CTAs vs `NR=3` `87` CTAs): regressed `Qwen4 tg128 119.32 -> 117.80 t/s (-1.52 t/s)` (3x `Y_h2` L2 reads + `REG 56->64` + 3x CTA dispatch).
+    6. Multi-CTA `top_k_m12` for `nrows<=4, ncols=8192`: regressed `Qwen4 tg64@32k 98.87 -> 97.92 t/s (-0.95 t/s)` (1 memset + 3 launches slower than 1-CTA register-cached `reg12<9>` on a 32 KB L2-hot row).
+    7. Serial-4-stream `dsv4_hc_post_rms_norm_mul_mcta_f32` (`8` CTAs x `128` thr + `__threadfence()`): regressed `Qwen4 tg128 119.35 -> 111.78 t/s (-7.5 t/s)` vs parallel 4-CTA x `1024`-thread `dsv4_hc_post_rms_norm_mul_q8_1_f32`.
+    8. Barrier-free redundant-read `add_rms_norm_mul_zb_f32` requiring disjoint `add_dst`/`mul_dst`: 0 hits on `27B-QAD` because `ggml_gallocr` aliases `add_dst`/`mul_dst` onto single-use `ar_out`; replaced by disjoint-column 8-CTA `add_rms_norm_mul_mcta_f32`.
+
