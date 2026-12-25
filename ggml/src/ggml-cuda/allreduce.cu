@@ -414,6 +414,7 @@ struct ggml_cuda_ar_pipeline {
     int      ar_mode;        // 1 = 2-kernel direct P2P FP16, 2 = upstream chunked/copy
     bool     last_used_copy_engine;
     bool     last_used_small_p2p;
+    bool     slot_ker_valid[GGML_CUDA_AR_POOL_SIZE];
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -471,7 +472,7 @@ static ggml_cuda_ar_slot_info ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * 
     const bool pool_lapped = p->call_count >= GGML_CUDA_AR_POOL_SIZE;
     p->call_count++;
 
-    if (pool_lapped) {
+    if (pool_lapped && p->slot_ker_valid[slot]) {
         for (int i = 0; i < p->n_devices; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
@@ -852,6 +853,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
         CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], cuda_ctx[i]->stream()));
         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, cuda_ctx[i]->stream()));
     }
+    p->slot_ker_valid[slot]       = true;
     p->host_large_read_done_valid = true;
     p->dev_tmp_kernel_done_valid  = true;
     p->last_used_copy_engine      = true;
@@ -958,7 +960,9 @@ bool ggml_cuda_ar_allreduce(
             }
             for (int64_t off = 0; off < ne; off += slot_cap_elems) {
                 const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
-                const int slot = ggml_cuda_ar_acquire_slot(p).slot;
+                const int  slot        = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
+                const bool pool_lapped = (p->call_count >= GGML_CUDA_AR_POOL_SIZE) && p->slot_ker_valid[slot];
+                p->call_count++;
                 const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
                 const bool wait_copy = (off == 0) && (p->last_used_copy_engine || fence_small_p2p) && p->dev_tmp_kernel_done_valid;
                 const int align_e = use_q8 ? 32 : 4;
@@ -1003,6 +1007,9 @@ bool ggml_cuda_ar_allreduce(
                         if (c == 0 && wait_copy) {
                             CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[peer], 0));
                         }
+                        if (c == 0 && pool_lapped) {
+                            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].ker, 0));
+                        }
                         CUDA_CHECK(cudaMemcpyPeerAsync(peer_ptr, p->devices[peer], loc_ptr, p->devices[i], sub_bytes, p->streams[i]));
                         CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[c * 2 + 1], p->streams[i]));
                     }
@@ -1041,6 +1048,7 @@ bool ggml_cuda_ar_allreduce(
                     CUDA_CHECK(cudaEventRecord(p->dev_tmp_kernel_done[i], stream));
                     CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
                 }
+                p->slot_ker_valid[slot]      = true;
                 p->dev_tmp_kernel_done_valid = true;
             }
             return true;
@@ -1049,6 +1057,7 @@ bool ggml_cuda_ar_allreduce(
         for (int64_t off = 0; off < ne; off += slot_cap_elems) {
             const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
             const int slot = static_cast<int>((p->call_count++) % GGML_CUDA_AR_POOL_SIZE);
+            p->slot_ker_valid[slot] = false;
             const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
             const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((chunk_ne + 3) / 4 + 255) / 256)));
             const bool wait_copy = (off == 0) && p->last_used_copy_engine && p->dev_tmp_kernel_done_valid;
@@ -1301,6 +1310,7 @@ bool ggml_cuda_ar_allreduce(
                     CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
                 }
             }
+            p->slot_ker_valid[slot] = last_chunk;
         }
     }
 

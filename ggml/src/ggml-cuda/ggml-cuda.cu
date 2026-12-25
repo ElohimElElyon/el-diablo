@@ -2603,6 +2603,29 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     ggml_cuda_ensure_unpadded(src0, ctx.stream());
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
+
+    // NV130 prefill: reuse cached FP16 MoE router weights (ffn_gate_inp) on HFMA2 instead of F32 sgemm.
+    static const bool opt_router_f16 = nv_opt_global() && nv_env_enabled("NV_OPT_ROUTER_F16");
+    if (opt_router_f16 && nv_is_130(cc) && prec != GGML_PREC_F32 &&
+            src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            src0->ne[1] == 256 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src1->ne[1] >= 9 && (src0->ne[0] & 7) == 0 && ggml_is_contiguous(src0) &&
+            std::strstr(src0->name, "gate_inp") != nullptr) {
+        if (const void * w_f16 = ggml_cuda_get_router_f16_weight(src0, ctx.stream())) {
+            ggml_tensor src0_f16 = *src0;
+            src0_f16.type  = GGML_TYPE_F16;
+            src0_f16.nb[0] = sizeof(half);
+            src0_f16.nb[1] = (size_t) src0->ne[0] * sizeof(half);
+            src0_f16.nb[2] = src0_f16.nb[1] * (size_t) src0->ne[1];
+            src0_f16.nb[3] = src0_f16.nb[2] * (size_t) src0->ne[2];
+            src0_f16.data  = const_cast<void *>(w_f16);
+            if (!ggml_cuda_mul_mat_f16_regy_sm60(ctx, &src0_f16, src1, dst)) {
+                ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, &src0_f16, src1, dst);
+            }
+            return;
+        }
+    }
+
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;

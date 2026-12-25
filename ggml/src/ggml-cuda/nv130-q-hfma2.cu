@@ -9320,25 +9320,30 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
 
 struct q_regy_sw_row_eo_sm60 {
     half (*sW_st)[72];
-    int w_r;
+    int w_r_pair; // (w_r & ~1)
+    int is_odd_r; // (w_r & 1), equals ((tid >> 1) & 1) -> partner is tid ^ 2
     struct Elem {
         half (*sW_st)[72];
-        int w_r;
+        int w_r_pair;
+        int is_odd_r;
         int idx;
         __device__ __forceinline__ void operator=(half2 v) const {
-            const half * hp = reinterpret_cast<const half *>(&v);
-            sW_st[idx * 2 + 0][w_r] = hp[0];
-            sW_st[idx * 2 + 1][w_r] = hp[1];
+            const uint32_t u_self = *reinterpret_cast<const uint32_t *>(&v);
+            const uint32_t u_part = __shfl_xor_sync(0xffffffffu, u_self, 2);
+            const uint32_t packed = is_odd_r
+                ? __byte_perm(u_part, u_self, 0x7632)
+                : __byte_perm(u_self, u_part, 0x5410);
+            *reinterpret_cast<uint32_t *>(&sW_st[idx * 2 + is_odd_r][w_r_pair]) = packed;
         }
     };
     __device__ __forceinline__ Elem operator[](int idx) const {
-        return Elem{sW_st, w_r, idx};
+        return Elem{sW_st, w_r_pair, is_odd_r, idx};
     }
 };
 
-// MoE Reg-Y BN=64 HFMA2 GEMM (64x64, THR=128, BK=32, LDS.128 on sW, Reg-Y via SHFL, .H0_H0/.H1_H1)
+// MoE Reg-Y BN=64 HFMA2 GEMM (64x64, THR=128, BK=32, STS.32+LDS.128 on sW, Reg-Y via SHFL, .H0_H0/.H1_H1)
 // Fuses gate+up via warp-lane split (lm 0..3 = W, lm 4..7 = G, single shfl_xor(4) at epilogue = zero extra acc regs).
-template <ggml_type TYPE, bool X_PADDED, bool HAS_GATE>
+template <ggml_type TYPE, bool X_PADDED, bool HAS_GATE, bool FAST_SWIGLU = false>
 __launch_bounds__(128, (TYPE == GGML_TYPE_IQ1_S || TYPE == GGML_TYPE_IQ1_M) ? 3 : 4)
 static __global__ void q_mmid_regy64_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -9347,12 +9352,12 @@ static __global__ void q_mmid_regy64_sm60(
         const int32_t * __restrict__ ids_dst,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         float         * __restrict__ D_ptr,
-        int M, int K, int n_experts, int n_expert_used, int ne11,
+        int M, int K, int n_experts, uint3 n_exp_fd, int ne11, uint3 ne11_fd,
         int64_t nb01, int64_t nb02,
         int64_t s1, int64_t s2,
         ggml_glu_op glu_op, float glu_limit) {
 #if NV130
-    constexpr int BM = 64, BN = 64, BK = 32;
+    constexpr int BM = 64, BN = 64, BK = 32, THR = 128;
     constexpr int BM_OUT = HAS_GATE ? 32 : 64;
     constexpr int WARP_N = 16, TN = 4, TN2 = 2, PAIRS = 8, K_PER_LANE = 8;
     constexpr int SW_STRIDE = BM + 8;
@@ -9369,43 +9374,41 @@ static __global__ void q_mmid_regy64_sm60(
     const int block_m = blockIdx.x * BM_OUT;
     if (block_m >= M) return;
 
-    __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
-    __shared__ int s_dst_idx[BN];
-    __shared__ int s_y_vec[BN];
+    __shared__ alignas(16) half    sW[2][BK][SW_STRIDE];
+    __shared__             int64_t s_dst_off[BN];
+    __shared__             int     s_y_vec[BN];
 
     extern __shared__ uint32_t smem_dyn[];
     const uint32_t * s_lut  = nullptr;
     const uint8_t  * s_ksgn = nullptr;
     if constexpr (TYPE == GGML_TYPE_IQ1_S || TYPE == GGML_TYPE_IQ1_M) {
-        #pragma unroll
-        for (int i = tid; i < 512; i += 128) {
+        for (int i = tid; i < 512; i += THR) {
             reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq1s_grid_gpu)[i]);
         }
         s_lut = smem_dyn;
     } else if constexpr (TYPE == GGML_TYPE_IQ2_XS) {
-        #pragma unroll
-        for (int i = tid; i < 256; i += 128) {
+        for (int i = tid; i < 256; i += THR) {
             reinterpret_cast<uint4 *>(smem_dyn)[i] = __ldg(&reinterpret_cast<const uint4 *>(iq2xs_grid)[i]);
         }
         uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 1024);
-        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        if (tid < 128) ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
         s_lut  = smem_dyn;
         s_ksgn = ks_dst;
     } else if constexpr (TYPE == GGML_TYPE_IQ2_XXS) {
-        reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq2xxs_grid)[tid]);
+        if (tid < 128) reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq2xxs_grid)[tid]);
         uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 512);
-        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        if (tid < 128) ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
         s_lut  = smem_dyn;
         s_ksgn = ks_dst;
     } else if constexpr (TYPE == GGML_TYPE_IQ3_S) {
-        reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3s_grid)[tid]);
+        if (tid < 128) reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3s_grid)[tid]);
         s_lut = smem_dyn;
     } else if constexpr (TYPE == GGML_TYPE_IQ3_XXS) {
         if (tid < 64) {
             reinterpret_cast<uint4 *>(smem_dyn)[tid] = __ldg(&reinterpret_cast<const uint4 *>(iq3xxs_grid)[tid]);
         }
         uint8_t * ks_dst = reinterpret_cast<uint8_t *>(smem_dyn + 256);
-        ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
+        if (tid < 128) ks_dst[tid] = __ldg(&ksigns_iq2xs[tid]);
         s_lut  = smem_dyn;
         s_ksgn = ks_dst;
     }
@@ -9413,12 +9416,19 @@ static __global__ void q_mmid_regy64_sm60(
     if (tid < BN) {
         if (tid < n_cols_tile) {
             const int dst_idx = ids_dst[col_low + tid];
-            s_dst_idx[tid] = dst_idx;
-            const int tok  = dst_idx / n_expert_used;
-            const int slot = dst_idx - tok * n_expert_used;
-            s_y_vec[tid]   = tok * ne11 + (ne11 == 1 ? 0 : (slot % ne11));
+            if (dst_idx >= 0) {
+                const uint2 dm = fast_div_modulo((uint32_t) dst_idx, n_exp_fd);
+                const uint32_t tok  = dm.x;
+                const uint32_t slot = dm.y;
+                const uint32_t y_sl = (ne11 == 1) ? 0u : fast_div_modulo(slot, ne11_fd).y;
+                s_dst_off[tid] = int64_t(tok) * s2 + int64_t(slot) * s1;
+                s_y_vec[tid]   = (int) (tok * (uint32_t) ne11 + y_sl);
+            } else {
+                s_dst_off[tid] = -1;
+                s_y_vec[tid]   = -1;
+            }
         } else {
-            s_dst_idx[tid] = -1;
+            s_dst_off[tid] = -1;
             s_y_vec[tid]   = -1;
         }
     }
@@ -9441,6 +9451,7 @@ static __global__ void q_mmid_regy64_sm60(
     const uint8_t * G_exp = HAS_GATE ? (G_ptr + int64_t(expert_id) * nb02) : nullptr;
     const int r_local = HAS_GATE ? (w_r & 31) : w_r;
     const uint8_t * mat_base = (HAS_GATE && w_r >= 32) ? G_exp : W_exp;
+    const bool full_m  = (block_m + BM_OUT <= M);
     const bool w_valid = (block_m + r_local < M);
 
     uint32_t h_acc[4][TN];
@@ -9468,8 +9479,22 @@ static __global__ void q_mmid_regy64_sm60(
         }
     };
     auto store_w = [&](int st, int b32) {
-        if (w_valid) {
-            w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, b32, w_h, q_regy_sw_row_eo_sm60{sW[st], w_r}, s_lut, s_ksgn);
+        if (full_m) {
+            w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, b32, w_h,
+                q_regy_sw_row_eo_sm60{sW[st], w_r & ~1, w_r & 1}, s_lut, s_ksgn);
+        } else if (w_valid) {
+            struct ScalarDst {
+                half (*sW_st)[72]; int w_r;
+                struct E { half (*sW_st)[72]; int w_r, idx;
+                    __device__ __forceinline__ void operator=(half2 v) const {
+                        const half * hp = reinterpret_cast<const half *>(&v);
+                        sW_st[idx * 2 + 0][w_r] = hp[0];
+                        sW_st[idx * 2 + 1][w_r] = hp[1];
+                    }
+                };
+                __device__ __forceinline__ E operator[](int idx) const { return E{sW_st, w_r, idx}; }
+            };
+            w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, b32, w_h, ScalarDst{sW[st], w_r}, s_lut, s_ksgn);
         } else {
             const half z = __float2half(0.0f);
             #pragma unroll
@@ -9531,6 +9556,13 @@ static __global__ void q_mmid_regy64_sm60(
         }
     }
 
+    int64_t dst_off[TN];
+    #pragma unroll
+    for (int j = 0; j < TN; ++j) {
+        const int col = tn_base + j;
+        dst_off[j] = (col < n_cols_tile) ? s_dst_off[col] : -1;
+    }
+
     if constexpr (HAS_GATE) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -9538,15 +9570,8 @@ static __global__ void q_mmid_regy64_sm60(
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
                 const float g_val = __shfl_xor_sync(0xffffffffu, f_acc[i][j], 4);
-                const int col = tn_base + j;
-                if (lm < 4 && row < M && col < n_cols_tile) {
-                    const int dst_idx = s_dst_idx[col];
-                    if (dst_idx >= 0) {
-                        const int tok  = dst_idx / n_expert_used;
-                        const int slot = dst_idx - tok * n_expert_used;
-                        D_ptr[int64_t(tok) * s2 + int64_t(slot) * s1 + row] =
-                            q_hfma2_apply_glu(f_acc[i][j], g_val, glu_op, glu_limit);
-                    }
+                if (lm < 4 && row < M && dst_off[j] >= 0) {
+                    D_ptr[dst_off[j] + row] = q_hfma2_apply_glu_t<FAST_SWIGLU>(f_acc[i][j], g_val, glu_op, glu_limit);
                 }
             }
         }
@@ -9557,21 +9582,15 @@ static __global__ void q_mmid_regy64_sm60(
             if (row >= M) break;
             #pragma unroll
             for (int j = 0; j < TN; ++j) {
-                const int col = tn_base + j;
-                if (col < n_cols_tile) {
-                    const int dst_idx = s_dst_idx[col];
-                    if (dst_idx >= 0) {
-                        const int tok  = dst_idx / n_expert_used;
-                        const int slot = dst_idx - tok * n_expert_used;
-                        D_ptr[int64_t(tok) * s2 + int64_t(slot) * s1 + row] = f_acc[i][j];
-                    }
+                if (dst_off[j] >= 0) {
+                    D_ptr[dst_off[j] + row] = f_acc[i][j];
                 }
             }
         }
     }
 #else
     GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, ids_dst, tile_spec, D_ptr,
-                     M, K, n_experts, n_expert_used, ne11, nb01, nb02, s1, s2, glu_op, glu_limit);
+                     M, K, n_experts, n_exp_fd, ne11, ne11_fd, nb01, nb02, s1, s2, glu_op, glu_limit);
 #endif
 }
 
@@ -9725,6 +9744,9 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
                           : ((src0->type == GGML_TYPE_IQ3_S) ? 2048u
                           : ((src0->type == GGML_TYPE_IQ3_XXS) ? 1152u : 0u))));
 
+    const uint3 n_exp_fd = init_fastdiv_values((uint32_t) n_expert_used);
+    const uint3 ne11_fd  = init_fastdiv_values((uint32_t) ne11);
+
     auto run_mmid_ch = [&](int ch, float * out_ptr) -> bool {
         const int  bn_c   = (ch == 3) ? 64 : ((ch == 1) ? 32 : 16);
         const bool cap4_c = (ch == 2);
@@ -9762,10 +9784,20 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
             auto run_regy64 = [&](auto pad_tag, auto gate_tag) {
                 constexpr bool PAD = decltype(pad_tag)::value;
                 constexpr bool GT  = decltype(gate_tag)::value;
-                q_mmid_regy64_sm60<T, PAD, GT><<<grid_c, 128, lut_smem, stream>>>(
+                if constexpr (GT) {
+                    if (glu_op == GGML_GLU_OP_SWIGLU) {
+                        q_mmid_regy64_sm60<T, PAD, GT, true><<<grid_c, 128, lut_smem, stream>>>(
+                            (const uint8_t *) w_ptr, (const uint8_t *) g_ptr,
+                            y_q_buf.ptr, ids_dst.get(), tile_spec.get(), out_ptr,
+                            (int) ne01, (int) ne00, (int) ne02, n_exp_fd, (int) ne11, ne11_fd,
+                            (int64_t) nb01, (int64_t) nb02, s1, s2, glu_op, glu_limit);
+                        return;
+                    }
+                }
+                q_mmid_regy64_sm60<T, PAD, GT, false><<<grid_c, 128, lut_smem, stream>>>(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                     y_q_buf.ptr, ids_dst.get(), tile_spec.get(), out_ptr,
-                    (int) ne01, (int) ne00, (int) ne02, (int) n_expert_used, (int) ne11,
+                    (int) ne01, (int) ne00, (int) ne02, n_exp_fd, (int) ne11, ne11_fd,
                     (int64_t) nb01, (int64_t) nb02, s1, s2, glu_op, glu_limit);
             };
             auto run_bn = [&](auto pad_tag, auto gate_tag) {
