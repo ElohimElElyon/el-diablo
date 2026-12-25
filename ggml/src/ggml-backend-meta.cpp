@@ -3543,12 +3543,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // mutex-guarded capture counter, thread-safe CUDA runtime).  Disable for
     // other configurations via NV_OPT_META_PRELAUNCH=0.
     static const bool meta_prelaunch = []() {
-        const char * g = std::getenv("NV_OPT");
-        if (g != nullptr && std::strcmp(g, "0") == 0) {
-            return false;
-        }
         const char * e = std::getenv("NV_OPT_META_PRELAUNCH");
-        return e == nullptr || std::strcmp(e, "0") != 0;
+        return e != nullptr && std::strcmp(e, "0") != 0;
     }();
     const bool prelaunch_first = meta_prelaunch && n_backends == 2 && backend_ctx->comm_ctx != nullptr;
 
