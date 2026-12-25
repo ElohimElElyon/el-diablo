@@ -103,7 +103,8 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
 int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i,
-                                          const half *                pre_y_f16 = nullptr);
+                                          const half *                pre_y_f16 = nullptr,
+                                          bool                        dry_run   = false);
 
 // All chips: Fused GDN norm_gated: RMS_NORM(head=128) * ssm_norm * SILU/SIGMOID(gate)
 // (+ optional FP4, Q8_1, Y16, or Q8_0_H2 pack; allows optional VIEW before UNARY).
@@ -132,4 +133,6 @@ int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
 // Returns nodes_to_skip (> 0) on hit, or 0 on fallback.
 int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
                                  const ggml_cgraph *         cgraph,
-                                 int                         i);
+                                 int                         i,
+                                 const half *                pre_xn_f16 = nullptr,
+                                 bool                        dry_run    = false);
