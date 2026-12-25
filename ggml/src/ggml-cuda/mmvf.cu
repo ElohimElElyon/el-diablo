@@ -869,7 +869,8 @@ static __global__ void __launch_bounds__(32 * NWARPS, 1) mul_mat_vec_f_fp8_mr_sm
         const ggml_cuda_mm_fusion_args_device fusion, float * __restrict__ dst_ptr,
         const int ncols, const int nrows, const int stride_row,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+        const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int row0 = (blockIdx.x * NWARPS + threadIdx.y) * MR;
     if (row0 >= nrows) {
@@ -925,6 +926,7 @@ static __global__ void __launch_bounds__(32 * NWARPS, 1) mul_mat_vec_f_fp8_mr_sm
             sumh2[r] = __hfma2(hx7, hy7, sumh2[r]);
         }
     }
+    __shared__ float s_row[16];
 #pragma unroll
     for (int r = 0; r < MR; ++r) {
         float val = warp_reduce_sum<32>(no_fp8_reduce_h2_raw(sumh2[r]));
@@ -933,12 +935,31 @@ static __global__ void __launch_bounds__(32 * NWARPS, 1) mul_mat_vec_f_fp8_mr_sm
                 val *= __ldg(static_cast<const float *>(fusion.x_scale));
             }
             dst[row0 + r] = val;
+            if constexpr (MR == 8 && NWARPS == 2) {
+                if (peer_out != nullptr) {
+                    s_row[threadIdx.y * 8 + r] = val;
+                }
+            }
+        }
+    }
+    if constexpr (MR == 8 && NWARPS == 2) {
+        if (peer_out != nullptr) {
+            __syncthreads();
+            if (threadIdx.y == 0 && tid < 4) {
+                const int b = tid * 4;
+                const half2 h0 = __float22half2_rn(make_float2(s_row[b + 0], s_row[b + 1]));
+                const half2 h1 = __float22half2_rn(make_float2(s_row[b + 2], s_row[b + 3]));
+                uint2 u;
+                memcpy(&u.x, &h0, sizeof(uint32_t));
+                memcpy(&u.y, &h1, sizeof(uint32_t));
+                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + tid] = u;
+            }
         }
     }
 #else
     GGML_UNUSED_VARS(x_ptr, y_ptr, fusion, dst_ptr, ncols, nrows, stride_row,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, peer_out);
 #endif
 }
 
@@ -1353,7 +1374,8 @@ void launch_mul_mat_vec_f_cuda(
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
-        const int64_t nsamples_or_ntokens, const int64_t ids_stride, cudaStream_t stream) {
+        const int64_t nsamples_or_ntokens, const int64_t ids_stride, cudaStream_t stream,
+        half * ar_peer = nullptr, bool * ar_pushed = nullptr) {
     GGML_ASSERT(ncols        % 2 == 0);
     GGML_ASSERT(stride_row   % 2 == 0);
     GGML_ASSERT(stride_col_y % 2 == 0);
@@ -1415,16 +1437,24 @@ void launch_mul_mat_vec_f_cuda(
                     if (!mr4_gate_or_bias && nrows >= 4096 && (nrows % 8 == 0)) {
                         const dim3 grid_mr8((unsigned int) ((nrows + 15) / 16), (unsigned int) nchannels_dst, (unsigned int) nsamples_or_ntokens);
                         const dim3 block_mr8(32, 2, 1);
+                        half * peer_use = nullptr;
+                        if (ar_peer != nullptr && ar_pushed != nullptr &&
+                                (nrows & 15) == 0 &&
+                                nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+                                (((uintptr_t) ar_peer) & 7) == 0) {
+                            peer_use = ar_peer;
+                            *ar_pushed = true;
+                        }
                         if (mr4_scale_only) {
                             mul_mat_vec_f_fp8_mr_sm60<8, 2, true><<<grid_mr8, block_mr8, 0, stream>>>(
                                 x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                                 channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
-                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst, peer_use);
                         } else {
                             mul_mat_vec_f_fp8_mr_sm60<8, 2, false><<<grid_mr8, block_mr8, 0, stream>>>(
                                 x, y, fusion, dst, (int) ncols, (int) nrows, (int) stride_row,
                                 channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
-                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                                sample_ratio_fd, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst, peer_use);
                         }
                         return;
                     }
@@ -1607,7 +1637,8 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
-        const int64_t ids_stride, cudaStream_t stream) {
+        const int64_t ids_stride, cudaStream_t stream,
+        half * ar_peer = nullptr, bool * ar_pushed = nullptr) {
 
     const bool has_ids = ids != nullptr;
 
@@ -1639,7 +1670,7 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
                 (x, y, ids, fusion, dst, ncols, nrows, stride_row, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
                  stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 nsamples_dst, ids_stride, stream);
+                 nsamples_dst, ids_stride, stream, ar_peer, ar_pushed);
             break;
         case 2:
             launch_mul_mat_vec_f_cuda<T, type_acc, 2>
@@ -1703,21 +1734,22 @@ static void mul_mat_vec_f_cuda(
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
         const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst, const int64_t nsamples_x,
         const int64_t nsamples_dst, const int64_t stride_sample_x, const int64_t stride_sample_y, const int64_t stride_sample_dst,
-        const int64_t ids_stride, enum ggml_prec prec, cudaStream_t stream) {
+        const int64_t ids_stride, enum ggml_prec prec, cudaStream_t stream,
+        half * ar_peer = nullptr, bool * ar_pushed = nullptr) {
 
     if constexpr(std::is_same_v<T, half> || std::is_same_v<T, ggml_fp8_e4m3_t>) {
         if (prec == GGML_PREC_UNDEFINED) {
             mul_mat_vec_f_cuda_switch_ncols_dst<T, half>
                 (x, y, ids, fusion, dst, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst,
                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
-                stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+                stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, ar_peer, ar_pushed);
             return;
         }
     }
     mul_mat_vec_f_cuda_switch_ncols_dst<T, float>
         (x, y, ids, fusion, dst, ncols, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst,
         nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y,
-        stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+        stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream, ar_peer, ar_pushed);
 }
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -1879,9 +1911,17 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                     ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
                 break;
             }
+            half * ar_peer = nullptr;
+            bool * ar_pushed = nullptr;
+            if (ncols_dst == 1 && nchannels_dst == 1 && ne3 == 1 && ids_d == nullptr &&
+                    ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                    ctx.ar_push.node == dst && ctx.ar_push.ne == ne01) {
+                ar_peer   = ctx.ar_push.peer;
+                ar_pushed = &ctx.ar_push.pushed;
+            }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
+                ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream(), ar_peer, ar_pushed);
         } break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));

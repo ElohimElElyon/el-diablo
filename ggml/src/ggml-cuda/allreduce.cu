@@ -941,12 +941,15 @@ bool ggml_cuda_ar_allreduce(
     const int n = p->n_devices;
     GGML_ASSERT(n == 2);
 
-    // Flush any unconsumed deferred add and clear pending state.
+    // Flush any unconsumed deferred add and clear pending/push state.
     // Between alternating small-P2P slots (0/1), the intervening slot's ev.app handshake already
     // transitively fences dev_tmp[peer] + prev_slot; only record ev.ker if leaving small-P2P.
     int prev_deferred_slot = -1;
+    ggml_backend_cuda_context::ggml_cuda_ar_push_target saved_push[2] = {};
     for (int i = 0; i < n; ++i) {
         auto * c = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        saved_push[i] = c->ar_push;
+        c->ar_push = {};
         if (c->ar_pending.slot >= 0) {
             ggml_cuda_ar_flush_pending(*c);
             prev_deferred_slot = c->ar_pending.slot;
@@ -1128,10 +1131,17 @@ bool ggml_cuda_ar_allreduce(
                 }
                 half * peer_buf = reinterpret_cast<half *>(p->dev_tmp[peer] + slot_off);
                 float * loc_f32 = static_cast<float *>(tensors[i]->data) + off;
+                const bool epilogue_done = off == 0 && compute_flag[i] &&
+                    saved_push[i].slot == slot &&
+                    saved_push[i].peer == peer_buf &&
+                    saved_push[i].ne == chunk_ne &&
+                    saved_push[i].pushed;
                 if (compute_flag[i]) {
-                    ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
-                        loc_f32, peer_buf, chunk_ne);
-                    CUDA_CHECK(cudaGetLastError());
+                    if (!epilogue_done) {
+                        ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
+                            loc_f32, peer_buf, chunk_ne);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
                 } else {
                     CUDA_CHECK(cudaMemsetAsync(loc_f32, 0, (size_t) chunk_ne * sizeof(float), stream));
                     CUDA_CHECK(cudaMemsetAsync(peer_buf, 0, (size_t) chunk_ne * sizeof(half), stream));
@@ -1388,6 +1398,70 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+bool ggml_cuda_ar_prepare_push(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor          ** tensors) {
+    if (p == nullptr || p->n_devices != 2) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        auto * c = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        c->ar_push = {};
+    }
+    static const bool opt_epilogue_push = nv_opt_global() && nv_opt_ar() && nv_env_enabled("NV_OPT_AR_EPILOGUE_PUSH");
+    if (!opt_epilogue_push) {
+        return false;
+    }
+    if (tensors[0] == nullptr || tensors[1] == nullptr) {
+        return false;
+    }
+    if (tensors[0]->type != GGML_TYPE_F32 || tensors[1]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(tensors[0]);
+    const size_t input_nbytes = ggml_nbytes(tensors[0]);
+    if (ne <= 0 || (ne & 3) != 0 || ne != ggml_nelements(tensors[1]) ||
+            !ggml_is_contiguous(tensors[0]) || !ggml_is_contiguous(tensors[1])) {
+        return false;
+    }
+    const bool use_bf16 = p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
+    if (!use_bf16 || !p->use_fp16_wire || !p->p2p_ok || p->ar_mode != 1) {
+        return false;
+    }
+    if (!ggml_cuda_ar_ensure_scratch(p, backends, false) || p->copy_bytes < 4 * sizeof(half)) {
+        return false;
+    }
+    static const bool opt_ar_dma = []() {
+        const char * e = getenv("NV_OPT_AR_DMA");
+        return e == nullptr || e[0] != '0';
+    }();
+    const size_t fp16_wire_bytes = (size_t) ne * sizeof(half);
+    if (opt_ar_dma && fp16_wire_bytes >= 256 * 1024) {
+        return false;
+    }
+    const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
+    if (ne > slot_cap_elems) {
+        return false;
+    }
+    const int slot = static_cast<int>(p->call_count % GGML_CUDA_AR_POOL_SIZE);
+    // Only arm when peer slot is already transitively fenced by prior small-P2P ev.app.
+    if (p->slot_ker_valid[slot] || (p->last_used_copy_engine && p->dev_tmp_kernel_done_valid)) {
+        return false;
+    }
+    const size_t slot_off = (size_t) slot * (p->copy_bytes / 2);
+    for (int i = 0; i < 2; ++i) {
+        if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        const int peer = 1 - i;
+        auto * c = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        half * peer_buf = reinterpret_cast<half *>(p->dev_tmp[peer] + slot_off);
+        c->ar_push = { tensors[i], peer_buf, ne, slot, false };
+    }
+    return true;
+}
+
 void ggml_cuda_ar_flush_pending(ggml_backend_cuda_context & ctx) {
     if (ctx.ar_pending.slot >= 0 && !ctx.ar_pending.consumed) {
         ggml_cuda_set_device(ctx.device);
@@ -1413,6 +1487,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int *, size_t) {
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 }
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
+    return false;
+}
+bool ggml_cuda_ar_prepare_push(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
     return false;
 }
 void ggml_cuda_ar_flush_pending(ggml_backend_cuda_context &) {

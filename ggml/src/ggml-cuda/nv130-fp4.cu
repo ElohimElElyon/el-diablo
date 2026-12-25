@@ -269,7 +269,7 @@ static __device__ __forceinline__ void fp4_pack_glu16_warp_sm60(
 // ---------------------------------------------------------------------------
 // Path 1 (N == 1): Coalesced GEMV reading pre-packed Y
 // ---------------------------------------------------------------------------
-template <bool X_PADDED, bool HAS_GATE, bool FP16_ACC = false>
+template <bool X_PADDED, bool HAS_GATE, bool FP16_ACC = false, bool PUSH_PEER = false>
 __launch_bounds__(128, 6)
 static __global__ void fp4_gemv_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
@@ -280,7 +280,8 @@ static __global__ void fp4_gemv_hfma2_sm60(
         const float   * __restrict__ w_scale_ptr,
         const float   * __restrict__ g_scale_ptr,
         int M, int K, int nb01,
-        ggml_glu_op glu_op, float glu_limit) {
+        ggml_glu_op glu_op, float glu_limit,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
@@ -390,19 +391,41 @@ static __global__ void fp4_gemv_hfma2_sm60(
             w_sup0 += 4 * sizeof(super_nvfp4_x4);
         }
 
-        #pragma unroll
-        for (int r = 0; r < ROWS_PER_WARP; ++r) {
-            float v = warp_reduce_sum<32>(__low2float(acc_h[r]) + __high2float(acc_h[r]));
-            float gv = 0.0f;
-            if constexpr (HAS_GATE) {
-                gv = warp_reduce_sum<32>(__low2float(acc_gh[r]) + __high2float(acc_gh[r]));
-            }
-            if (lane_id == 0 && row0 + r < M) {
-                float val = v * ws_rem;
-                if constexpr (HAS_GATE) {
-                    val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+        if constexpr (PUSH_PEER && !HAS_GATE && ROWS_PER_WARP == 4) {
+            __shared__ float s_row[16];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float val = warp_reduce_sum<32>(__low2float(acc_h[r]) + __high2float(acc_h[r])) * ws_rem;
+                if (lane_id == 0) {
+                    D_ptr[row0 + r] = val;
+                    s_row[warp_id * 4 + r] = val;
                 }
-                D_ptr[row0 + r] = val;
+            }
+            __syncthreads();
+            if (threadIdx.x < 4) {
+                const int b = threadIdx.x * 4;
+                const half2 h0 = __float22half2_rn(make_float2(s_row[b + 0], s_row[b + 1]));
+                const half2 h1 = __float22half2_rn(make_float2(s_row[b + 2], s_row[b + 3]));
+                uint2 u;
+                memcpy(&u.x, &h0, sizeof(uint32_t));
+                memcpy(&u.y, &h1, sizeof(uint32_t));
+                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + threadIdx.x] = u;
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                float v = warp_reduce_sum<32>(__low2float(acc_h[r]) + __high2float(acc_h[r]));
+                float gv = 0.0f;
+                if constexpr (HAS_GATE) {
+                    gv = warp_reduce_sum<32>(__low2float(acc_gh[r]) + __high2float(acc_gh[r]));
+                }
+                if (lane_id == 0 && row0 + r < M) {
+                    float val = v * ws_rem;
+                    if constexpr (HAS_GATE) {
+                        val = fp4_apply_glu(val, gv * gs_rem, glu_op, glu_limit);
+                    }
+                    D_ptr[row0 + r] = val;
+                }
             }
         }
         return;
@@ -2528,7 +2551,8 @@ static __global__ void mxfp4_gemv_hfma2_sm60(
         const float   * __restrict__ y_d,
         float         * __restrict__ D_ptr,
         int M, int K, int nb01,
-        ggml_glu_op glu_op, float glu_limit) {
+        ggml_glu_op glu_op, float glu_limit,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     const int warp_id = threadIdx.x >> 5;
     const int lane_id = threadIdx.x & 31;
@@ -3150,14 +3174,31 @@ bool ggml_cuda_mul_mat_fp4(
         const int rows_per_cta = (x_padded && has_gate) ? 8 : 16;
         const int grid_x = (int) ((ne01 + rows_per_cta - 1) / rows_per_cta);
         const dim3 grid((unsigned int) grid_x, 1, 1);
+        half * ar_peer = nullptr;
+        if (!has_gate && x_padded && allow_fp16_acc && (ne01 & 15) == 0 &&
+                ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                ctx.ar_push.node == dst && ctx.ar_push.ne == ne01 &&
+                (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+            ar_peer = ctx.ar_push.peer;
+            ctx.ar_push.pushed = true;
+        }
         auto launch_gemv = [&](auto pad_tag, auto gate_tag, auto h2_tag) {
             constexpr bool PAD = decltype(pad_tag)::value;
             constexpr bool GT  = decltype(gate_tag)::value;
             constexpr bool H2A = decltype(h2_tag)::value;
-            fp4_gemv_hfma2_sm60<PAD, GT, H2A><<<grid, 128, 0, stream>>>(
+            if constexpr (PAD && !GT && H2A) {
+                if (ar_peer != nullptr) {
+                    fp4_gemv_hfma2_sm60<true, false, true, true><<<grid, 128, 0, stream>>>(
+                        (const uint8_t *) w_ptr, nullptr,
+                        y_q_ptr, y_d_ptr, (float *) dst->data,
+                        w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne00, (int) nb01, glu_op, glu_limit, ar_peer);
+                    return;
+                }
+            }
+            fp4_gemv_hfma2_sm60<PAD, GT, H2A, false><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                 y_q_ptr, y_d_ptr, (float *) dst->data,
-                w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne00, (int) nb01, glu_op, glu_limit);
+                w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne00, (int) nb01, glu_op, glu_limit, nullptr);
         };
         if (x_padded) {
             if (allow_fp16_acc) {

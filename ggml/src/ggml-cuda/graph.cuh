@@ -57,6 +57,10 @@ struct ggml_cuda_graph {
     float      * ar_loc  = nullptr;
     const half * ar_peer = nullptr;
     int64_t      ar_ne   = 0;
+    const ggml_tensor * ar_push_node  = nullptr;
+    half              * ar_push_peer  = nullptr;
+    int64_t             ar_push_ne    = 0;
+    bool                ar_push_baked = false;
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];

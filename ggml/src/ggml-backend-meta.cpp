@@ -2730,8 +2730,9 @@ struct ggml_backend_meta_context {
     size_t                      active_slot                  = 0;
     size_t                      next_slot                    = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    void *                               comm_ctx               = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_allreduce         = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_prepare_allreduce = nullptr;
 
     // Persistent prelaunch worker thread for 2-GPU tensor-split subgraph 0 (avoids per-call
     // pthread create/join jitter and cold CUDA runtime TLS on backend 1).
@@ -2842,6 +2843,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_prepare_allreduce = (ggml_backend_comm_allreduce_tensor_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_prepare_allreduce_tensor");
         }
     }
 
@@ -3549,6 +3553,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const bool prelaunch_first = meta_prelaunch && n_backends == 2 && backend_ctx->comm_ctx != nullptr;
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs[slot]; i++) {
+        if (n_backends > 1 && backend_ctx->subgraph_needs_allreduce[slot][i] &&
+                backend_ctx->comm_ctx && backend_ctx->comm_prepare_allreduce) {
+            ggml_tensor * ar_nodes[GGML_BACKEND_META_MAX_DEVICES];
+            for (size_t j = 0; j < n_backends; j++) {
+                auto & bcj = backend_ctx->backend_configs[j];
+                ggml_cgraph * cgraph_ij = bcj.cgraphs[slot][i].cgraph_main;
+                ar_nodes[j] = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
+            }
+            backend_ctx->comm_prepare_allreduce(backend_ctx->comm_ctx, ar_nodes);
+        }
         if (prelaunch_first && i == 0) {
             auto & bcj_last  = backend_ctx->backend_configs[n_backends - 1];
             auto & bcj_first = backend_ctx->backend_configs[0];

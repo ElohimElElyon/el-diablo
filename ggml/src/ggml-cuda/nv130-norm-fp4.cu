@@ -3046,7 +3046,8 @@ static __global__ void __launch_bounds__(128, 8) q8_0_shexp_down_8l_moe_tail_sm6
         const float         * __restrict__ weights,
         float               * __restrict__ dst,
         const int M_out,
-        const int n_exp) {
+        const int n_exp,
+        half                * __restrict__ peer_out = nullptr) {
 #if NV130
     const int tid    = threadIdx.x;
     const int warp   = tid >> 5;
@@ -3158,10 +3159,25 @@ static __global__ void __launch_bounds__(128, 8) q8_0_shexp_down_8l_moe_tail_sm6
             const float es = expert_scale ? __ldg(&expert_scale[e]) : 1.0f;
             moe_sum += (__ldg(&experts[int64_t(e) * M_out + out_row]) * es) * __ldg(&weights[e]);
         }
-        dst[out_row] = fmaf(g, s_sh[tid], moe_sum);
+        const float v = fmaf(g, s_sh[tid], moe_sum);
+        dst[out_row] = v;
+        if (peer_out != nullptr) {
+            s_sh[tid] = v;
+        }
+    }
+    if (peer_out != nullptr) {
+        __syncthreads();
+        if (tid < 4) {
+            const half2 h0 = __float22half2_rn(make_float2(s_sh[tid * 4 + 0], s_sh[tid * 4 + 1]));
+            const half2 h1 = __float22half2_rn(make_float2(s_sh[tid * 4 + 2], s_sh[tid * 4 + 3]));
+            uint2 u;
+            memcpy(&u.x, &h0, sizeof(uint32_t));
+            memcpy(&u.y, &h1, sizeof(uint32_t));
+            reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + tid] = u;
+        }
     }
 #else
-    GGML_UNUSED_VARS(W_down, shexp_h, gate_scalar, experts, expert_scale, weights, dst, M_out, n_exp);
+    GGML_UNUSED_VARS(W_down, shexp_h, gate_scalar, experts, expert_scale, weights, dst, M_out, n_exp, peer_out);
 #endif
 }
 
@@ -3324,6 +3340,14 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
         es_dst,
         (int) M_sh, (int) K, (int) n_exp);
 
+    half * ar_peer = nullptr;
+    if (ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+            ctx.ar_push.node == add && ctx.ar_push.ne == M_out &&
+            (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+        ar_peer = ctx.ar_push.peer;
+        ctx.ar_push.pushed = true;
+    }
+
     q8_0_shexp_down_8l_moe_tail_sm60<<<(unsigned int) (M_out >> 4), 128, 0, stream>>>(
         reinterpret_cast<const super_q8_0_x4 *>(w_down_p),
         (const float *) glu->data,
@@ -3332,7 +3356,7 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
         es_k2,
         w_k2,
         (float *) add->data,
-        (int) M_out, (int) n_exp);
+        (int) M_out, (int) n_exp, ar_peer);
 
     return total_n - 1;
 }

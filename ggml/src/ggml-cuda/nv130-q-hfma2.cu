@@ -5646,7 +5646,8 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
         const float2  * __restrict__ Yds_ptr,
         float         * __restrict__ D_ptr,
         int M, int K, int nb01, int ldc,
-        ggml_glu_op glu_op, float glu_limit) {
+        ggml_glu_op glu_op, float glu_limit,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     constexpr int RPW = (RPW_OVR > 0) ? RPW_OVR : (HAS_GATE ? 1 : 2);
     const int warp_id = threadIdx.x >> 5;
@@ -5815,8 +5816,29 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
             }
         }
     }
+    if constexpr (BN == 1 && !HAS_GATE && RPW == 4) {
+        if (peer_out != nullptr) {
+            __shared__ float s_row[WARPS * 4];
+            if (lane_id == 0) {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    s_row[warp_id * 4 + r] = acc[r][0];
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x < WARPS) {
+                const int b = threadIdx.x * 4;
+                const half2 h0 = __float22half2_rn(make_float2(s_row[b + 0], s_row[b + 1]));
+                const half2 h1 = __float22half2_rn(make_float2(s_row[b + 2], s_row[b + 3]));
+                uint2 u;
+                memcpy(&u.x, &h0, sizeof(uint32_t));
+                memcpy(&u.y, &h1, sizeof(uint32_t));
+                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * WARPS + threadIdx.x] = u;
+            }
+        }
+    }
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, D_ptr, M, K, nb01, ldc, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, D_ptr, M, K, nb01, ldc, glu_op, glu_limit, peer_out);
 #endif
 }
 
@@ -6117,16 +6139,25 @@ static bool q8_0_try_gemm_small_n_sm60(
 
     // Large-M padded Q8_0 (!HAS_GATE): amortize Yh/Yds loads over 4 rows/warp (M>=2048).
     if (x_padded && !has_gate) {
+        half * ar_peer = nullptr;
+        const int ar_align = (M >= 6144) ? 16 : 8;
+        if (N == 1 && M >= 2048 && (M % ar_align) == 0 &&
+                ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                ctx.ar_push.node == dst && ctx.ar_push.ne == M &&
+                (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+            ar_peer = ctx.ar_push.peer;
+            ctx.ar_push.pushed = true;
+        }
         if (N == 1 && M >= 6144) {
             const int gx = (M + 15) / 16;
             q8_0_gemm_hfma2_small_n_sm60<1, true, false, 4, 4><<<gx, 128, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit, ar_peer);
             return true;
         }
         if (N == 1 && M >= 2048) {
             const int gx = (M + 7) / 8;
             q8_0_gemm_hfma2_small_n_sm60<1, true, false, 4, 2><<<gx, 64, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit, ar_peer);
             return true;
         }
         if (N == 2 && M >= 2048) {

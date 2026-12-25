@@ -1583,6 +1583,16 @@ struct ggml_backend_cuda_context {
     };
     ggml_cuda_ar_pending ar_pending;
 
+    // Armed epilogue P2P AllReduce push target for the final GEMV of a subgraph.
+    struct ggml_cuda_ar_push_target {
+        const ggml_tensor * node   = nullptr;
+        half              * peer   = nullptr;
+        int64_t             ne     = 0;
+        int                 slot   = -1;
+        bool                pushed = false;
+    };
+    ggml_cuda_ar_push_target ar_push;
+
     // NV130 multi-CTA add_rms_norm scratch (32 monotonic counters + 256 partial sumsq floats).
     static constexpr int MCTA_CNT_SLOTS   = 32;
     static constexpr int MCTA_PART_FLOATS = 256;

@@ -2114,6 +2114,17 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
 }
 #endif // GGML_USE_NCCL
 
+static bool ggml_backend_cuda_comm_prepare_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->ar_pipeline == nullptr) {
+        return false;
+    }
+    return ggml_cuda_ar_prepare_push(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
+}
+
 // Top-level dispatch -- calls the function pointer chosen by comm_init.
 // Returns false to let the meta-backend's butterfly run.
 static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
@@ -3891,10 +3902,17 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     float      * cur_ar_loc  = (cuda_ctx->ar_pending.slot >= 0 && !cuda_ctx->ar_pending.consumed) ? cuda_ctx->ar_pending.loc  : nullptr;
     const half * cur_ar_peer = (cuda_ctx->ar_pending.slot >= 0 && !cuda_ctx->ar_pending.consumed) ? cuda_ctx->ar_pending.peer : nullptr;
     int64_t      cur_ar_ne   = (cuda_ctx->ar_pending.slot >= 0 && !cuda_ctx->ar_pending.consumed) ? cuda_ctx->ar_pending.ne   : 0;
-    const bool ar_changed = (graph->ar_loc != cur_ar_loc || graph->ar_peer != cur_ar_peer || graph->ar_ne != cur_ar_ne);
-    graph->ar_loc  = cur_ar_loc;
-    graph->ar_peer = cur_ar_peer;
-    graph->ar_ne   = cur_ar_ne;
+    const ggml_tensor * cur_push_node = (cuda_ctx->ar_push.slot >= 0) ? cuda_ctx->ar_push.node : nullptr;
+    half              * cur_push_peer = (cuda_ctx->ar_push.slot >= 0) ? cuda_ctx->ar_push.peer : nullptr;
+    int64_t             cur_push_ne   = (cuda_ctx->ar_push.slot >= 0) ? cuda_ctx->ar_push.ne   : 0;
+    const bool ar_changed = (graph->ar_loc != cur_ar_loc || graph->ar_peer != cur_ar_peer || graph->ar_ne != cur_ar_ne ||
+                             graph->ar_push_node != cur_push_node || graph->ar_push_peer != cur_push_peer || graph->ar_push_ne != cur_push_ne);
+    graph->ar_loc       = cur_ar_loc;
+    graph->ar_peer      = cur_ar_peer;
+    graph->ar_ne        = cur_ar_ne;
+    graph->ar_push_node = cur_push_node;
+    graph->ar_push_peer = cur_push_peer;
+    graph->ar_push_ne   = cur_push_ne;
     if (ar_changed) {
         res = true;
     }
@@ -4380,6 +4398,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
             }
             graph->instances.resize(n_chunks);
+            graph->ar_push_baked = cuda_ctx->ar_push.pushed;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -4398,6 +4417,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
         if (cuda_ctx->ar_pending.slot >= 0) {
             cuda_ctx->ar_pending.consumed = true;
+        }
+        if (cuda_ctx->ar_push.slot >= 0) {
+            cuda_ctx->ar_push.pushed = graph->ar_push_baked;
         }
         cuda_ctx->q8_1_cache_clear();
 #else
@@ -5814,6 +5836,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_prepare_allreduce_tensor") == 0) {
+        return (void *)ggml_backend_cuda_comm_prepare_allreduce_tensor;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {

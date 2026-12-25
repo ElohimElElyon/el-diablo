@@ -27,6 +27,13 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Arm optional GEMV epilogue P2P push into peer scratch before launching a subgraph
+// whose final tensor will immediately be reduced via ggml_cuda_ar_allreduce.
+bool ggml_cuda_ar_prepare_push(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** tensors);
+
 // Flush any deferred P2P AllReduce add pending on this device context.
 void ggml_cuda_ar_flush_pending(ggml_backend_cuda_context & ctx);
 
