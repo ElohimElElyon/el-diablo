@@ -1859,6 +1859,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
             (((uintptr_t) src0->data & 15) == 0) && (((uintptr_t) src1_d & 15) == 0) &&
             ctx.mmvf_splitk_ws != nullptr && ctx.mmvf_splitk_retire != nullptr &&
             ctx.curr_stream_no >= 0 && ctx.curr_stream_no < GGML_CUDA_MAX_STREAMS) {
+        ctx.shexp_pre.valid = false;
         float * ws = ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS;
         int * retire = ctx.mmvf_splitk_retire + ctx.curr_stream_no;
         const int K = (int) ne00;

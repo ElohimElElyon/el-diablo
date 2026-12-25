@@ -3479,7 +3479,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 out_nodes[1] = i + ops.size() - 1;
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(cgraph->nodes[i + 1], node, weights, ids) &&
-                        ggml_cuda_launch_f32_router_topk_moe_sm60(*cuda_ctx, node->src[0], node->src[1], weights, ids, denom, scale)) {
+                        ggml_cuda_launch_f32_router_topk_moe_sm60(*cuda_ctx, node->src[0], node->src[1], weights, ids, denom, scale, cgraph, i + (int) ops.size())) {
                     return (int) ops.size() - 1;
                 }
             }

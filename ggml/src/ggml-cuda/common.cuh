@@ -1641,8 +1641,26 @@ struct ggml_backend_cuda_context {
     y_pack_cache_slot y_pack_cache[Y_PACK_CACHE_SLOTS];
     uint64_t          y_pack_cache_tick = 0;
 
+    // Precomputed shared-expert gate+up+SwiGLU + scalar gate state produced by fused router+shexp_gu.
+    struct shexp_pre_state {
+        bool         valid          = false;
+        const void * x_data         = nullptr;
+        const void * w_up_p         = nullptr;
+        const void * w_gate_p       = nullptr;
+        const void * w_sg_data      = nullptr;
+        const void * weights_data   = nullptr;
+        int64_t      M_sh           = 0;
+        int64_t      K              = 0;
+        int          n_exp          = 0;
+        const float * shexp_h       = nullptr;
+        const float * gate_scalar   = nullptr;
+        const float * weights_bak   = nullptr;
+    };
+    shexp_pre_state shexp_pre;
+
     void q8_1_cache_clear() {
         fp4_x_f16_src_data = nullptr;
+        shexp_pre.valid    = false;
         for (int s = 0; s < Q8_1_CACHE_SLOTS; ++s) {
             q8_1_cache[s].src_data = nullptr;
         }

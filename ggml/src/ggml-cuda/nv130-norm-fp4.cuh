@@ -87,7 +87,9 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
                                                ggml_tensor *               weights,
                                                ggml_tensor *               ids,
                                                const ggml_tensor *         denom,
-                                               const ggml_tensor *         scale);
+                                               const ggml_tensor *         scale,
+                                               const ggml_cgraph *         cgraph    = nullptr,
+                                               int                         after_idx = -1);
 
 // All chips: Fused [SCALE ->] [UNARY(SIGMOID) -> SCALE ->] DSV4_HC_POST + RMS_NORM + MUL (+ optional Q8_1).
 // Writes both post_dst (residual stream) and mul_dst, plus Q8_1 cache if an MMVQ consumer follows.
