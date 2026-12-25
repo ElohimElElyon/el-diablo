@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ssm-conv.cuh"
 #include "ggml.h"
 
 // fused-kernel recurrent-state output; strides in elements (per-seq stride is always D, set in-kernel)
@@ -28,6 +29,11 @@ struct ggml_cuda_gdn_gate_fusion {
 
 inline bool nv_opt_gdn() {
     static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_GDN");
+    return v;
+}
+
+inline bool nv_opt_gdn_conv_fuse() {
+    static const bool v = nv_opt_gdn() && nv_env_enabled("NV_OPT_GDN_CONV_FUSE");
     return v;
 }
 
@@ -71,3 +77,10 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// NV130 fused ssm_conv_state/hist + q/k rms_norm+scale + alpha/beta gates + gated_delta_net + cache stores
+bool ggml_cuda_op_gated_delta_net_conv_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                                const ggml_cuda_gated_delta_net_fused_cache & cache,
+                                                const ggml_cuda_gated_delta_net_prologue & pro,
+                                                const ggml_cuda_ssm_conv_state & conv,
+                                                const ggml_tensor * conv_w);

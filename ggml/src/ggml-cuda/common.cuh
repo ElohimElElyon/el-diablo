@@ -1593,8 +1593,8 @@ struct ggml_backend_cuda_context {
     };
     ggml_cuda_ar_push_target ar_push;
 
-    // NV130 multi-CTA add_rms_norm scratch (32 monotonic counters + 256 partial sumsq floats).
-    static constexpr int MCTA_CNT_SLOTS   = 32;
+    // NV130 multi-CTA scratch: [0..31] add_rms_norm_mul_mcta, [32..127] gdn_conv QK-retire counters.
+    static constexpr int MCTA_CNT_SLOTS   = 128;
     static constexpr int MCTA_PART_FLOATS = 256;
     unsigned * mcta_cnt  = nullptr;
     float    * mcta_part = nullptr;

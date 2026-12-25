@@ -3778,6 +3778,116 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml
         }
     }
 
+    // Port of ggml_cuda_gather_gdn_conv_prologue for -sm tensor meta graphs:
+    // place gathered ssm_conv_state/hist + q/k/v views right in front of gdn_prologue.
+    for (int gdn_idx = 9; gdn_idx < cgraph->n_nodes; ++gdn_idx) {
+        if (cgraph->nodes[gdn_idx]->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        const int pro_start = gdn_idx - 9;
+        static constexpr ggml_op pro_ops[10] = {
+            GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD,
+            GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
+        };
+        bool pro_ok = true;
+        for (int k = 0; k < 10; ++k) {
+            if (cgraph->nodes[pro_start + k]->op != pro_ops[k]) {
+                pro_ok = false;
+                break;
+            }
+        }
+        if (!pro_ok) {
+            continue;
+        }
+        ggml_tensor ** nd  = cgraph->nodes + pro_start;
+        ggml_tensor *  gdn = nd[9];
+        const ggml_tensor * q_view = nd[0]->src[0];
+        const ggml_tensor * k_view = nd[2]->src[0];
+        const ggml_tensor * v_view = gdn->src[2];
+        if (!q_view || !k_view || !v_view ||
+                q_view->op != GGML_OP_VIEW || k_view->op != GGML_OP_VIEW || v_view->op != GGML_OP_VIEW) {
+            continue;
+        }
+        const ggml_tensor * silu = q_view->view_src;
+        if (!silu || k_view->view_src != silu || v_view->view_src != silu ||
+                q_view->src[0] != silu || k_view->src[0] != silu || v_view->src[0] != silu ||
+                silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+                !silu->src[0] || silu->src[0]->op != GGML_OP_SSM_CONV) {
+            continue;
+        }
+        const int silu_idx = meta_node_idx(silu, pro_start - 64, pro_start);
+        if (silu_idx < 5) {
+            continue;
+        }
+        int conv_start = -1;
+        const ggml_tensor * store_view = nullptr;
+        const ggml_tensor * dep_x      = nullptr;
+        const ggml_tensor * dep_state  = nullptr;
+        const ggml_tensor * dep_cols   = nullptr;
+        const ggml_tensor * dep_w      = silu->src[0]->src[1];
+        static constexpr ggml_op hist_ops[10] = {
+            GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW,
+            GGML_OP_CPY, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+        };
+        static constexpr ggml_op state_ops[6] = {
+            GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+        };
+        bool is_hist = (silu_idx >= 9);
+        for (int k = 0; is_hist && k < 10; ++k) {
+            if (cgraph->nodes[silu_idx - 9 + k]->op != hist_ops[k]) {
+                is_hist = false;
+            }
+        }
+        if (is_hist) {
+            conv_start = silu_idx - 9;
+            dep_state  = cgraph->nodes[conv_start]->src[0];
+            dep_cols   = cgraph->nodes[conv_start]->src[1];
+            dep_x      = cgraph->nodes[conv_start + 1]->src[1];
+            store_view = cgraph->nodes[conv_start + 4];
+        } else {
+            bool is_state = true;
+            for (int k = 0; k < 6; ++k) {
+                if (cgraph->nodes[silu_idx - 5 + k]->op != state_ops[k]) {
+                    is_state = false;
+                    break;
+                }
+            }
+            if (!is_state) {
+                continue;
+            }
+            conv_start = silu_idx - 5;
+            const ggml_tensor * xt = cgraph->nodes[conv_start]->src[1];
+            if (!xt || xt->op != GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            dep_state  = cgraph->nodes[conv_start]->src[0];
+            dep_x      = xt->src[0];
+            store_view = cgraph->nodes[conv_start + 2];
+        }
+        const int q_idx = meta_node_idx(q_view, silu_idx + 1, pro_start);
+        const int k_idx = meta_node_idx(k_view, silu_idx + 1, pro_start);
+        const int v_idx = meta_node_idx(v_view, silu_idx + 1, pro_start);
+        if (q_idx < 0 || k_idx < 0 || v_idx < 0 || q_idx == k_idx || q_idx == v_idx || k_idx == v_idx) {
+            continue;
+        }
+        int v_idxs[3] = { q_idx, k_idx, v_idx };
+        std::sort(v_idxs, v_idxs + 3);
+        std::vector<int> moved;
+        moved.reserve((silu_idx - conv_start + 1) + 3);
+        for (int j = conv_start; j <= silu_idx; ++j) {
+            moved.push_back(j);
+        }
+        moved.push_back(v_idxs[0]);
+        moved.push_back(v_idxs[1]);
+        moved.push_back(v_idxs[2]);
+        if (meta_gather_nodes(moved, pro_start, meta_view_root(store_view))) {
+            if (dep_x)     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(dep_x), gdn);
+            if (dep_w)     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(dep_w), gdn);
+            if (dep_state) params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(dep_state), gdn);
+            if (dep_cols)  params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(dep_cols), gdn);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
