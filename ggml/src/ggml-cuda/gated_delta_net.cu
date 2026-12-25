@@ -22,6 +22,8 @@ struct gdn_replay_args {
     float *         st[4];
     int64_t         st2[4]; // token stride in floats
     int64_t         st3[4]; // seq stride in floats
+    unsigned *      pend_cnt; // non-null when st[0..3] alias pk/pv/pgb: retiring-CTA counters
+    int             k_group;  // H / H_k for retiring-CTA k-store count
 
     // prologue: see ggml_cuda_gated_delta_net_prologue
     float           eps;
@@ -632,6 +634,8 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
         s_shard[r] = __ldg(cs2 + r * lanes_per_col + lane_in_col);
     }
 
+    __shared__ uint32_t s_pend_flags;
+    uint32_t pend_flags = 0u;
     if constexpr (REPLAY) {
         const int     n_r = rep.n_rep[sequence];
         const float * pk  = rep.pk  + int64_t(sequence) * rep.sk3 + int64_t(iq1)   * rep.sk1;
@@ -667,6 +671,30 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
 #pragma unroll
             for (int r = 0; r < pairs_per_lane; ++r) {
                 st2[r * lanes_per_col + lane_in_col] = s_shard[r];
+            }
+        }
+        if (rep.st[0] != nullptr) {
+            if (rep.pend_cnt != nullptr) {
+                // Wait for all warps in this CTA to finish reading pk/pgb before signalling completion.
+                __syncthreads();
+                if (threadIdx.y == 0 && threadIdx.x == 0) {
+                    uint32_t fl = 0u;
+                    unsigned * cnt_gb = rep.pend_cnt + sequence * H + h_idx;
+                    if (atomicAdd(cnt_gb, 1u) == (unsigned) (gridDim.z - 1)) {
+                        *cnt_gb = 0u;
+                        fl |= 1u;
+                    }
+                    unsigned * cnt_k = rep.pend_cnt + gridDim.y * H + sequence * neqk1_magic.z + iq1;
+                    if (atomicAdd(cnt_k, 1u) == (unsigned) (gridDim.z * rep.k_group - 1)) {
+                        *cnt_k = 0u;
+                        fl |= 2u;
+                    }
+                    s_pend_flags = fl;
+                }
+                __syncthreads();
+                pend_flags = s_pend_flags;
+            } else {
+                pend_flags = (blockIdx.z == 0 ? 1u : 0u) | ((blockIdx.z == 0 && h_idx < neqk1_magic.z) ? 2u : 0u);
             }
         }
     }
@@ -736,10 +764,10 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
 
         if constexpr (REPLAY) {
             if (rep.st[0] != nullptr) {
-                const bool first = (blockIdx.z == 0 && threadIdx.y == 0 && col_in_warp == 0);
-                if (first && h_idx < neqk1_magic.z) {
+                const bool first_lane = (threadIdx.y == 0 && col_in_warp == 0);
+                if (first_lane && (pend_flags & 2u)) {
                     float2 * dk2 = reinterpret_cast<float2 *>(
-                        rep.st[0] + int64_t(sequence) * rep.st3[0] + int64_t(t) * rep.st2[0] + int64_t(h_idx) * S_v);
+                        rep.st[0] + int64_t(sequence) * rep.st3[0] + int64_t(t) * rep.st2[0] + int64_t(iq1) * S_v);
 #pragma unroll
                     for (int r = 0; r < pairs_per_lane; ++r) {
                         dk2[r * lanes_per_col + lane_in_col] = k_reg[r];
@@ -748,7 +776,7 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
                 if (lane_in_col == 0) {
                     rep.st[1][int64_t(sequence) * rep.st3[1] + int64_t(t) * rep.st2[1] + int64_t(h_idx) * S_v + col] = v_col;
                 }
-                if (first && lane_in_col == 0) {
+                if (first_lane && lane_in_col == 0 && (pend_flags & 1u)) {
                     rep.st[2][int64_t(sequence) * rep.st3[2] + int64_t(t) * rep.st2[2] + h_idx] = g_raw;
                     rep.st[3][int64_t(sequence) * rep.st3[3] + int64_t(t) * rep.st2[3] + h_idx] = beta_val;
                 }
@@ -855,6 +883,8 @@ static __global__ void gdn_conv_small_n_f2_sm60(
         s_shard[r] = __ldg(cs2 + r * lanes_per_col + lane_in_col);
     }
 
+    __shared__ uint32_t s_pend_flags;
+    uint32_t pend_flags = 0u;
     if constexpr (REPLAY) {
         const int     n_r = rep.n_rep[sequence];
         const float * pk  = rep.pk  + int64_t(sequence) * rep.sk3 + int64_t(iq1)   * rep.sk1;
@@ -890,6 +920,30 @@ static __global__ void gdn_conv_small_n_f2_sm60(
 #pragma unroll
             for (int r = 0; r < pairs_per_lane; ++r) {
                 st2[r * lanes_per_col + lane_in_col] = s_shard[r];
+            }
+        }
+        if (rep.st[0] != nullptr) {
+            if (rep.pend_cnt != nullptr) {
+                // Wait for all warps in this CTA to finish reading pk/pgb before signalling completion.
+                __syncthreads();
+                if (threadIdx.y == 0 && threadIdx.x == 0) {
+                    uint32_t fl = 0u;
+                    unsigned * cnt_gb = rep.pend_cnt + sequence * H + h_idx;
+                    if (atomicAdd(cnt_gb, 1u) == (unsigned) (gridDim.z - 1)) {
+                        *cnt_gb = 0u;
+                        fl |= 1u;
+                    }
+                    unsigned * cnt_k = rep.pend_cnt + gridDim.y * H + sequence * neqk1_magic.z + iq1;
+                    if (atomicAdd(cnt_k, 1u) == (unsigned) (gridDim.z * rep.k_group - 1)) {
+                        *cnt_k = 0u;
+                        fl |= 2u;
+                    }
+                    s_pend_flags = fl;
+                }
+                __syncthreads();
+                pend_flags = s_pend_flags;
+            } else {
+                pend_flags = (blockIdx.z == 0 ? 1u : 0u) | ((blockIdx.z == 0 && h_idx < neqk1_magic.z) ? 2u : 0u);
             }
         }
     }
@@ -2356,6 +2410,13 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 rep.st3[i] = cache->in_nb3[i];
             }
         }
+        const bool alias_pend = (rep.st[0] != nullptr) &&
+            (rep.st[0] == rep.pk || rep.st[1] == rep.pv || rep.st[2] == rep.pgb);
+        if (alias_pend) {
+            GGML_ASSERT(ctx.mcta_cnt != nullptr && H % neqk1 == 0 && n_seqs * (H + neqk1) <= ggml_backend_cuda_context::MCTA_CNT_SLOTS - 32);
+            rep.pend_cnt = ctx.mcta_cnt + 32;
+            rep.k_group  = (int) (H / neqk1);
+        }
     }
 
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
@@ -2535,6 +2596,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
     }
 
     GGML_ASSERT(gates == nullptr);
+    GGML_ASSERT(rep.pend_cnt == nullptr && "in-place pending store requires NV130 small_n_f2 atomic retire");
     if (kda) {
         if (keep_rs) {
             GDN_LAUNCH(true, true, false);

@@ -234,9 +234,20 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
+    static const bool opt_gdn_pk_inplace = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("NV_OPT_GDN_PK_INPLACE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        // store_inputs() expands strictly after ggml_gated_delta_net_ext(), which only reads pk/pv/pgb.
+        // Reading directly from the recurrent cache skips 90 k_get_rows_float launches/verify when rs_in_place.
+        const bool gathered = !(opt_gdn_pk_inplace && rows->type == GGML_TYPE_F32);
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, gathered), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);

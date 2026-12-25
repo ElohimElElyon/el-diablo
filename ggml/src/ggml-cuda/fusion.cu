@@ -448,6 +448,7 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
 // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
 // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
 static int ggml_cuda_try_gdn_cache_fusion(
+        const ggml_backend_cuda_context & ctx,
         const ggml_cgraph * cgraph, int node_idx, ggml_cuda_gated_delta_net_fused_cache & fused_state_cpy) {
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
@@ -538,12 +539,40 @@ static int ggml_cuda_try_gdn_cache_fusion(
             ++i;
         }
         if (i == 4) {
-            for (int c = 0; c < 4; ++c) {
-                fused_state_cpy.in_dst[c] = in_dst[c];
-                fused_state_cpy.in_nb2[c] = in_nb2[c];
-                fused_state_cpy.in_nb3[c] = in_nb3[c];
+            const bool alias_pend =
+                in_dst[0] == gdn->src[6]->data ||
+                in_dst[1] == gdn->src[7]->data ||
+                in_dst[2] == gdn->src[8]->data;
+            bool allow_store_fuse = !alias_pend;
+            if (alias_pend) {
+                const int cc = ggml_cuda_info().devices[ctx.device].cc;
+                const ggml_tensor * sq = gdn->src[0];
+                const ggml_tensor * sk = gdn->src[1];
+                const ggml_tensor * ss = gdn->src[5];
+                const ggml_tensor * pk = gdn->src[6];
+                const int64_t neqk1    = sq->ne[1];
+                const bool ptrs_ok =
+                    ((((uintptr_t) sq->data | (uintptr_t) sk->data | (uintptr_t) ss->data |
+                       (uintptr_t) fused_state_cpy.data | (uintptr_t) pk->data | (uintptr_t) in_dst[0]) & 7) == 0) &&
+                    (((sq->nb[1] / sizeof(float)) & 1) == 0) &&
+                    (((sq->nb[2] / sizeof(float)) & 1) == 0) &&
+                    (((sq->nb[3] / sizeof(float)) & 1) == 0) &&
+                    (((pk->nb[1] / sizeof(float)) & 1) == 0) &&
+                    (((pk->nb[2] / sizeof(float)) & 1) == 0) &&
+                    (((pk->nb[3] / sizeof(float)) & 1) == 0) &&
+                    ((in_nb2[0] & 1) == 0) && ((in_nb3[0] & 1) == 0);
+                allow_store_fuse = nv_opt_gdn() && nv_is_130(cc) && ctx.mcta_cnt != nullptr &&
+                    S_v == 128 && K == 1 && n_tokens >= 1 && n_tokens <= 8 &&
+                    neqk1 > 0 && (H % neqk1) == 0 && n_seqs * (H + neqk1) <= ggml_backend_cuda_context::MCTA_CNT_SLOTS - 32 && ptrs_ok;
             }
-            skip = skip_in;
+            if (allow_store_fuse) {
+                for (int c = 0; c < 4; ++c) {
+                    fused_state_cpy.in_dst[c] = in_dst[c];
+                    fused_state_cpy.in_nb2[c] = in_nb2[c];
+                    fused_state_cpy.in_nb3[c] = in_nb3[c];
+                }
+                skip = skip_in;
+            }
         }
     }
 
@@ -638,7 +667,7 @@ static int ggml_cuda_try_gdn_gate_fusion(
     }
 
     ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gdn_idx, fused_state_cpy);
+    const int cache_skip = ggml_cuda_try_gdn_cache_fusion(ctx, cgraph, gdn_idx, fused_state_cpy);
     const ggml_cuda_gated_delta_net_fused_cache * cache_ptr = (cache_skip > 0) ? &fused_state_cpy : nullptr;
 
     int sub_idxs[24];
@@ -2683,7 +2712,7 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
 
     // only together with the stores, and only where the kernel with the prologue runs
     ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
+    const int skip = ggml_cuda_try_gdn_cache_fusion(*cuda_ctx, cgraph, i + n - 1, cache);
     if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
         return 0;
     }
@@ -3116,7 +3145,7 @@ static int ggml_cuda_try_fuse_gdn_conv_prologue(
     }
 
     ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, p0 + 9, cache);
+    const int skip = ggml_cuda_try_gdn_cache_fusion(*cuda_ctx, cgraph, p0 + 9, cache);
     if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
         return 0;
     }
@@ -3350,7 +3379,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
-        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+        const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(*cuda_ctx, cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
 #ifdef GGML_CUDA_DEBUG
             GGML_LOG_INFO("%s: fused gated_delta_net snapshot copies for %s (skipped %d nodes)\n",
