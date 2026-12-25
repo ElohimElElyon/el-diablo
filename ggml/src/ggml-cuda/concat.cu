@@ -291,6 +291,77 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Coalesced 32x32 SMEM tiled transpose for dim==0 when src1 is transposed (nb11 == sizeof(float), nb10 > sizeof(float)).
+// Eliminates 32-sector uncoalesced strided reads on GDN prefill concat([conv_state, qkv_T], dim=0).
+static __global__ void __launch_bounds__(256)
+    concat_dim0_trans_f32(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+           int64_t   ne00,
+           int64_t   ne10,
+           int64_t   ne1,
+           int64_t   ne2,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb10,
+          uint64_t   nb12,
+          uint64_t   nb13,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3) {
+    __shared__ float tile[32][33];
+
+    const int     tx     = threadIdx.x;
+    const int     ty     = threadIdx.y;
+    const int64_t t_base = (int64_t) blockIdx.x * 32;
+    const int64_t c_base = (int64_t) blockIdx.y * 32;
+    const int64_t i2     = (ne2 > 1) ? ((int64_t) blockIdx.z % ne2) : 0;
+    const int64_t i3     = (ne2 > 1) ? ((int64_t) blockIdx.z / ne2) : (int64_t) blockIdx.z;
+
+    if (blockIdx.x == 0 && ne00 > 0) {
+        const char * s0_p = src0 + i3*nb03 + i2*nb02;
+              char * d0_p = dst  + i3*nb3  + i2*nb2;
+        for (int dy = ty; dy < 32; dy += 8) {
+            const int64_t c = c_base + dy;
+            if (c < ne1) {
+                const float * s0_row = reinterpret_cast<const float *>(s0_p + c*nb01);
+                      float * d0_row = reinterpret_cast<      float *>(d0_p + c*nb1);
+                for (int64_t t = tx; t < ne00; t += 32) {
+                    d0_row[t] = __ldg(&s0_row[t]);
+                }
+            }
+        }
+    }
+
+    const int64_t c_in = c_base + tx;
+    if (c_in < ne1) {
+        const char * s1_col = src1 + i3*nb13 + i2*nb12 + c_in*sizeof(float);
+        #pragma unroll
+        for (int dt = ty; dt < 32; dt += 8) {
+            const int64_t t_in = t_base + dt;
+            if (t_in < ne10) {
+                tile[dt][tx] = __ldg(reinterpret_cast<const float *>(s1_col + t_in*nb10));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int64_t t_out = t_base + tx;
+    if (t_out < ne10) {
+        const int64_t d_t = ne00 + t_out;
+        char * d_p = dst + i3*nb3 + i2*nb2;
+        #pragma unroll
+        for (int dc = ty; dc < 32; dc += 8) {
+            const int64_t c_out = c_base + dc;
+            if (c_out < ne1) {
+                reinterpret_cast<float *>(d_p + c_out*nb1)[d_t] = tile[tx][dc];
+            }
+        }
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -304,9 +375,25 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
-        if constexpr (std::is_same_v<T, float>) {
+        if constexpr (sizeof(T) == 4) {
+            const int64_t ne23 = dst->ne[2] * dst->ne[3];
+            if (dim == 0 && src1->ne[0] > 0 && dst->ne[1] > 0 && ne23 > 0 && ne23 <= 65535 &&
+                src0->nb[0] == sizeof(uint32_t) && dst->nb[0] == sizeof(uint32_t) &&
+                src1->nb[1] == sizeof(uint32_t) && src1->nb[0] > sizeof(uint32_t)) {
+                const dim3 grid_t((unsigned int) ((src1->ne[0] + 31) / 32),
+                                  (unsigned int) ((dst->ne[1]  + 31) / 32),
+                                  (unsigned int) ne23);
+                const dim3 block_t(32, 8, 1);
+                concat_dim0_trans_f32<<<grid_t, block_t, 0, stream>>>(
+                    (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+                    src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2],
+                    src0->nb[1], src0->nb[2], src0->nb[3],
+                    src1->nb[0], src1->nb[2], src1->nb[3],
+                    dst->nb[1],  dst->nb[2],  dst->nb[3]);
+                return;
+            }
             const bool can_f4 =
-                src0->nb[0] == sizeof(float) && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
+                src0->nb[0] == sizeof(uint32_t) && src1->nb[0] == sizeof(uint32_t) && dst->nb[0] == sizeof(uint32_t) &&
                 (dst->ne[0] % 4) == 0 && (dim != 0 || (src0->ne[0] % 4) == 0) &&
                 (((uintptr_t) src0->data | (uintptr_t) src1->data | (uintptr_t) dst->data) & 15) == 0 &&
                 (((src0->ne[1] > 1 ? src0->nb[1] : 0) | (src0->ne[2] > 1 ? src0->nb[2] : 0) | (src0->ne[3] > 1 ? src0->nb[3] : 0) |

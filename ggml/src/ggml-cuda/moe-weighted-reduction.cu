@@ -24,6 +24,43 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
     dst[token * n_embd + col] = sum;
 }
 
+static __global__ void moe_weighted_reduction_f4(const float4 * __restrict__ experts,
+                                                 const float  * __restrict__ expert_scale,
+                                                 const float  * __restrict__ weights,
+                                                 float4       * __restrict__ dst,
+                                                 const int64_t n_embd4,
+                                                 const int     n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col4  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+
+    __shared__ float sw[32];
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
+    if (threadIdx.x < n_expert_used) {
+        const float sc = expert_scale != nullptr ? __ldg(&expert_scale[first_row + threadIdx.x]) : 1.0f;
+        sw[threadIdx.x] = sc * __ldg(&weights[first_row + threadIdx.x]);
+    }
+    __syncthreads();
+
+    if (col4 >= n_embd4) {
+        return;
+    }
+
+    const float4 * exp_ptr = experts + first_row * n_embd4 + col4;
+    const float    w0      = sw[0];
+    const float4   v0      = __ldg(exp_ptr);
+    float4 sum = make_float4(v0.x * w0, v0.y * w0, v0.z * w0, v0.w * w0);
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const float  we = sw[expert];
+        const float4 ve = __ldg(exp_ptr + (int64_t) expert * n_embd4);
+        sum.x = fmaf(ve.x, we, sum.x);
+        sum.y = fmaf(ve.y, we, sum.y);
+        sum.z = fmaf(ve.z, we, sum.z);
+        sum.w = fmaf(ve.w, we, sum.w);
+    }
+    dst[token * n_embd4 + col4] = sum;
+}
+
 static void launch_moe_weighted_reduction(const float * experts,
                                           const float * expert_scale,
                                           const float * weights,
@@ -33,6 +70,16 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
+    if ((n_embd & 3) == 0 && n_expert_used > 0 && n_expert_used <= 32 &&
+        (((uintptr_t) experts | (uintptr_t) dst) & 15) == 0) {
+        const int64_t n_embd4 = n_embd >> 2;
+        const dim3 blocks(n_tokens, (n_embd4 + threads - 1) / threads, 1);
+        moe_weighted_reduction_f4
+            <<<blocks, threads, 0, stream>>>(
+                reinterpret_cast<const float4 *>(experts), expert_scale, weights,
+                reinterpret_cast<float4 *>(dst), n_embd4, n_expert_used);
+        return;
+    }
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction_f32
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
