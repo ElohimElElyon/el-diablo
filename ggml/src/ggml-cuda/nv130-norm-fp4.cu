@@ -2381,7 +2381,8 @@ static __global__ void __launch_bounds__(512, 1) shexp_gate_tail_f32(
         const float * __restrict__ moe_out,
         const float * __restrict__ shexp,
         float       * __restrict__ dst,
-        int K, int M, int n_tokens, int64_t x_s1) {
+        int K, int M, int n_tokens, int64_t x_s1,
+        half        * __restrict__ peer_out = nullptr) {
     const int tok = blockIdx.y;
     if (tok >= n_tokens) {
         return;
@@ -2430,12 +2431,226 @@ static __global__ void __launch_bounds__(512, 1) shexp_gate_tail_f32(
     const float4 * m4 = reinterpret_cast<const float4 *>(moe_out + row_off);
     const float4 * s4 = reinterpret_cast<const float4 *>(shexp   + row_off);
     float4       * d4 = reinterpret_cast<float4 *>      (dst     + row_off);
+    uint2        * p2 = peer_out ? reinterpret_cast<uint2 *>(peer_out + row_off) : nullptr;
     for (int j = tid; j < M4; j += 512) {
         const float4 mv = m4[j];
         const float4 sv = s4[j];
-        d4[j] = make_float4(fmaf(sv.x, g, mv.x), fmaf(sv.y, g, mv.y),
-                            fmaf(sv.z, g, mv.z), fmaf(sv.w, g, mv.w));
+        const float4 ov = make_float4(fmaf(sv.x, g, mv.x), fmaf(sv.y, g, mv.y),
+                                      fmaf(sv.z, g, mv.z), fmaf(sv.w, g, mv.w));
+        d4[j] = ov;
+        if (p2 != nullptr) {
+            const half2 h0 = __float22half2_rn(make_float2(ov.x, ov.y));
+            const half2 h1 = __float22half2_rn(make_float2(ov.z, ov.w));
+            uint2 u;
+            memcpy(&u.x, &h0, sizeof(uint32_t));
+            memcpy(&u.y, &h1, sizeof(uint32_t));
+            p2[j] = u;
+        }
     }
+}
+
+// NV130 (sm_60): Multi-token (BN=2..8) fused MoE router GEMV (M=256) + parallel warp top-k.
+// Reads cached FP16 router weights ONCE across all BN tokens (2x less HBM2 vs F32), and runs up to
+// 4 tokens' 1-warp top-k in parallel inside the retiring CTA (eliminates topk_moe_cuda 1-SM stall).
+template <bool W_F16, int BN>
+static __global__ void __launch_bounds__(128, (W_F16 && BN <= 4) ? 6 : 4) f32_router_topk_moe_nc_sm60(
+        const void  * __restrict__ W,
+        const float * __restrict__ X,
+        float       * __restrict__ ws_logits,
+        int         * __restrict__ retire_ptr,
+        float       * __restrict__ weights,
+        int32_t     * __restrict__ ids,
+        const int   K,
+        const int64_t x_s1,
+        const int   n_expert_used,
+        const bool  with_norm,
+        const float clamp_val,
+        const float norm_bias,
+        const float scale_val) {
+#if NV130
+    constexpr int N_CTAS = 128;
+    const int row0 = blockIdx.x * 2;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float s0[BN], s1[BN];
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        s0[t] = 0.0f;
+        s1[t] = 0.0f;
+    }
+
+    if constexpr (W_F16) {
+        const int K8 = K >> 3;
+        const uint4 * w80 = reinterpret_cast<const uint4 *>(static_cast<const half *>(W) + int64_t(row0 + 0) * K);
+        const uint4 * w81 = reinterpret_cast<const uint4 *>(static_cast<const half *>(W) + int64_t(row0 + 1) * K);
+        for (int j = tid; j < K8; j += 128) {
+            const uint4  h0 = __ldg(&w80[j]);
+            const uint4  h1 = __ldg(&w81[j]);
+            const float2 a00 = __half22float2(*reinterpret_cast<const half2 *>(&h0.x));
+            const float2 a01 = __half22float2(*reinterpret_cast<const half2 *>(&h0.y));
+            const float2 a02 = __half22float2(*reinterpret_cast<const half2 *>(&h0.z));
+            const float2 a03 = __half22float2(*reinterpret_cast<const half2 *>(&h0.w));
+            const float2 b00 = __half22float2(*reinterpret_cast<const half2 *>(&h1.x));
+            const float2 b01 = __half22float2(*reinterpret_cast<const half2 *>(&h1.y));
+            const float2 b02 = __half22float2(*reinterpret_cast<const half2 *>(&h1.z));
+            const float2 b03 = __half22float2(*reinterpret_cast<const half2 *>(&h1.w));
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                const float4 * x4 = reinterpret_cast<const float4 *>(X + int64_t(t) * x_s1);
+                const float4 x0 = __ldg(&x4[j * 2 + 0]);
+                const float4 x1 = __ldg(&x4[j * 2 + 1]);
+                s0[t] = fmaf(a00.x, x0.x, fmaf(a00.y, x0.y, fmaf(a01.x, x0.z, fmaf(a01.y, x0.w, s0[t]))));
+                s0[t] = fmaf(a02.x, x1.x, fmaf(a02.y, x1.y, fmaf(a03.x, x1.z, fmaf(a03.y, x1.w, s0[t]))));
+                s1[t] = fmaf(b00.x, x0.x, fmaf(b00.y, x0.y, fmaf(b01.x, x0.z, fmaf(b01.y, x0.w, s1[t]))));
+                s1[t] = fmaf(b02.x, x1.x, fmaf(b02.y, x1.y, fmaf(b03.x, x1.z, fmaf(b03.y, x1.w, s1[t]))));
+            }
+        }
+    } else {
+        const int K4 = K >> 2;
+        const float4 * w40 = reinterpret_cast<const float4 *>(static_cast<const float *>(W) + int64_t(row0 + 0) * K);
+        const float4 * w41 = reinterpret_cast<const float4 *>(static_cast<const float *>(W) + int64_t(row0 + 1) * K);
+        for (int j = tid; j < K4; j += 128) {
+            const float4 a0 = __ldg(&w40[j]);
+            const float4 a1 = __ldg(&w41[j]);
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                const float4 * x4 = reinterpret_cast<const float4 *>(X + int64_t(t) * x_s1);
+                const float4 xv = __ldg(&x4[j]);
+                s0[t] = fmaf(a0.x, xv.x, fmaf(a0.y, xv.y, fmaf(a0.z, xv.z, fmaf(a0.w, xv.w, s0[t]))));
+                s1[t] = fmaf(a1.x, xv.x, fmaf(a1.y, xv.y, fmaf(a1.z, xv.z, fmaf(a1.w, xv.w, s1[t]))));
+            }
+        }
+    }
+
+    auto wred = [](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 16);
+        v += __shfl_xor_sync(0xffffffffu, v, 8);
+        v += __shfl_xor_sync(0xffffffffu, v, 4);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        return v;
+    };
+
+    __shared__ float sw[2][BN][4];
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        const float r0 = wred(s0[t]);
+        const float r1 = wred(s1[t]);
+        if (lane == 0) {
+            sw[0][t][warp] = r0;
+            sw[1][t][warp] = r1;
+        }
+    }
+    __syncthreads();
+    if (tid < 2 * BN) {
+        const int r = tid & 1;
+        const int t = tid >> 1;
+        ws_logits[t * 256 + row0 + r] = (sw[r][t][0] + sw[r][t][1]) + (sw[r][t][2] + sw[r][t][3]);
+    }
+
+    __shared__ int is_last;
+    if (tid == 0) {
+        __threadfence();
+        const int old = atomicAdd(retire_ptr, 1);
+        is_last = (old == N_CTAS - 1);
+    }
+    __syncthreads();
+    if (!is_last) {
+        return;
+    }
+
+    // Parallel per-token 1-warp exact top-k across all 4 warps (BN <= 4 finishes in 1 pass).
+    for (int t = warp; t < BN; t += 4) {
+        const float4 * w4 = reinterpret_cast<const float4 *>(ws_logits + t * 256 + lane * 8);
+        const float4 a = w4[0];
+        const float4 b = w4[1];
+        float v[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+        bool any_nan = false;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (__isnanf(v[i])) {
+                any_nan = true;
+                v[i] = -FLT_MAX;
+            }
+        }
+        any_nan = __any_sync(0xffffffffu, any_nan);
+
+        float   * w_out = weights + t * n_expert_used;
+        int32_t * i_out = ids     + t * 256;
+        if (any_nan) {
+            if (lane < n_expert_used) {
+                i_out[lane] = lane;
+                const float ow = -FLT_MAX;
+                const float w  = with_norm ? (ow / (fmaxf(ow * (float) n_expert_used, clamp_val) + norm_bias)) : ow;
+                w_out[lane] = w * scale_val;
+            }
+            continue;
+        }
+
+        float ow = 0.0f;
+        int   oi = 0;
+        for (int k = 0; k < n_expert_used; ++k) {
+            float mv = fmaxf(fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3])),
+                             fmaxf(fmaxf(v[4], v[5]), fmaxf(v[6], v[7])));
+            float gm = mv;
+            gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 16));
+            gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 8));
+            gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 4));
+            gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 2));
+            gm = fmaxf(gm, __shfl_xor_sync(0xffffffffu, gm, 1));
+            const int wl = __ffs(__ballot_sync(0xffffffffu, mv == gm)) - 1;
+            int wi = 0;
+            if (lane == wl) {
+                if      (v[0] == gm) { wi = 0; v[0] = -INFINITY; }
+                else if (v[1] == gm) { wi = 1; v[1] = -INFINITY; }
+                else if (v[2] == gm) { wi = 2; v[2] = -INFINITY; }
+                else if (v[3] == gm) { wi = 3; v[3] = -INFINITY; }
+                else if (v[4] == gm) { wi = 4; v[4] = -INFINITY; }
+                else if (v[5] == gm) { wi = 5; v[5] = -INFINITY; }
+                else if (v[6] == gm) { wi = 6; v[6] = -INFINITY; }
+                else                 { wi = 7; v[7] = -INFINITY; }
+            }
+            wi = __shfl_sync(0xffffffffu, wi, wl);
+            if (lane == k) {
+                ow = gm;
+                oi = wl * 8 + wi;
+            }
+        }
+
+        const float max_l = __shfl_sync(0xffffffffu, ow, 0);
+        const float e_top = (lane < n_expert_used) ? __expf(ow - max_l) : 0.0f;
+        const float s_top = wred(e_top);
+
+        float out_w = 0.0f;
+        if (with_norm && norm_bias == 0.0f && s_top >= 256.0f * clamp_val) {
+            out_w = (e_top / s_top) * scale_val;
+        } else {
+            float ls = __expf(a.x - max_l) + __expf(a.y - max_l) + __expf(a.z - max_l) + __expf(a.w - max_l)
+                     + __expf(b.x - max_l) + __expf(b.y - max_l) + __expf(b.z - max_l) + __expf(b.w - max_l);
+            const float inv_e = 1.0f / wred(ls);
+            const float p_top = e_top * inv_e;
+            if (with_norm) {
+                const float denom_v = fmaxf(s_top * inv_e, clamp_val) + norm_bias;
+                out_w = (p_top / denom_v) * scale_val;
+            } else {
+                out_w = p_top * scale_val;
+            }
+        }
+
+        if (lane < n_expert_used) {
+            i_out[lane] = oi;
+            w_out[lane] = out_w;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *retire_ptr = 0;
+    }
+#else
+    GGML_UNUSED_VARS(W, X, ws_logits, retire_ptr, weights, ids, K, x_s1, n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
+#endif
 }
 
 // NV130 (sm_60): Cooperative fused F32 MoE router GEMV (M=256, N=1) + fast 1-warp ballot top-k.
@@ -2965,18 +3180,21 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
             weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) {
         return false;
     }
+    const int64_t n_tokens = x_in->ne[1];
     if (w_gate->ne[1] != 256 || w_gate->ne[2] != 1 || w_gate->ne[3] != 1 ||
-            x_in->ne[1] != 1 || x_in->ne[2] != 1 || x_in->ne[3] != 1 ||
+            n_tokens < 1 || n_tokens > 8 || x_in->ne[2] != 1 || x_in->ne[3] != 1 ||
             x_in->ne[0] != w_gate->ne[0] || (w_gate->ne[0] & 3) != 0) {
         return false;
     }
     if (!ggml_is_contiguous(w_gate) || !ggml_is_contiguous(x_in) ||
+            !ggml_is_contiguous(weights) ||
             !ggml_cuda_is_aligned(w_gate, 16) || !ggml_cuda_is_aligned(x_in, 16)) {
         return false;
     }
     const int n_expert_used = (int) weights->ne[1];
     if (n_expert_used <= 0 || n_expert_used > 32 ||
-            ids->nb[1] / ggml_type_size(ids->type) != 256) {
+            ids->nb[1] / ggml_type_size(ids->type) != 256 ||
+            (n_tokens > 1 && weights->ne[2] != n_tokens)) {
         return false;
     }
     ctx.shexp_pre.valid = false;
@@ -2996,6 +3214,34 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
     const void * w_f16 = (opt_router_f16 && (w_gate->ne[0] & 7) == 0)
         ? ggml_cuda_get_router_f16_weight(w_gate, ctx.stream())
         : nullptr;
+
+    if (n_tokens > 1) {
+        const int64_t x_s1 = (int64_t) (x_in->nb[1] / sizeof(float));
+        auto launch_nc = [&](auto bn_tag) {
+            constexpr int BN = decltype(bn_tag)::value;
+            if (w_f16 != nullptr) {
+                f32_router_topk_moe_nc_sm60<true, BN><<<128, 128, 0, ctx.stream()>>>(
+                    w_f16, (const float *) x_in->data,
+                    ws, retire, (float *) weights->data, (int32_t *) ids->data,
+                    (int) w_gate->ne[0], x_s1, n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
+            } else {
+                f32_router_topk_moe_nc_sm60<false, BN><<<128, 128, 0, ctx.stream()>>>(
+                    w_gate->data, (const float *) x_in->data,
+                    ws, retire, (float *) weights->data, (int32_t *) ids->data,
+                    (int) w_gate->ne[0], x_s1, n_expert_used, with_norm, clamp_val, norm_bias, scale_val);
+            }
+        };
+        switch ((int) n_tokens) {
+            case 2: launch_nc(std::integral_constant<int, 2>{}); return true;
+            case 3: launch_nc(std::integral_constant<int, 3>{}); return true;
+            case 4: launch_nc(std::integral_constant<int, 4>{}); return true;
+            case 5: launch_nc(std::integral_constant<int, 5>{}); return true;
+            case 6: launch_nc(std::integral_constant<int, 6>{}); return true;
+            case 7: launch_nc(std::integral_constant<int, 7>{}); return true;
+            case 8: launch_nc(std::integral_constant<int, 8>{}); return true;
+            default: return false;
+        }
+    }
 
     // Look ahead for upcoming Q8_0 shared-expert (up+gate+SwiGLU + scalar gate) sharing x_in.
     // Fuses 65 shared-expert CTAs alongside 64 router CTAs into 1 launch (zero extra VRAM via ws[256..547]).
@@ -3196,12 +3442,19 @@ int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
         if (moe_out->data != add_dst->data && shexp_tail_overlaps(moe_out, add_dst)) {
             return 0;
         }
+        half * ar_peer = nullptr;
+        if (ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                ctx.ar_push.node == add_dst && ctx.ar_push.ne == M * n_tokens &&
+                (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+            ar_peer = ctx.ar_push.peer;
+            ctx.ar_push.pushed = true;
+        }
         const dim3 grid(1, (unsigned int) n_tokens, 1);
         shexp_gate_tail_f32<<<grid, 512, 0, ctx.stream()>>>(
             (const float *) w_g->data, (const float *) x_g->data,
             (const float *) moe_out->data, (const float *) shexp->data,
             (float *) add_dst->data, (int) w_g->ne[0], (int) M, (int) n_tokens,
-            (int64_t) (x_g->nb[1] / sizeof(float)));
+            (int64_t) (x_g->nb[1] / sizeof(float)), ar_peer);
         return 3;
     }
 

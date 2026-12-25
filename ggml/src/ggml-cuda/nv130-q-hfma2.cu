@@ -5816,24 +5816,31 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
             }
         }
     }
-    if constexpr (BN == 1 && !HAS_GATE && RPW == 4) {
+    if constexpr (!HAS_GATE && (RPW == 4 || (RPW == 2 && WARPS == 4))) {
         if (peer_out != nullptr) {
-            __shared__ float s_row[WARPS * 4];
+            constexpr int R_CTA = WARPS * RPW;
+            constexpr int U2_PER_COL = R_CTA >> 2;
+            __shared__ float s_row[BN][R_CTA];
             if (lane_id == 0) {
                 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    s_row[warp_id * 4 + r] = acc[r][0];
+                for (int j = 0; j < BN; ++j) {
+                    #pragma unroll
+                    for (int r = 0; r < RPW; ++r) {
+                        s_row[j][warp_id * RPW + r] = acc[r][j];
+                    }
                 }
             }
             __syncthreads();
-            if (threadIdx.x < WARPS) {
-                const int b = threadIdx.x * 4;
-                const half2 h0 = __float22half2_rn(make_float2(s_row[b + 0], s_row[b + 1]));
-                const half2 h1 = __float22half2_rn(make_float2(s_row[b + 2], s_row[b + 3]));
+            if (threadIdx.x < BN * U2_PER_COL) {
+                const int j = threadIdx.x / U2_PER_COL;
+                const int k = threadIdx.x - j * U2_PER_COL;
+                const int b = k * 4;
+                const half2 h0 = __float22half2_rn(make_float2(s_row[j][b + 0], s_row[j][b + 1]));
+                const half2 h1 = __float22half2_rn(make_float2(s_row[j][b + 2], s_row[j][b + 3]));
                 uint2 u;
                 memcpy(&u.x, &h0, sizeof(uint32_t));
                 memcpy(&u.y, &h1, sizeof(uint32_t));
-                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * WARPS + threadIdx.x] = u;
+                reinterpret_cast<uint2 *>(peer_out + int64_t(j) * ldc)[blockIdx.x * U2_PER_COL + k] = u;
             }
         }
     }
@@ -6140,10 +6147,10 @@ static bool q8_0_try_gemm_small_n_sm60(
     // Large-M padded Q8_0 (!HAS_GATE): amortize Yh/Yds loads over 4 rows/warp (M>=2048).
     if (x_padded && !has_gate) {
         half * ar_peer = nullptr;
-        const int ar_align = (M >= 6144) ? 16 : 8;
-        if (N == 1 && M >= 2048 && (M % ar_align) == 0 &&
+        const int ar_align = (N == 1 && M >= 6144) ? 16 : 8;
+        if (N >= 1 && N <= 3 && M >= 2048 && ldc == M && (M % ar_align) == 0 &&
                 ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
-                ctx.ar_push.node == dst && ctx.ar_push.ne == M &&
+                ctx.ar_push.node == dst && ctx.ar_push.ne == int64_t(M) * N &&
                 (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
             ar_peer = ctx.ar_push.peer;
             ctx.ar_push.pushed = true;
@@ -6163,13 +6170,13 @@ static bool q8_0_try_gemm_small_n_sm60(
         if (N == 2 && M >= 2048) {
             const int gx = (M + 7) / 8;
             q8_0_gemm_hfma2_small_n_sm60<2, true, false, 4, 2><<<gx, 64, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit, ar_peer);
             return true;
         }
         if (N == 3 && M >= 2048) {
             const int gx = (M + 7) / 8;
             q8_0_gemm_hfma2_small_n_sm60<3, true, false, 4, 2><<<gx, 64, 0, stream>>>(
-                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+                (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit, ar_peer);
             return true;
         }
         if (N == 3 && M >= 128 && M < 1024) {
@@ -6177,6 +6184,15 @@ static bool q8_0_try_gemm_small_n_sm60(
                 (const uint8_t *) w_ptr, nullptr, yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
             return true;
         }
+    }
+
+    half * ar_peer_gen = nullptr;
+    if (!has_gate && ldc == M && (M & 7) == 0 &&
+            ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+            ctx.ar_push.node == dst && ctx.ar_push.ne == int64_t(M) * N &&
+            (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+        ar_peer_gen = ctx.ar_push.peer;
+        ctx.ar_push.pushed = true;
     }
 
     const int rows_per_cta = has_gate ? 4 : 8;
@@ -6197,7 +6213,8 @@ static bool q8_0_try_gemm_small_n_sm60(
         q8_0_gemm_hfma2_small_n_sm60<BN, PAD, GT, 0, 4, false><<<grid_x, 128, 0, stream>>>(
             PAD ? (const uint8_t *) w_ptr : (const uint8_t *) src0->data,
             GT ? (PAD ? (const uint8_t *) g_ptr : (const uint8_t *) gate->data) : nullptr,
-            yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit);
+            yh_ptr, yds_ptr, (float *) dst->data, M, K, (int) nb01, ldc, glu_op, glu_limit,
+            GT ? nullptr : ar_peer_gen);
     };
     auto dispatch_bn = [&](auto pad_tag, auto gate_tag) {
         if      (N == 1) launch(std::integral_constant<int, 1>{}, pad_tag, gate_tag);

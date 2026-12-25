@@ -3459,9 +3459,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (skip_shexp > 0) {
             return skip_shexp;
         }
-        // Fused F32 MoE router GEMV (M=256, N=1) + softmax top-k MoE on NV130.
+        // Fused F32 MoE router GEMV (M=256, N=1..8) + softmax top-k MoE on NV130.
         if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX &&
-                cgraph->nodes[i + 1]->src[0] == node && node->src[0]->ne[1] == 256 && node->src[1]->ne[1] == 1) {
+                cgraph->nodes[i + 1]->src[0] == node && node->src[0]->ne[1] == 256 &&
+                node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 8) {
             ggml_cuda_topk_moe_args args;
             if (ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) &&
                     !args.delayed_softmax && !args.sigmoid && !args.sqrt_softplus &&
