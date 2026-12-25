@@ -2453,7 +2453,7 @@ static __global__ void fp4_f16_glu_to_f32_sm60(
         float       * __restrict__ D_f32,
         const float * __restrict__ w_scale_ptr,
         const float * __restrict__ g_scale_ptr,
-        int M_chunk, int N_chunk, int ldd,
+        int M_chunk, int N_chunk, int ldd, int ldf16,
         ggml_glu_op glu_op, float glu_limit) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = M_chunk * N_chunk;
@@ -2462,8 +2462,9 @@ static __global__ void fp4_f16_glu_to_f32_sm60(
     const int n = idx / M_chunk;
     const float ws = w_scale_ptr ? __ldg(w_scale_ptr) : 1.0f;
     const float gs = g_scale_ptr ? __ldg(g_scale_ptr) : 1.0f;
-    const float x = __half2float(D_f16[idx]) * (ws / fp4_safe_ws_f16(ws));
-    const float g = __half2float(G_f16[idx]) * (gs / fp4_safe_ws_f16(gs));
+    const int64_t f_off = int64_t(n) * ldf16 + m;
+    const float x = __half2float(D_f16[f_off]) * (ws / fp4_safe_ws_f16(ws));
+    const float g = __half2float(G_f16[f_off]) * (gs / fp4_safe_ws_f16(gs));
     D_f32[int64_t(n) * ldd + m] = fp4_apply_glu(x, g, glu_op, glu_limit);
 }
 
@@ -2474,7 +2475,7 @@ static __global__ void fp4_f16_glu_to_f32_vec4_sm60(
         float       * __restrict__ D_f32,
         const float * __restrict__ w_scale_ptr,
         const float * __restrict__ g_scale_ptr,
-        int M_chunk, int ldd,
+        int M_chunk, int ldd, int ldf16,
         ggml_glu_op glu_op, float glu_limit) {
     const int m4 = blockIdx.x * blockDim.x + threadIdx.x;
     if (m4 >= (M_chunk >> 2)) return;
@@ -2483,8 +2484,8 @@ static __global__ void fp4_f16_glu_to_f32_vec4_sm60(
     const float gs = g_scale_ptr ? __ldg(g_scale_ptr) : 1.0f;
     const float ws_rem = ws / fp4_safe_ws_f16(ws);
     const float gs_rem = gs / fp4_safe_ws_f16(gs);
-    const uint2 d2 = reinterpret_cast<const uint2 *>(D_f16 + int64_t(n) * M_chunk)[m4];
-    const uint2 g2 = reinterpret_cast<const uint2 *>(G_f16 + int64_t(n) * M_chunk)[m4];
+    const uint2 d2 = reinterpret_cast<const uint2 *>(D_f16 + int64_t(n) * ldf16)[m4];
+    const uint2 g2 = reinterpret_cast<const uint2 *>(G_f16 + int64_t(n) * ldf16)[m4];
     const float2 fx0 = __half22float2(*reinterpret_cast<const half2 *>(&d2.x));
     const float2 fx1 = __half22float2(*reinterpret_cast<const half2 *>(&d2.y));
     const float2 fg0 = __half22float2(*reinterpret_cast<const half2 *>(&g2.x));
@@ -2498,17 +2499,20 @@ static __global__ void fp4_f16_glu_to_f32_vec4_sm60(
 
 void ggml_cuda_nv130_f16_glu_to_f32(
         const half * d_f16, const half * g_f16, float * dst_f32,
-        int M, int N, int ldd, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream) {
-    const bool vec4_out = ((M & 3) == 0) && ((ldd & 3) == 0) &&
+        int M, int N, int ldd, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream, int ldf16) {
+    const int f16_ld = (ldf16 > 0) ? ldf16 : M;
+    const bool vec4_out = ((M & 3) == 0) && ((ldd & 3) == 0) && ((f16_ld & 3) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(d_f16) & 7) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(g_f16) & 7) == 0) &&
                           ((reinterpret_cast<uintptr_t>(dst_f32) & 15) == 0);
     if (vec4_out) {
         dim3 grid_o((unsigned int) (((M >> 2) + 255) / 256), (unsigned int) N);
         fp4_f16_glu_to_f32_vec4_sm60<<<grid_o, 256, 0, stream>>>(
-            d_f16, g_f16, dst_f32, nullptr, nullptr, M, ldd, glu_op, glu_limit);
+            d_f16, g_f16, dst_f32, nullptr, nullptr, M, ldd, f16_ld, glu_op, glu_limit);
     } else {
         const int total_out = M * N;
         fp4_f16_glu_to_f32_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
-            d_f16, g_f16, dst_f32, nullptr, nullptr, M, N, ldd, glu_op, glu_limit);
+            d_f16, g_f16, dst_f32, nullptr, nullptr, M, N, ldd, f16_ld, glu_op, glu_limit);
     }
 }
 
@@ -2910,10 +2914,10 @@ bool ggml_cuda_mul_mat_fp4(
                     if (vec4_out) {
                         dim3 grid_o((unsigned int) (((mc >> 2) + 255) / 256), (unsigned int) nc);
                         fp4_f16_glu_to_f32_vec4_sm60<<<grid_o, 256, 0, stream>>>(
-                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, ldd, glu_op, glu_limit);
+                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, ldd, mc, glu_op, glu_limit);
                     } else {
                         fp4_f16_glu_to_f32_sm60<<<(unsigned int) ((total_out + 255) / 256), 256, 0, stream>>>(
-                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, nc, ldd, glu_op, glu_limit);
+                            d_f16.ptr, g_f16.ptr, dst_ptr, w_scale_ptr, g_scale_ptr, mc, nc, ldd, mc, glu_op, glu_limit);
                     }
                 } else {
                     if (vec4_out) {

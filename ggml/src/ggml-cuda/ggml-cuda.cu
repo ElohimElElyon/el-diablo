@@ -2339,8 +2339,27 @@ static void ggml_cuda_mul_mat_cublas_impl(
     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
 
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const bool concat_gate = (compute_type == GGML_TYPE_F16) && (gate != nullptr) &&
+        nv_is_130(cc) && nv_opt_global() && ne12 == 1 && ne13 == 1 &&
+        src0->type != compute_type && gate->type == src0->type &&
+        ggml_is_contiguously_allocated(src0) && ggml_is_contiguously_allocated(gate) &&
+        ne01 <= 2048 && (ne01 & 3) == 0;
+
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
+    } else if (concat_gate) {
+        const size_t n_el = ggml_nelements(src0);
+        src0_alloc.alloc(2 * n_el);
+        const auto convert_func = traits::convert(src0->type);
+        GGML_ASSERT(convert_func != nullptr);
+        convert_func(src0->data, src0_alloc.get(),        n_el, main_stream);
+        convert_func(gate->data, src0_alloc.get() + n_el, n_el, main_stream);
+        const size_t src0_bs = ggml_blck_size(src0->type);
+        s01 *= src0_bs;
+        s02 *= src0_bs;
+        s03 *= src0_bs;
+        src0_ptr = src0_alloc.get();
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
@@ -2363,8 +2382,6 @@ static void ggml_cuda_mul_mat_cublas_impl(
         }
         src0_ptr = src0_alloc.get();
     }
-
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
 
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
@@ -2450,7 +2467,7 @@ static void ggml_cuda_mul_mat_cublas_impl(
         if constexpr (compute_type == GGML_TYPE_F32) {
             dst_ptr = (char *) dst_ddf;  // Direct F32 output
         } else {
-            dst_ptr = (char *) dst_temp.alloc(ne_dst);
+            dst_ptr = (char *) dst_temp.alloc(concat_gate ? (2 * ne_dst) : ne_dst);
             nbd2 /= sizeof(float) / sizeof(cuda_t);
             nbd3 /= sizeof(float) / sizeof(cuda_t);
         }
@@ -2486,17 +2503,17 @@ static void ggml_cuda_mul_mat_cublas_impl(
                                            (const float *) src1_ptr, s11,
                     (const float *) beta,  (float       *)  dst_ptr, ldc));
     } else if (ne12 == 1 && ne13 == 1) {
-        auto run_gemm_2d = [&](const cuda_t * a_ptr, char * c_ptr) {
+        auto run_gemm_2d = [&](const cuda_t * a_ptr, char * c_ptr, int64_t m_gemm, int64_t ldc_gemm) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (nv_is_130(cc) && nv_opt_global() && cu_compute_type == CUBLAS_COMPUTE_16F &&
                     cu_data_type_a == CUDA_R_16F && cu_data_type_b == CUDA_R_16F && cu_data_type == CUDA_R_16F) {
-                const cublasGemmAlgo_t nv130_algo = nv130_select_hgemm_algo((int) ne01, (int) ne11, (int) ne10);
+                const cublasGemmAlgo_t nv130_algo = nv130_select_hgemm_algo((int) m_gemm, (int) ne11, (int) ne10);
                 if (nv130_algo != CUBLAS_GEMM_DEFAULT) {
                     cublasStatus_t st = cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                            ne01, ne11, ne10,
+                            m_gemm, ne11, ne10,
                             alpha, a_ptr,    cu_data_type_a, s01,
                                    src1_ptr, cu_data_type_b, s11,
-                            beta,  c_ptr,    cu_data_type,   ldc,
+                            beta,  c_ptr,    cu_data_type,   ldc_gemm,
                             cu_compute_type, nv130_algo);
                     if (st == CUBLAS_STATUS_SUCCESS) {
                         return;
@@ -2506,14 +2523,23 @@ static void ggml_cuda_mul_mat_cublas_impl(
 #endif
             CUBLAS_CHECK(
                 cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                        ne01, ne11, ne10,
+                        m_gemm, ne11, ne10,
                         alpha, a_ptr,    cu_data_type_a, s01,
                                src1_ptr, cu_data_type_b, s11,
-                        beta,  c_ptr,    cu_data_type,   ldc,
+                        beta,  c_ptr,    cu_data_type,   ldc_gemm,
                         cu_compute_type,
                         cu_algo));
         };
-        run_gemm_2d(src0_ptr, dst_ptr);
+        if constexpr (compute_type == GGML_TYPE_F16) {
+            if (concat_gate && cu_data_type == CUDA_R_16F) {
+                run_gemm_2d(src0_ptr, dst_ptr, 2 * ne01, 2 * ne01);
+                ggml_cuda_nv130_f16_glu_to_f32(
+                    (const half *) dst_temp.get(), (const half *) dst_temp.get() + ne01, dst_ddf,
+                    (int) ne01, (int) ne11, (int) ldc, glu_op, glu_limit, main_stream, (int) (2 * ne01));
+                return;
+            }
+        }
+        run_gemm_2d(src0_ptr, dst_ptr, ne01, ldc);
 
         if constexpr (compute_type == GGML_TYPE_F16) {
             if (gate != nullptr && cu_data_type == CUDA_R_16F) {
@@ -2530,7 +2556,7 @@ static void ggml_cuda_mul_mat_cublas_impl(
                     gate_ptr = src0_alloc.get();
                 }
                 ggml_cuda_pool_alloc<cuda_t> gate_temp(ctx.pool(), ne_dst);
-                run_gemm_2d(gate_ptr, (char *) gate_temp.get());
+                run_gemm_2d(gate_ptr, (char *) gate_temp.get(), ne01, ldc);
                 ggml_cuda_nv130_f16_glu_to_f32(
                     (const half *) dst_temp.get(), (const half *) gate_temp.get(), dst_ddf,
                     (int) ne01, (int) ne11, (int) ldc, glu_op, glu_limit, main_stream);

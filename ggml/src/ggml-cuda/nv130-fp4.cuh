@@ -67,7 +67,7 @@ static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
 
 void ggml_cuda_nv130_f16_glu_to_f32(
     const half * d_f16, const half * g_f16, float * dst_f32,
-    int M, int N, int ldd, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream);
+    int M, int N, int ldd, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream, int ldf16 = 0);
 
 bool ggml_cuda_mul_mat_cublas_glu(
     ggml_backend_cuda_context & ctx,

@@ -1381,3 +1381,16 @@
     7. Serial-4-stream `dsv4_hc_post_rms_norm_mul_mcta_f32` (`8` CTAs x `128` thr + `__threadfence()`): regressed `Qwen4 tg128 119.35 -> 111.78 t/s (-7.5 t/s)` vs parallel 4-CTA x `1024`-thread `dsv4_hc_post_rms_norm_mul_q8_1_f32`.
     8. Barrier-free redundant-read `add_rms_norm_mul_zb_f32` requiring disjoint `add_dst`/`mul_dst`: 0 hits on `27B-QAD` because `ggml_gallocr` aliases `add_dst`/`mul_dst` onto single-use `ar_out`; replaced by disjoint-column 8-CTA `add_rms_norm_mul_mcta_f32`.
 
+- **Task 29: `NV130` Prefill Quick-Win Series (`175_8edb99e..179`, `2026-12-25`, KEPT)**:
+  - **Shipped wins (`2x P100 @ 250 W`, lossless `NV_OPT_AR_Q8=0`)**:
+    1. `175_8edb99e`: `nv130_select_hgemm_algo` tuned via live `CUBLAS_GEMM_ALGO` sweep (`ALGO2` for `K<=256, M>=2048, N>=512` `hc_up`/`shexp_down`; `DEFAULT`/`ALGO5`/`ALGO3` for `N>1024`; `ALGO5` for `N=512, M=2048`): `Qwen4 pp512 1720.26 -> 1744.63 (+24.37 t/s)`, `pp2048 2073.59 -> 2082.08 (+8.49 t/s)`.
+    2. `176_2c7be59`: `unary_op_kernel_strided_f4` (`float4` + `fast_div_modulo` replacing 3x 64-bit integer divisions/elem) + hoisted `concat_non_cont`: `Qwen4 pp512 1745.09 -> 1753.08 (+7.99 t/s)`, `pp2048 2086.06 -> 2095.38 (+9.32 t/s)`.
+    3. `177_b61196a`: route `K<=256` MoE `q_mmid` (`ffn_down_exps`, `n_sb=1`) to `q_hfma2_tiled_mmid_sm60<BN=32>` instead of `q_mmid_regy64_sm60` (confirmed via `GGML_SM60_AUTOTUNE=1`): `Qwen4 pp2048 2093.05 -> 2102.39 (+9.34 t/s)`.
+    4. `178_8b2c6c3`: 32x32 SMEM coalesced transpose `concat_dim0_trans_f32` (`sizeof(T)==4`, note `ggml_cuda_op_concat` dispatches `uint32_t`, not `float`!) + `float4` `moe_weighted_reduction_f4`: `Qwen4 pp2048 2101.65 -> 2120.39 (+18.74 t/s)`, `pp512 1753.26 -> 1762.72 (+9.46 t/s)`, `Flash-Next pp512 948.92 -> 953.94`, `27B-QAD pp512 455.50 -> 456.45`.
+    5. `179`: concatenate quantized `up+gate` weights into a single `2*M` `cublasGemmEx` call in `ggml_cuda_mul_mat_cublas_impl<F16>` + strided `ldf16` in `ggml_cuda_nv130_f16_glu_to_f32`: `Qwen4 pp512 1762.42 -> 1775.81 (+13.39 t/s)`, `pp2048 2122.26 -> 2128.91 (+6.65 t/s)`, `Flash-Next pp512 953.94 -> 959.70 (+5.76 t/s)`.
+  - **Dead-ends verified & reverted (`2026-12-25`, DO NOT REPEAT)**:
+    1. CUTLASS `OpClassSimt` `Sm60` `HFMA2` (`128x128`, `64x128`, `64x64`) vs `cuBLAS` `maxwell_hgemm`: slower on all 5 `Qwen4 pp2048` shapes (`hc_down` `7.09` vs `13.30 TF`, `hc_up` `11.95` vs `14.38 TF`, `wqkv` `13.43` vs `16.21 TF`, `out` `12.35` vs `15.02 TF`).
+    2. `mmvf.cu` FP8 GEMV `MR=4` (`ksplit<4,4>` / `mr<4,4>`, `REG:56`, batched `uw[4]`): slightly regressed `27B-QAD tg128 50.99 -> 50.83..50.90 t/s` (`MR=8` already hits `~557 GB/s` and halves `y` `F2F` work).
+    3. `nv130-fp4.cu` `fp4_gemv_hfma2_sm60` `RPW=2` (`g=192 -> g=384`, `REG:54 STACK:0`): regressed `27B-QAD tg128 51.03 -> 50.65 t/s (-0.38 t/s)`.
+    4. `nv130-fp4.cu` `fp4_gemv_gate_pack` alternatives vs original `b=256 REG:88` (`2 CTA/SM = 4.86` full waves on `56` SMs): `b=256` batched `q4_a[2]` flat (`51.03 -> 50.99`), `b=128` SMEM-Y `(128,8)` spilled (`STACK:56`, `37.64 t/s`), `b=128` SMEM-Y `(128,6)` `REG:80 STACK:0` regressed (`51.06 -> 50.24 t/s`, `1.62` waves), warp-specialized `ws3` `(256,3)` `REG:79 STACK:0` regressed (`51.06 -> 50.08 t/s`, `3.24` waves).
+
