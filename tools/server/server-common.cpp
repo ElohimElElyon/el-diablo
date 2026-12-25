@@ -1740,6 +1740,9 @@ json oaicompat_chat_params_parse(
         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
+            if (!chat_template_kwargs_object.contains("enable_thinking")) {
+                inputs.chat_template_kwargs["enable_thinking"] = "false";
+            }
             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {
                 inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
@@ -1752,6 +1755,10 @@ json oaicompat_chat_params_parse(
                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            if (!chat_template_kwargs_object.contains("enable_thinking")) {
+                inputs.enable_thinking = true;
+                inputs.chat_template_kwargs["enable_thinking"] = "true";
+            }
         }
     }
 
