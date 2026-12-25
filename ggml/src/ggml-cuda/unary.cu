@@ -161,6 +161,31 @@ static __global__ void unary_op_kernel_strided(
     *dst_ptr = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
 }
 
+template <float (*op)(float)>
+static __global__ void unary_op_kernel_strided_f4(
+        const char * __restrict__ x, char * __restrict__ dst, const uint32_t k4,
+        const uint3 ne0_fd, const uint3 ne1_fd, const uint3 ne2_fd,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb1,  const size_t nb2,  const size_t nb3) {
+    ggml_cuda_pdl_lc();
+    const uint32_t idx = (uint32_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= k4) {
+        return;
+    }
+    const uint2 dm0 = fast_div_modulo(idx,   ne0_fd);
+    const uint2 dm1 = fast_div_modulo(dm0.x, ne1_fd);
+    const uint2 dm2 = fast_div_modulo(dm1.x, ne2_fd);
+    const size_t i0 = dm0.y;
+    const size_t i1 = dm1.y;
+    const size_t i2 = dm2.y;
+    const size_t i3 = dm2.x;
+    const float4 * src_ptr = reinterpret_cast<const float4 *>(x   + i1*nb01 + i2*nb02 + i3*nb03) + i0;
+          float4 * dst_ptr = reinterpret_cast<      float4 *>(dst + i1*nb1  + i2*nb2  + i3*nb3)  + i0;
+    ggml_cuda_pdl_sync();
+    const float4 v = __ldg(src_ptr);
+    *dst_ptr = make_float4(op(v.x), op(v.y), op(v.z), op(v.w));
+}
+
 template <float (*op)(float), typename T>
 static void unary_cuda_strided(
         const T * x, T * dst, const int k,
@@ -168,6 +193,25 @@ static void unary_cuda_strided(
         const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
         cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, float>) {
+        const int64_t ne03 = (ne00 > 0 && ne01 > 0 && ne02 > 0) ? (int64_t(k) / (ne00 * ne01 * ne02)) : 0;
+        const bool can_f4 = k > 0 && (ne00 % 4) == 0 && nb00 == sizeof(float) && nb0 == sizeof(float) &&
+            (((uintptr_t) x | (uintptr_t) dst) & 15) == 0 &&
+            (((ne01 > 1 ? nb01 : 0) | (ne02 > 1 ? nb02 : 0) | (ne03 > 1 ? nb03 : 0) |
+              (ne01 > 1 ? nb1  : 0) | (ne02 > 1 ? nb2  : 0) | (ne03 > 1 ? nb3  : 0)) & 15) == 0;
+        if (can_f4) {
+            const uint32_t k4 = (uint32_t) (k >> 2);
+            const uint3 ne0_fd = init_fastdiv_values((uint64_t) (ne00 >> 2));
+            const uint3 ne1_fd = init_fastdiv_values((uint64_t) ne01);
+            const uint3 ne2_fd = init_fastdiv_values((uint64_t) ne02);
+            const int num_blocks = (int) ((k4 + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE);
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(unary_op_kernel_strided_f4<op>, launch_params,
+                (const char *) x, (char *) dst, k4, ne0_fd, ne1_fd, ne2_fd,
+                nb01, nb02, nb03, nb1, nb2, nb3);
+            return;
+        }
+    }
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
