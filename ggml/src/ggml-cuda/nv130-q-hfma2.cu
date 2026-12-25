@@ -9704,7 +9704,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     }
 
     static const bool env_cap4 = (getenv("GGML_Q_HFMA2_MMID_CAP4") != nullptr);
-    const int     def_ch      = (n_eff >= 32) ? 3 : ((n_eff < 16) ? (env_cap4 ? 2 : 0) : 1);
+    const int     def_ch      = (n_eff >= 32 && ne00 > 256) ? 3 : ((n_eff < 16) ? (env_cap4 ? 2 : 0) : 1);
     const int     bm_out      = has_gate ? 32 : 64;
     const int64_t ne_get_rows = n_tokens * n_expert_used;
     const int64_t max_ntj     = (ne_get_rows + 15) / 16 + ne02;
