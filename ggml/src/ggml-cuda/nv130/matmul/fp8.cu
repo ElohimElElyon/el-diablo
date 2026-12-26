@@ -12,14 +12,13 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 // ============================================================================
-// Scaled FP8 E4M3 -> F16 conversion & F16 -> F32 epilogue (NV130 || NV168)
-// Zero HMUL2/HFMA2 emitted on NV134 (sm_61).
+// Scaled FP8 E4M3 -> F16 conversion & F16 -> F32 epilogue (NV130)
 // ============================================================================
 
 static __global__ void fp8_cvt_scaled_cont_vec4(
         const uint32_t * __restrict__ x, uint2 * __restrict__ y,
         const float * __restrict__ d_scale, int64_t k4) {
-#if NV130 || NV168
+#if NV130
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= k4) return;
     half2 s_in;
@@ -40,7 +39,7 @@ static __global__ void fp8_cvt_scaled_nc(
         const float * __restrict__ d_scale,
         int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
         int64_t s01, int64_t s02, int64_t s03) {
-#if NV130 || NV168
+#if NV130
     const int64_t i00 = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
     if (i00 >= ne00) return;
     half2 s_in;
@@ -65,7 +64,7 @@ static __global__ void fp8_cvt_scaled_nc(
 static __global__ void fp8_epilogue_f16_to_f32_scaled_vec4(
         const uint2 * __restrict__ src, float4 * __restrict__ dst,
         const float * __restrict__ d_scale, int64_t n4) {
-#if NV130 || NV168
+#if NV130
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= n4) return;
     half2 s_in;
@@ -83,7 +82,7 @@ static __global__ void fp8_epilogue_f16_to_f32_scaled_vec4(
 static __global__ void fp8_epilogue_f16_to_f32_scaled(
         const half * __restrict__ src, float * __restrict__ dst,
         const float * __restrict__ d_scale, int64_t n) {
-#if NV130 || NV168
+#if NV130
     const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= n) return;
     half2 s_in;
@@ -1203,7 +1202,7 @@ bool ggml_cuda_mul_mat_fp8_nv(
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_has_fast_fp16(cc) || ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+    if (!nv_is_130(cc) || ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
         return false;
     }
     if (src0->type != GGML_TYPE_F8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
@@ -1420,7 +1419,7 @@ bool ggml_cuda_mul_mat_fp8_nv(
         return true;
     }
 
-    // Path B: Scaled FP8 -> F16 cuBLAS HGEMM for N > 128 (NV130 || NV168).
+    // Path B: Scaled FP8 -> F16 cuBLAS HGEMM for N > 128 (NV130).
     // Unscaled FP8 falls through to upstream ggml_cuda_mul_mat_cublas.
     if (!weight_scale) {
         return false;
@@ -1467,9 +1466,8 @@ bool ggml_cuda_mul_mat_fp8_nv(
 
     const half alpha = 1.0;
     const half beta  = 0.0;
-    // NV168 (TU116, no Tensor Cores) needs CUBLAS_COMPUTE_16F_PEDANTIC to hit native FP16 HGEMM.
-    const cublasComputeType_t compute_type = nv_is_168(cc) ? CUBLAS_COMPUTE_16F_PEDANTIC : CUBLAS_COMPUTE_16F;
-    const cublasGemmAlgo_t    algo         = nv_is_168(cc) ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
+    const cublasGemmAlgo_t    algo         = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
     if (ne12 == 1 && ne13 == 1) {
         CUBLAS_CHECK(cublasGemmEx(

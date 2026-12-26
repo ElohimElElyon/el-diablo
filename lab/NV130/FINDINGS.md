@@ -1495,6 +1495,22 @@
   - Warm ABBA (`Qwen4 @ d=16384`, `f16` pinned KV): `CTAS=16` regressed `tg64 85.67 -> 74.05 t/s (-13.57%)` and `pp3 124.63 -> 109.31 t/s (-12.29%)`; `CTAS=32` regressed `tg64 85.67 -> 74.57 t/s (-12.96%)` and `pp3 124.63 -> 115.71 t/s (-7.16%)`; unfiltered `pp2048` regressed `1417.11 -> 1347.58 t/s (-4.91%)`.
   - **Root cause**: concurrent PCIe staging on `aux_s` steals SMs and HBM2 write bandwidth from full-grid `QKV` (`nv130_mmvq` / `cuBLAS`), slows staging (`327.7 -> 371.8 us`), and adds `k_stage_kv_patch_n1` (`43.4 us`) + cross-stream event sync overhead inside CUDA Graph on Pascal (`sm_60`). Sequential full-grid `k_stage_kv` remains strictly faster.
 
+## Upstream Merge & Final Architecture Audit (`2026-12-26`, `215_5161b1d` -> `216_*`, `2x P100`)
+
+- **Upstream merge `9835ebd03` (`5161b1d91` / `bins/215_5161b1d`, 602 commits)**:
+  - Ported `NV130` `mul_mat` hooks into upstream `mm.cu`, ported `FQ4_256`/`NVFP4` tests into modular `tests/test-backend-ops/`. Fixed `FQ4_256` `MUL_MAT_ID` abort (`get_mmvq_mmid_max_batch`), `Q8_0` tiled FA `type_K/V == F16` guard, and `BF16` `wide_range=1` `MUL_MAT_ID` `src1 != BF16` guard.
+  - All gates passed: `STACK:0` on all `nv130/` + core `.cu.o`, `test-backend-ops CUDA0` **12,440 / 12,440 PASS**, greedy `--temp 0` bit-exact across all 4 models, `0%` speed regression.
+- **Dead-end: Upstream `#34307` Grouped MMVQ on `NV130` (`M==1` non-custom/non-super4 quant MoE, REVERTED)**:
+  - Warm A/B vs `214_9b67e45` at `36-37C`: `Qwen4 tg128 134.26 -> 133.88 (-0.28%)`, `3.8 FN tg128 61.90 -> 61.97 (+0.12%)`. Existing `q8_1_cache` + HBM2-bound weights already saturate `sm_60`.
+- **Dead-end: Reg-Y SMEM `store_w` Bank-Conflict Fix (`w_r = tid & 63, w_h = tid >> 6` + direct `STS.16` in `q_mmid_regy64`, REVERTED)**:
+  - Exact 32-bank simulator + live P100 `clock64()` microbench verified `LDS.128` in `comp()` and `fattn` is **0-conflict (1-way)**, while `STS.16` `store_w` (`w_r = tid >> 1, w_h = tid & 1`) had a real 2-way conflict (`67.07 -> 38.33 cyc`, `1.75x` faster) and `q_mmid_regy64` `q_regy_sw_row_eo_sm60` had a 4-way conflict (`163.05 -> 66.39 cyc`, `2.46x` faster).
+  - Full 8-kernel fix passed `STACK:0` and `5,851/5,851` `MUL_MAT/MUL_MAT_ID`, but warm A/B vs `215_5161b1d` across all 4 models was **0.00%**: `Qwen4 pp512 1847.04->1847.63`, `pp2048 2283.48->2277.86`; `27B-NVFP4 pp512 459.29->459.31`, `pp2048 511.85->511.93`; `Muse pp512 460.08->461.30`, `pp2048 494.22->494.27`; `3.8-FN pp512 950.21->950.48`, `pp1024 1048.48->1048.63`. Proves double-buffered Reg-Y is 100% `HFMA2` compute-pipe bound, not SMEM bank-conflict bound.
+- **Dead-end: `__ldcs` (`ld.global.cs`) weight streaming in `fp4_gemv_hfma2_sm60` / `fp4_gemv_gate_pack_hfma2_sm60` (REVERTED)**:
+  - `int4.cu`, `fp8.cu`, `quant.cu (Q8_0)`, `norm.cu`, and `fp4_gemm_r1k8_sy_sm60` already use `__ldcs`. Adding `__ldcs` to remaining `NVFP4` decode GEMV weight loads (`STACK:0`) gave **0.00%** in interleaved ABAB on `27B-NVFP4`: `tg128 @ d=0` `53.27/53.28 -> 53.30/53.25`, `tg128 @ d=8192` `52.14/52.14 -> 52.15/52.12`. Tiny `Y` stays resident in the per-SM read-only texture cache via `__ldg`, while weights saturate HBM2.
+- **Audit: `lop3.b32` + `prmt.b32` dequant in `Q4_K`/`Q5_K`/`Q6_K`**:
+  - Verified in `no_int.cuh`, `quant.cu`, and `cuobjdump --dump-sass`: `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ3_*` already use zero-`HSUB2` subnormal-FP16 unpack + explicit `lop3.b32` (`0xea`/`0x6a`/`0xf8`). `q4k_gemm_regy` has `520` `HFMA2`s vs `8` `HMUL2`s per K-tile; `q_dense_regy_all` (`Q5_K`/`Q6_K`) has `1,024` `HFMA2`s + `10-27` `LOP3.LUT`s. Zero ALU dequant bottleneck remains.
+- **Repo cleanup**: Removed `NV134` (`P104-100`) and `NV168` (`GTX 1650S`) macros/branches (`lab/NV134/`, `lab/NV168/`, `nv-arch.cuh`, `fattn*`, `convert*`, `mm.cu`, `fusion.cu`, `nv130/*`), leaving `pushin-P` pure `NV130` (`sm_60`).
+
 
 
 

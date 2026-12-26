@@ -627,7 +627,7 @@ bool ggml_cuda_try_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return false;
     }
     if (ctx.q8_1_cache_buf == nullptr || ctx.curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
@@ -908,7 +908,7 @@ static bool nv_try_act_q8_1_common(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return false;
     }
     if ((ctx.q8_1_cache_buf == nullptr && ctx.y_pack_cache_buf == nullptr) || ctx.curr_stream_no != 0 || scan_start >= cgraph->n_nodes) {
@@ -1312,7 +1312,7 @@ bool ggml_cuda_try_dsv4_hc_pre_fused_q8_1(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return false;
     }
     if (ctx.q8_1_cache_buf == nullptr || ctx.curr_stream_no != 0 || i + 1 >= cgraph->n_nodes) {
@@ -1498,7 +1498,7 @@ int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return 0;
     }
     if (ctx.q8_1_cache_buf == nullptr || ctx.curr_stream_no != 0 || i + 1 >= cgraph->n_nodes) {
@@ -1968,7 +1968,7 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return false;
     }
 
@@ -2138,7 +2138,7 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
         return true;
     }
 
-    // 2. Otherwise try Q8_1 cache consumer (universal NV130/NV134/NV168).
+    // 2. Otherwise try Q8_1 cache consumer (NV130).
     const ggml_tensor * q8_consumer = nullptr;
     if (nv_opt_q() && ctx.q8_1_cache_buf != nullptr && (ncols % MATRIX_ROW_PADDING) == 0 &&
             (size_t) total_elems * sizeof(block_q8_1) / QK8_1 <= ctx.Q8_1_CACHE_SLOT_BYTES) {
@@ -4916,7 +4916,7 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
     const size_t  nbytes_q8_1 = (size_t) total_elems * sizeof(block_q8_1) / QK8_1;
     const size_t  nbytes_h2   = (size_t) (total_elems >> 5) * sizeof(hc_y_h2_blk);
     if (nv_opt_norm() && nv_opt_q() && ctx.q8_1_cache_buf != nullptr && ctx.curr_stream_no == 0 &&
-            (nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc)) &&
+            nv_is_130(cc) &&
             n_tokens <= nv_thresh::q_mmvq_max_batch && nbytes_q8_1 <= ctx.Q8_1_CACHE_SLOT_BYTES) {
         const uintptr_t out_lo = reinterpret_cast<uintptr_t>(mul_node->data);
         const uintptr_t out_hi = out_lo + ggml_nbytes(mul_node);
@@ -7347,7 +7347,7 @@ int ggml_cuda_try_gdn_norm_gated_pack(ggml_backend_cuda_context & ctx,
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return 0;
     }
     if (i + 3 >= cgraph->n_nodes) {
@@ -7680,7 +7680,7 @@ int ggml_cuda_try_cont_unary_mul_fused_q8_1(ggml_backend_cuda_context & ctx,
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return 0;
     }
     if (i + 2 >= cgraph->n_nodes) {
@@ -8231,7 +8231,7 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (!nv_is_130(cc)) {
         return 0;
     }
 

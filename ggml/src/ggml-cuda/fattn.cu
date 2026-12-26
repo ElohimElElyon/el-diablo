@@ -528,7 +528,7 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const int64_t s33 = mask->nb[3] / sizeof(half);
 #if !defined(GGML_USE_HIP)
     if (scratch && n_queries == 1 && ncols1 == 1 && mask->ne[0] >= 16384 &&
-        nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+        nv_opt_fa() && nv_is_130(cc)) {
         const dim3 grid(COMPACT_MASK_NCHUNKS, mask->ne[3], 1);
         const dim3 block(COMPACT_MASK_THREADS, 1, 1);
         flash_attn_mask_sparse_count<<<grid, block, 0, stream>>>(
@@ -578,7 +578,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 
     GGML_UNUSED(DV);
 
-    if (nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc))) {
+    if (nv_opt_fa() && nv_is_130(cc)) {
         if (DKQ <= 64 || n_kv_max > n_kv/4) {
             return false;
         }
@@ -1197,7 +1197,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (align_skip) {
             continue;
         }
-        const size_t align = (nv_opt_fa() && (nv_has_fast_fp16(cc) || nv_is_134(cc)) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
+        const size_t align = (nv_opt_fa() && nv_is_130(cc) && !turing_mma_available(cc, has_tc) && t->type == GGML_TYPE_F8_E4M3) ? 8 : 16;
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
             if (t->nb[i] % align != 0) {
                 gqa_opt_applies = false;
@@ -1262,17 +1262,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // the tile and vec kernels implement the indexed bias, the mma kernel does not
     if (mask && mask->type == GGML_TYPE_I32) {
         if (ggml_flash_attn_ext_has_cmask(dst)) {
-            if (!nv_opt_fa_nomask() || !(nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc)) ||
+            if (!nv_opt_fa_nomask() || !nv_is_130(cc) ||
                     turing_mma_available(cc, has_tc) || kv_rows ||
                     ggml_flash_attn_ext_bias_is_indexed(dst) || max_bias != 0.0f ||
                     mask->ne[2] != 1 || Q->ne[3] % mask->ne[3] != 0 || !ggml_is_contiguous(mask)) {
                 return BEST_FATTN_KERNEL_NONE;
             }
-            // Fall through to standard NV130/NV134/NV168 kernel selection (VEC / TILE / GEMM).
+            // Fall through to standard NV130 kernel selection (VEC / TILE / GEMM).
         } else {
             float logit_softcap = 0.0f;
             memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-            if (nv_opt_fa() && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
+            if (nv_opt_fa() && nv_is_130(cc) && !turing_mma_available(cc, has_tc) &&
                     !kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[4] == nullptr &&
                     mask->ne[2] == 1 && Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
                     max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -1456,8 +1456,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If there are no tensor cores available, use the generic tile kernel:
     if (can_use_vector_kernel) {
-        const bool k_is_q_or_f8 = ggml_is_quantized(K->type) || (nv_opt_fa() && nv_has_fast_fp16(cc) && K->type == GGML_TYPE_F8_E4M3);
-        const bool v_is_q_or_f8 = ggml_is_quantized(V->type) || (nv_opt_fa() && nv_has_fast_fp16(cc) && V->type == GGML_TYPE_F8_E4M3);
+        const bool k_is_q_or_f8 = ggml_is_quantized(K->type) || (nv_opt_fa() && nv_is_130(cc) && K->type == GGML_TYPE_F8_E4M3);
+        const bool v_is_q_or_f8 = ggml_is_quantized(V->type) || (nv_opt_fa() && nv_is_130(cc) && V->type == GGML_TYPE_F8_E4M3);
         if (nv_opt_fa() && Q->ne[1] <= 2 && gqa_opt_applies && ggml_cuda_fattn_tile_use_native_f8(cc, has_tc, dst)) {
             return BEST_FATTN_KERNEL_TILE;
         }
@@ -1468,7 +1468,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            const int max_vec_q = (nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc))) ? 8 : 2;
+            const int max_vec_q = (nv_opt_fa() && nv_is_130(cc)) ? 8 : 2;
             if (Q->ne[1] <= max_vec_q) {
                 return BEST_FATTN_KERNEL_VEC;
             }

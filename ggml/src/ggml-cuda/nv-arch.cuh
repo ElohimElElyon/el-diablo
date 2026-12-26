@@ -3,35 +3,16 @@
 #include <cstdlib>
 #include <cstring>
 
-// Device compile-time architecture guards (exact match only; never use < 700).
+// Device compile-time architecture guard (exact match only; never use < 700).
 // NV130: Tesla P100 (GP100, sm_60) - native FP16 HFMA2, no dp4a.
-// NV134: P104-100   (GP104, sm_61) - native dp4a, 1:64 crippled FP16.
-// NV168: GTX 1650S  (TU116, sm_75) - Turing FP16 + dp4a, no Tensor Cores.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 600)
 #    define NV130 1
 #else
 #    define NV130 0
 #endif
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
-#    define NV134 1
-#else
-#    define NV134 0
-#endif
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
-#    define NV168 1
-#else
-#    define NV168 0
-#endif
-
-// Host-side dynamic per-device helpers (never cache cc in static).
+// Host-side dynamic per-device helper (never cache cc in static).
 inline constexpr bool nv_is_130(int cc) { return cc == 600; }
-inline constexpr bool nv_is_134(int cc) { return cc == 610; }
-inline constexpr bool nv_is_168(int cc) { return cc == 750; }
-
-inline constexpr bool nv_has_fast_fp16(int cc) { return nv_is_130(cc) || nv_is_168(cc); }
-inline constexpr bool nv_has_dp4a(int cc)      { return nv_is_134(cc) || nv_is_168(cc); }
 
 // Runtime A/B kill-switches:
 // NV_OPT=0 disables all optimizations globally.

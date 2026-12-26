@@ -10,7 +10,7 @@
 #include "convert.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
-#if NV130 || NV134 || NV168
+#if NV130
     return no_fp8_e4m3x2_to_float2(*reinterpret_cast<const uint16_t *>(x + 2*col2));
 #elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -322,7 +322,7 @@ static __global__ void mul_mat_vec_f(
             }
         }
         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
-#if NV130 || NV134 || NV168
+#if NV130
             const float2 tmpx = no_bf16x2_to_float2(*reinterpret_cast<const uint32_t *>(&x2[col2]));
             float2 tmpx_gate = {};
             if constexpr (has_fusion) {
@@ -367,14 +367,14 @@ static __global__ void mul_mat_vec_f(
 #endif
     } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
         const T_y2 * y2 = (const T_y2 *) y;
-#if NV130 || NV134 || NV168
+#if NV130
         const bool can_vec4 = (ncols2 & 1) == 0 && (((uintptr_t) x & 3) == 0) &&
                               (!use_gate || (((uintptr_t) gate_x & 3) == 0));
         if (can_vec4) {
             const int ncols4 = ncols2 >> 1;
             const uint32_t * x4 = (const uint32_t *) x;
             const uint32_t * gx4 = use_gate ? (const uint32_t *) gate_x : nullptr;
-#if NV130 || NV168
+#if NV130
             if constexpr (std::is_same_v<type_acc, half>) {
                 half2 sumh2[ncols_dst]      = {{0.0f, 0.0f}};
                 half2 sumh2_gate[ncols_dst] = {{0.0f, 0.0f}};
@@ -1128,7 +1128,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     // the fused GLU path gets the GLU node as dst, which carries no matmul precision, so it accumulates in F32
-    // (FP8 E4M3 on NV130/NV168 uses HFMA2 accumulation when NV_OPT_FP8 != 0)
+    // (FP8 E4M3 on NV130 uses HFMA2 accumulation when NV_OPT_FP8 != 0)
     const bool allow_fp16_acc = fast_fp16_available(cc) &&
                                 (!(fusion && fusion->gate) || ((src0->type == GGML_TYPE_F8_E4M3 && nv_is_130(cc) && nv_opt_fp8()) || (src0->type == GGML_TYPE_F16 && nv_is_130(cc) && nv_opt_global()))) &&
                                 (src0->type != GGML_TYPE_F8_E4M3 || (nv_is_130(cc) && nv_opt_fp8()));

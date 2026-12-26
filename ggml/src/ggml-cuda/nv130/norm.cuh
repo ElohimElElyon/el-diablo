@@ -14,34 +14,34 @@ bool ggml_cuda_try_unary_mul_fused_fp4_pack(ggml_backend_cuda_context & ctx,
                                             const ggml_cgraph *         cgraph,
                                             int                         i);
 
-// Universal (NV130/NV134/NV168): Fused RMSNorm + Mul + Q8_1 quantization directly into ctx.q8_1_cache.
+// NV130: Fused RMSNorm + Mul + Q8_1 quantization directly into ctx.q8_1_cache.
 // Eliminates the separate quantize_q8_1 launch and VRAM round-trip before MMVQ.
 bool ggml_cuda_try_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx,
                                        const ggml_cgraph *         cgraph,
                                        int                         i);
 
-// Universal (NV130/NV134/NV168): Fused UNARY(SiLU/Sigmoid)+MUL + Q8_1 into ctx.q8_1_cache.
+// NV130: Fused UNARY(SiLU/Sigmoid)+MUL + Q8_1 into ctx.q8_1_cache.
 bool ggml_cuda_try_unary_mul_fused_q8_1(ggml_backend_cuda_context & ctx,
                                         const ggml_cgraph *         cgraph,
                                         int                         i);
 
-// Universal (NV130/NV134/NV168): Fused GLU(SwiGLU) or UNARY(SiLU) + Q8_1 into ctx.q8_1_cache.
+// NV130: Fused GLU(SwiGLU) or UNARY(SiLU) + Q8_1 into ctx.q8_1_cache.
 bool ggml_cuda_try_act_fused_q8_1(ggml_backend_cuda_context & ctx,
                                   const ggml_cgraph *         cgraph,
                                   int                         i);
 
-// Universal (NV130/NV134/NV168): Fused DSV4_HC_PRE + Q8_1 into ctx.q8_1_cache.
+// NV130: Fused DSV4_HC_PRE + Q8_1 into ctx.q8_1_cache.
 bool ggml_cuda_try_dsv4_hc_pre_fused_q8_1(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i);
 
-// Universal (NV130/NV134/NV168): Fused SCALE (+ optional split VIEWs) + UNARY(SiLU) + Q8_1.
+// NV130: Fused SCALE (+ optional split VIEWs) + UNARY(SiLU) + Q8_1.
 // Returns nodes_to_skip (> 0) on hit, or 0 on fallback.
 int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
                                         const ggml_cgraph *         cgraph,
                                         int                         i);
 
-// Universal (NV130/NV134/NV168): Fused residual ADD + RMSNorm + Mul + (NVFP4 pack | Q8_1).
+// NV130: Fused residual ADD + RMSNorm + Mul + (NVFP4 pack | Q8_1).
 // Writes add_dst = a + b (preserving skip connections), mul_dst, and packed activation scratch/cache.
 bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                                            const ggml_cgraph *         cgraph,
@@ -135,7 +135,7 @@ int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
                                      const ggml_cgraph *         cgraph,
                                      int                         i);
 
-// All chips: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1..4 on NV130 / N=1 on NV134/NV168)
+// NV130: Fused w_up (Q8_0 super4 MUL_MAT, K=256, N=1..4)
 // + DSV4_HC_PRE (gated) (+ optional Q8_1 and/or NVFP4 scratch pack).
 // Eliminates intermediate gate VRAM write/read and DSV4_HC_PRE launch.
 // Returns nodes_to_skip (> 0) on hit, or 0 on fallback.

@@ -200,8 +200,8 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
-    // fusion is not universally faster on Pascal, except NV134 (sm_61) where dp4a MMVQ GLU wins cleanly.
-    if (cc < GGML_CUDA_CC_VOLTA && !(nv_opt_q() && nv_is_134(cc))) {
+    // fusion is not universally faster on Pascal
+    if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
@@ -624,7 +624,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
 static int ggml_cuda_try_gdn_gate_fusion(
         ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_opt_gdn() || (!nv_is_130(cc) && !nv_is_134(cc)) ||
+    if (!nv_opt_gdn() || !nv_is_130(cc) ||
             ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }

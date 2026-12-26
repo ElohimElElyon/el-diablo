@@ -838,12 +838,12 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4) && !(NV130 || NV134 || NV168)
+#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4) && !NV130
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4) && !(NV130 || NV134 || NV168)
+#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4) && !NV130
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -1318,7 +1318,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     GGML_ABORT("fatal error");
 }
 
-// Fast FP16 HFMA2 + native F8_E4M3 KV tile FA kernel for non-TC fast-FP16 GPUs (NV130 sm_60, NV168 sm_75).
+// Fast FP16 HFMA2 + native F8_E4M3 KV tile FA kernel for NV130 (sm_60).
 // On NV130 (sm_60), override cpy_nb to 16 inside hfma2 tile FA so F8 KV uses uint4 + eo_f8 and KQ/VKQ use LDS.128 + half H2F ops.
 static constexpr __device__ int fattn_tile_hfma2_cpy_nb() {
 #if NV130
@@ -1388,7 +1388,7 @@ template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check,
 static __device__ __forceinline__ void flash_attn_tile_load_tile_f8(
         const uint8_t * const GGML_CUDA_RESTRICT KV_f8, half2 * const GGML_CUDA_RESTRICT tile_KV, const uint32_t stride_KV_bytes, const int i_sup,
         const int32_t * const GGML_CUDA_RESTRICT rows = nullptr) {
-#if (NV130 || NV168) && defined(FAST_FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if NV130 && defined(FAST_FP16_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     constexpr int cpy_nb = fattn_tile_hfma2_cpy_nb();
     constexpr int cpy_ne = cpy_nb / 4;
     static_assert(cpy_ne == 4 || cpy_ne == 2, "expected cpy_ne == 4 or 2");
@@ -1485,70 +1485,8 @@ template<int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check,
 static __device__ __forceinline__ void flash_attn_tile_load_tile_f8_fp32(
         const uint8_t * const GGML_CUDA_RESTRICT KV_f8, float * const GGML_CUDA_RESTRICT tile_KV, const uint32_t stride_KV_bytes, const int i_sup,
         const int32_t * const GGML_CUDA_RESTRICT rows = nullptr) {
-#if NV134 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // NV134 (sm_61) has 1:64 crippled FP16: raw unpack + __half22float2 into FP32 SMEM (zero __hmul2).
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-    constexpr int cpy_ne = cpy_nb / 4;
-    static_assert(cpy_ne == 4 || cpy_ne == 2, "expected cpy_ne == 4 or 2");
-
-    auto load = [&] __device__ (const int n) {
-        const int stride_j = warp_size >> n;
-        if (stride_j == 0) {
-            return;
-        }
-        const int j0_start = stride_j == warp_size ? 0 : (J/cpy_ne) - (J/cpy_ne) % (2*stride_j);
-        const int j0_stop  =                             (J/cpy_ne) - (J/cpy_ne) % (1*stride_j);
-        const int stride_i = warp_size / stride_j;
-        if (j0_start == j0_stop) {
-            return;
-        }
-        const int i_base = threadIdx.y*stride_i + (stride_j == warp_size ? 0 : threadIdx.x / stride_j);
-        const uint8_t * row_ptr = KV_f8 + uint32_t(i_base)*stride_KV_bytes;
-        const uint32_t row_step_bytes = uint32_t(nwarps*stride_i)*stride_KV_bytes;
-#pragma unroll
-        for (int i0 = 0; i0 < I; i0 += nwarps*stride_i, row_ptr += row_step_bytes) {
-            const int i = i0 + i_base;
-            if (i0 + nwarps*stride_i <= I || i < I) {
-                const uint8_t * cur_row = nullptr;
-                if constexpr (use_sparse) {
-                    if (!oob_check || i < i_sup) {
-                        cur_row = KV_f8 + int64_t(rows[i])*stride_KV_bytes;
-                    }
-                } else {
-                    cur_row = row_ptr;
-                }
-#pragma unroll
-                for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
-                    const int j = j0*cpy_ne + (stride_j == warp_size ? threadIdx.x : threadIdx.x % stride_j)*cpy_ne;
-                    if constexpr (cpy_ne == 4) {
-                        uint32_t u = 0u;
-                        if (!oob_check || i < i_sup) {
-                            ggml_cuda_memcpy_1<sizeof(uint32_t)>(&u, cur_row + j);
-                        }
-                        half2 h0, h1;
-                        no_fp8_e4m3x4_to_half2x2_raw(u, h0, h1);
-                        __align__(16) float2 tmp_f2[2];
-                        tmp_f2[0] = __half22float2(h0);
-                        tmp_f2[1] = __half22float2(h1);
-                        ggml_cuda_memcpy_1<sizeof(tmp_f2)>(tile_KV + i*(J + J_padding) + j, tmp_f2);
-                    } else {
-                        uint16_t u = 0u;
-                        if (!oob_check || i < i_sup) {
-                            ggml_cuda_memcpy_1<sizeof(uint16_t)>(&u, cur_row + j);
-                        }
-                        const float2 tmp_f2 = __half22float2(no_fp8_e4m3x2_to_half2_raw(u));
-                        ggml_cuda_memcpy_1<sizeof(tmp_f2)>(tile_KV + i*(J + J_padding) + j, &tmp_f2);
-                    }
-                }
-            }
-        }
-    };
-    static_assert(J % 8 == 0, "bad J");
-    static_assert(J % cpy_ne == 0, "bad J");
-    ggml_cuda_unroll<5>{}(load);
-#else
     GGML_UNUSED_VARS(KV_f8, tile_KV, stride_KV_bytes, i_sup, rows);
-#endif
+    NO_DEVICE_CODE;
 }
 
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
@@ -1966,18 +1904,7 @@ static __global__ void flash_attn_tile_hfma2(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias) {
-#if defined(FLASH_ATTN_AVAILABLE) && (((NV130 || NV168) && defined(FAST_FP16_AVAILABLE)) || NV134)
-#if NV134
-    if constexpr (!kv_f8 || ncols2 == 6) {
-        GGML_UNUSED_VARS(Q_ptr_f2, K_ptr, V_ptr, mask_ptr_h, sinks_ptr_f, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
-            max_bias, m0, m1, n_head_log2, logit_softcap,
-            ne00, ne01, ne02, ne03, s01, s02, s03,
-            ne10, ne11, ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
-            ne31, ne32, ne33, s31, s32, s33, bias);
-        NO_DEVICE_CODE;
-        return;
-    } else
-#endif
+#if defined(FLASH_ATTN_AVAILABLE) && NV130 && defined(FAST_FP16_AVAILABLE)
     {
     const char * Q_ptr     = (const char *) Q_ptr_f2;
     const char * mask_ptr  = (const char *) mask_ptr_h;
@@ -2360,7 +2287,7 @@ static __global__ void flash_attn_tile_hfma2(
               ne31, ne32, ne33,
               s31,  s32,  s33, bias);
     NO_DEVICE_CODE;
-#endif // defined(FLASH_ATTN_AVAILABLE) && (((NV130 || NV168) && defined(FAST_FP16_AVAILABLE)) || NV134)
+#endif // defined(FLASH_ATTN_AVAILABLE) && NV130 && defined(FAST_FP16_AVAILABLE)
 }
 
 template <int DKQ, int DV, int ncols2, bool use_logit_softcap>
@@ -2516,12 +2443,12 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
     if constexpr (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
     const bool use_custom_tile = nv_opt_fa() && !turing_mma_available(cc, has_tc) &&
         !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[5] == nullptr &&
-        (nv_has_fast_fp16(cc) || (nv_is_134(cc) && ggml_cuda_fattn_tile_use_native_f8(cc, has_tc, dst)));
+        nv_is_130(cc);
     if (use_custom_tile) {
-        const int gqa_limit_hfma2 = (gqa_ratio <= 4 && DV <= 256) ? 16 : ((nv_has_fast_fp16(cc) && gqa_ratio == 6 && DV <= 256) ? 8 : INT_MAX);
+        const int gqa_limit_hfma2 = (gqa_ratio <= 4 && DV <= 256) ? 16 : ((nv_is_130(cc) && gqa_ratio == 6 && DV <= 256) ? 8 : INT_MAX);
         const bool use_gqa_opt_hfma2 = mask && mask->ne[2] == 1 && max_bias == 0.0f && (Q->ne[1] <= gqa_limit_hfma2 || sparse_eligible) && (i32_sel || K->ne[1] % FATTN_KQ_STRIDE == 0);
         if constexpr (DKQ == 64 || DKQ == 128 || DKQ == 256) {
-            if (nv_has_fast_fp16(cc) && use_gqa_opt_hfma2 && gqa_ratio % 6 == 0) {
+            if (nv_is_130(cc) && use_gqa_opt_hfma2 && gqa_ratio % 6 == 0) {
                 launch_fattn_tile_switch_ncols1_hfma2<DKQ, DV, 6, use_logit_softcap>(ctx, dst);
                 return;
             }

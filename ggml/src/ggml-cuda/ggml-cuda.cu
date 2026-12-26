@@ -1370,7 +1370,7 @@ const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t str
     }
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
     const int cc = ggml_cuda_info().devices[ctx->device].cc;
-    if (!nv_is_130(cc) && !nv_is_134(cc) && !nv_is_168(cc)) {
+    if (!nv_is_130(cc)) {
         return t->data;
     }
     // Verify view offset aligns to 4-block supergroup boundary (or reject views for tensor-planar FQ4_256).
@@ -1537,7 +1537,7 @@ static void ggml_cuda_convert_bf16_weight_inplace_if_needed(
         return;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!nv_opt_bf16() || !nv_has_fast_fp16(cc)) {
+    if (!nv_opt_bf16() || !nv_is_130(cc)) {
         return;
     }
     static const bool skip_output = []() {

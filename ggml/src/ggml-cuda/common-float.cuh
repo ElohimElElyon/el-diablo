@@ -3,7 +3,7 @@
 #include "common.cuh"
 
 static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
-#if NV130 || NV134 || NV168
+#if NV130
     return no_fp4_e8m0_to_float(x);
 #elif CUDART_VERSION >= 12080
     const nv_bfloat16 e = __nv_cvt_e8m0_to_bf16raw(x);
@@ -23,7 +23,7 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 }
 
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
-#if NV130 || NV134 || NV168
+#if NV130
     return no_fp8_ue4m3_to_float(x);
 #elif defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
     // ROCm does not support fp8 in software on devices with fp8 hardware,
@@ -68,7 +68,7 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 }
 
 static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
-#if NV130 || NV134 || NV168
+#if NV130
     return no_fp8_e4m3_to_float(x);
 #elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     __nv_fp8_e4m3 xf;
@@ -107,7 +107,7 @@ static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8
 }
 
 static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float x) {
-#if NV130 || NV134 || NV168
+#if NV130
     return no_fp8_fp32_to_e4m3(x);
 #elif defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);

@@ -209,7 +209,7 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const int64_t nrows = ggml_nrows(dst);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (nv_opt_fa() && (nv_is_130(cc) || nv_is_134(cc) || nv_is_168(cc)) && nrows > 0 && nrows < 32 && n_kv >= 16384) {
+    if (nv_opt_fa() && nv_is_130(cc) && nrows > 0 && nrows < 32 && n_kv >= 16384) {
         constexpr int nv = sizeof(int4)/sizeof(T);
         const int64_t fill_items = vec ? (n_kv / nv) : n_kv;
         const int64_t fill_per_block = vec

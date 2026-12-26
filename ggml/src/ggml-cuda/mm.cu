@@ -303,17 +303,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(
     GGML_ASSERT(ne12 % ne02 == 0);
     GGML_ASSERT(ne13 % ne03 == 0);
 
-    // TU116 (NV168) is sm_75 without Tensor Cores; cuBLAS defaults to slow
-    // software-emulated TC kernels (~0.56 TF) unless pedantic + DEFAULT algo are set (~8.5 TF).
     cublasGemmAlgo_t cu_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-    if (nv_is_168(cc) && !ggml_cuda_info().devices[ctx.device].has_tensor_cores) {
-        cu_algo = CUBLAS_GEMM_DEFAULT;
-        if (cu_compute_type == CUBLAS_COMPUTE_16F) {
-            cu_compute_type = CUBLAS_COMPUTE_16F_PEDANTIC;
-        } else if (cu_compute_type == CUBLAS_COMPUTE_32F) {
-            cu_compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
-        }
-    }
 
     // broadcast factors
     const int64_t r2 = ne12/ne02;
@@ -561,11 +551,11 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
         compute_type = GGML_TYPE_F32;
     } else if (compute_type == GGML_TYPE_BF16 && !fast_bf16_hardware_available(cc)) {
-        if (nv_opt_bf16() && nv_has_fast_fp16(cc) &&
+        if (nv_opt_bf16() && nv_is_130(cc) &&
                 src1->type != GGML_TYPE_BF16 &&
                 (src0->type != GGML_TYPE_BF16 || ggml_is_contiguously_allocated(src0))) {
             compute_type = GGML_TYPE_F16;
-        } else if (nv_opt_bf16() && (nv_is_134(cc) || nv_has_fast_fp16(cc))) {
+        } else if (nv_opt_bf16() && nv_is_130(cc)) {
             compute_type = GGML_TYPE_F32;
         } else {
             if (GGML_CUDA_CC_IS_AMD(cc) && src1->ne[1] > 32) {

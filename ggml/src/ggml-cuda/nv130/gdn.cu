@@ -9,7 +9,7 @@
 // Drops q_reg[] (streams __ldg(q2) in pass 2) and optionally fuses inline alpha/beta gates.
 // ---------------------------------------------------------------------------
 template <bool FUSE_GATES, int NUM_WARPS>
-#if NV130 || NV134
+#if NV130
 __launch_bounds__(32 * NUM_WARPS, NUM_WARPS == 2 ? 20 : 10)
 #else
 __launch_bounds__(32 * NUM_WARPS, 4)
@@ -34,7 +34,7 @@ static __global__ void gated_delta_net_n1_f2_sm60(
         const uint3   rq3_magic,
         float         scale,
         ggml_cuda_gdn_gate_fusion gf) {
-#if NV130 || NV134
+#if NV130
     constexpr int S_v            = 128;
     constexpr int cols_per_warp  = 2;
     constexpr int lanes_per_col  = 16;
@@ -155,7 +155,7 @@ static bool gdn_small_n_f2_ptrs_ok(
 // Keeps state s_shard[4] in registers across replay + all n_tokens (1 load/store).
 // ---------------------------------------------------------------------------
 template <bool FUSE_GATES, bool REPLAY, int NUM_WARPS, bool PROLOGUE = false>
-#if NV130 || NV134
+#if NV130
 __launch_bounds__(32 * NUM_WARPS, NUM_WARPS == 2 ? 16 : 8)
 #else
 __launch_bounds__(32 * NUM_WARPS, 4)
@@ -185,7 +185,7 @@ static __global__ void gated_delta_net_small_n_f2_sm60(
         float         scale,
         const gdn_replay_args rep,
         ggml_cuda_gdn_gate_fusion gf) {
-#if NV130 || NV134
+#if NV130
     constexpr int S_v            = 128;
     constexpr int cols_per_warp  = 2;
     constexpr int lanes_per_col  = 16;
@@ -901,7 +901,7 @@ static __global__ void gdn_conv_n1_f2_sm60(
 #endif
 }
 
-// NV130 (sm_60) & NV134 (sm_61) pure-FP32 chunked WY prefill kernel for S_v=128, !KDA, !keep_rs.
+// NV130 (sm_60) pure-FP32 chunked WY prefill kernel for S_v=128, !KDA, !keep_rs.
 // Processes C=16 tokens per chunk over V value columns per block using 4-pass D_tile=32 staging
 // and register-resident base_out.
 // THREE_SLICE=false: V=64 (2 blocks/head -> 32 blocks for H=16, 48 blocks for H=24).
@@ -930,7 +930,7 @@ gdn_chunked_f32_sm60(const float * __restrict__ q,
                      const uint3                neqk1_magic,
                      const uint3                rq3_magic,
                      float                      scale) {
-#if NV130 || NV134
+#if NV130
     constexpr int D   = 128;
     constexpr int C   = 16;
     constexpr int V   = THREE_SLICE ? 48 : 64; // max V columns per CTA
@@ -1785,7 +1785,7 @@ bool nv_gdn_chunked_sm60_supported(int device, const ggml_tensor * dst, const gg
         return false;
     }
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!nv_is_130(cc) && !nv_is_134(cc)) {
+    if (!nv_is_130(cc)) {
         return false;
     }
     const ggml_tensor * src_v = dst->src[2];
@@ -1812,7 +1812,7 @@ bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_is_130(cc) && !nv_is_134(cc)) {
+    if (!nv_is_130(cc)) {
         return false;
     }
     if (gdn == nullptr || gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32) {
@@ -1959,7 +1959,7 @@ bool nv130_gdn_try_small_n(
         const gdn_replay_args & rep,
         const ggml_cuda_gdn_gate_fusion * gates, cudaStream_t stream) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!nv_opt_gdn() || !(nv_is_130(cc) || nv_is_134(cc)) || S_v != 128 || kda || keep_rs) {
+    if (!nv_opt_gdn() || !nv_is_130(cc) || S_v != 128 || kda || keep_rs) {
         return false;
     }
     if (n_tokens == 1 && !has_pend && gdn_n1_f2_ptrs_ok(q_d, k_d, s_d, state_d, sq1, sq3)) {

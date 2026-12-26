@@ -1128,7 +1128,7 @@ bool ggml_cuda_try_fattn_staged_pinned_sm60(
     }
     const int id = ggml_cuda_get_device();
     const auto & dev_info = ggml_cuda_info().devices[id];
-    if (dev_info.integrated || !(nv_is_130(dev_info.cc) || nv_is_134(dev_info.cc) || nv_is_168(dev_info.cc))) {
+    if (dev_info.integrated || !nv_is_130(dev_info.cc)) {
         return false;
     }
 
