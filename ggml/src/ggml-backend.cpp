@@ -1334,6 +1334,13 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
         return -1;
     }
 
+    const struct ggml_tensor * root_t = tensor;
+    while (root_t && root_t->view_src) {
+        root_t = root_t->view_src;
+    }
+    const bool is_pinned_kv = root_t != nullptr &&
+        (strncmp(root_t->name, "cache_k_l", 9) == 0 || strncmp(root_t->name, "cache_v_l", 9) == 0);
+
     // find highest prio backend that supports the buffer type and the op
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_t b = sched->backends[i];
@@ -1343,7 +1350,11 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
             ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             ggml_backend_buft_is_host(buffer->buft) &&
             ggml_backend_dev_host_buffer_type(ggml_backend_get_device(b)) == buffer->buft;
-        if ((buft_ok || uva_get_rows_ok) && ggml_backend_supports_op(b, op)) {
+        const bool uva_kv_ok =
+            is_pinned_kv &&
+            ggml_backend_buft_is_host(buffer->buft) &&
+            ggml_backend_dev_host_buffer_type(ggml_backend_get_device(b)) == buffer->buft;
+        if ((buft_ok || uva_get_rows_ok || uva_kv_ok) && ggml_backend_supports_op(b, op)) {
             return i;
         }
     }

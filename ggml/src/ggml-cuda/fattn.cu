@@ -1201,8 +1201,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
-void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_set_device(ctx.device);
+static void ggml_cuda_flash_attn_ext_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_cuda_fattn_gemm_can_use(ggml_cuda_get_device(), dst)) {
         ggml_cuda_flash_attn_ext_gemm(ctx, dst);
         return;
@@ -1223,6 +1222,14 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
+}
+
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_try_fattn_staged_pinned_sm60(ctx, dst, ggml_cuda_flash_attn_ext_dispatch)) {
+        return;
+    }
+    ggml_cuda_flash_attn_ext_dispatch(ctx, dst);
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

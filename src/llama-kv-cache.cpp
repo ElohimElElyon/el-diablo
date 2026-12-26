@@ -58,6 +58,8 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     }
 }
 
+extern "C" size_t ggml_backend_meta_dev_n_devs_pub(ggml_backend_dev_t dev);
+
 //
 // llama_kv_cache
 //
@@ -162,6 +164,64 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // Optional zero-copy pinned host RAM KV cache (CUDA_Host UVA) for sparse-attention models.
+    // NV_OPT_KV_PINNED: "0" = off (VRAM), "1" = force pinned RAM, unset/"auto" = auto for QWEN4EXP
+    // when VRAM headroom after KV would drop below ~2.8 GiB/GPU (keeps <=147k Qwen4 in HBM2,
+    // automatically moves >=160k-1M Qwen4 and 3.8 Flash-Next KV into DDR5 pinned RAM).
+    bool use_pinned_kv = false;
+    const char * pinned_kv_mode = "off";
+    if (offload && !no_alloc && (name_tag == nullptr || name_tag[0] == '\0')) {
+        const char * env_g = std::getenv("NV_OPT");
+        const char * env_u = std::getenv("NV_OPT_UVA_GET_ROWS");
+        const bool uva_on = (env_g == nullptr || std::strcmp(env_g, "0") != 0) &&
+                            (env_u == nullptr || std::strcmp(env_u, "0") != 0);
+        if (uva_on) {
+            const char * env_p = std::getenv("NV_OPT_KV_PINNED");
+            const bool force_on  = env_p != nullptr && std::strcmp(env_p, "1") == 0;
+            const bool force_off = env_p != nullptr && std::strcmp(env_p, "0") == 0;
+            const bool auto_on   = !force_off && (env_p == nullptr || env_p[0] == '\0' || std::strcmp(env_p, "auto") == 0);
+
+            if (force_on || (auto_on && model.arch == LLM_ARCH_QWEN4EXP)) {
+                size_t est_kv_bytes = 0;
+                ggml_backend_dev_t first_dev = nullptr;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                        continue;
+                    }
+                    if (!first_dev) {
+                        first_dev = model.dev_layer(il);
+                    }
+                    const uint32_t ek = hparams.n_embd_k_gqa(il);
+                    const uint32_t ev = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+                    est_kv_bytes += ggml_row_size(type_k, ek) * (size_t) kv_size * n_stream;
+                    if (!is_mla) {
+                        est_kv_bytes += ggml_row_size(type_v, ev) * (size_t) kv_size * n_stream;
+                    }
+                }
+                if (first_dev != nullptr && ggml_backend_meta_host_buffer_type(first_dev) != nullptr) {
+                    if (force_on) {
+                        use_pinned_kv = true;
+                        pinned_kv_mode = "forced";
+                    } else {
+                        size_t free_mem = 0, total_mem = 0;
+                        ggml_backend_dev_memory(first_dev, &free_mem, &total_mem);
+                        const size_t n_devs = (ggml_backend_dev_type(first_dev) == GGML_BACKEND_DEVICE_TYPE_META)
+                                ? std::max<size_t>(1, ggml_backend_meta_dev_n_devs_pub(first_dev))
+                                : 1;
+                        const size_t headroom = n_devs * (size_t(2800) << 20); // 2.8 GiB/GPU for compute + draft + kpool
+                        if (free_mem < est_kv_bytes + headroom) {
+                            use_pinned_kv = true;
+                            pinned_kv_mode = "auto";
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (use_pinned_kv) {
+        LLAMA_LOG_INFO("%s: pinned host RAM KV cache enabled (%s, CUDA_Host UVA)\n", __func__, pinned_kv_mode);
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -215,7 +275,8 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
+            ggml_backend_buffer_type_t hbuft = use_pinned_kv ? ggml_backend_meta_host_buffer_type(dev) : nullptr;
+            buft = hbuft ? hbuft : ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
         }

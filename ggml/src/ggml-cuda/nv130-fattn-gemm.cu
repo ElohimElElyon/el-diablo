@@ -952,3 +952,377 @@ bool ggml_cuda_try_fattn_vec_f16_gqa_sm60(ggml_backend_cuda_context & ctx, ggml_
     return true;
 #endif
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+// Once-per-layer VRAM staging for pinned host RAM (CUDA_Host UVA) F16 KV caches.
+// Reads each selected K/V row over PCIe exactly once with coalesced 128-bit loads (16 lanes/row),
+// so multi-CTA GQA decode and multi-tile prefill execute 100% out of HBM2.
+
+template <int D>
+static __device__ __forceinline__ void nv130_copy_kv_row_16l(
+        const char * __restrict__ K_src, const char * __restrict__ V_src,
+        half * __restrict__ K_dst, half * __restrict__ V_dst,
+        int src_row, int dst_row, int kh, int n_stage_pad,
+        int64_t nb11, int64_t nb12, int64_t nb21, int64_t nb22, int lane16) {
+    static_assert(D == 128 || D == 256, "unsupported head dim");
+    constexpr int VEC_PER_LANE = (D * 2) / (16 * 16); // 1 for D=128, 2 for D=256
+    const uint4 * ks = reinterpret_cast<const uint4 *>(K_src + int64_t(src_row) * nb11 + int64_t(kh) * nb12) + lane16 * VEC_PER_LANE;
+    const uint4 * vs = reinterpret_cast<const uint4 *>(V_src + int64_t(src_row) * nb21 + int64_t(kh) * nb22) + lane16 * VEC_PER_LANE;
+    uint4 * kd = reinterpret_cast<uint4 *>(K_dst + (int64_t(kh) * n_stage_pad + dst_row) * D) + lane16 * VEC_PER_LANE;
+    uint4 * vd = reinterpret_cast<uint4 *>(V_dst + (int64_t(kh) * n_stage_pad + dst_row) * D) + lane16 * VEC_PER_LANE;
+#pragma unroll
+    for (int i = 0; i < VEC_PER_LANE; ++i) {
+        kd[i] = __ldg(ks + i);
+        vd[i] = __ldg(vs + i);
+    }
+}
+
+template <int D>
+__launch_bounds__(128, 4)
+static __global__ void k_stage_kv_i32_n1(
+        const char * __restrict__ K_src, const char * __restrict__ V_src,
+        half * __restrict__ K_dst, half * __restrict__ V_dst,
+        const int32_t * __restrict__ sel_in, int32_t * __restrict__ sel_out,
+        int n_sel, int n_kv, int n_stage_pad,
+        int64_t nb11, int64_t nb12, int64_t nb21, int64_t nb22) {
+    const int row    = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 4);
+    const int lane16 = int(threadIdx.x) & 15;
+    const int kh     = int(blockIdx.y);
+    const int cnt    = min(sel_in[n_sel], n_sel);
+    if (kh == 0 && lane16 == 0) {
+        if (row == 0) {
+            sel_out[n_sel] = cnt;
+        }
+        if (row < n_sel) {
+            sel_out[row] = row;
+        }
+    }
+    if (row >= cnt) {
+        return;
+    }
+    const int src_row = sel_in[row];
+    if ((unsigned) src_row < (unsigned) n_kv) {
+        nv130_copy_kv_row_16l<D>(K_src, V_src, K_dst, V_dst, src_row, row, kh, n_stage_pad, nb11, nb12, nb21, nb22, lane16);
+    }
+}
+
+__launch_bounds__(256, 4)
+static __global__ void k_dedup_collect_i32(
+        const int32_t * __restrict__ sel_in,
+        int32_t * __restrict__ remap,
+        int32_t * __restrict__ active,
+        int32_t * __restrict__ d_cnt,
+        int n_q, int n_sel, int n_kv) {
+    const int64_t total = int64_t(n_q) * n_sel;
+    const int32_t * counts_in = sel_in + total;
+    for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += int64_t(gridDim.x) * blockDim.x) {
+        const int t = int(idx / n_sel);
+        const int j = int(idx - int64_t(t) * n_sel);
+        if (j < min(counts_in[t], n_sel)) {
+            const int s = sel_in[idx];
+            if ((unsigned) s < (unsigned) n_kv && remap[s] < 0) {
+                if (atomicCAS(&remap[s], -1, 0) == -1) {
+                    const int slot = atomicAdd(d_cnt, 1);
+                    active[slot] = s;
+                }
+            }
+        }
+    }
+}
+
+__launch_bounds__(256, 4)
+static __global__ void k_dedup_write_map(
+        const int32_t * __restrict__ active,
+        const int32_t * __restrict__ d_cnt,
+        int32_t * __restrict__ remap) {
+    const int cnt = *d_cnt;
+    for (int r = int(blockIdx.x) * blockDim.x + threadIdx.x;
+         r < cnt;
+         r += int(gridDim.x) * blockDim.x) {
+        remap[active[r]] = r;
+    }
+}
+
+__launch_bounds__(256, 4)
+static __global__ void k_remap_sel_i32(
+        const int32_t * __restrict__ sel_in,
+        const int32_t * __restrict__ remap,
+        int32_t * __restrict__ sel_out,
+        int n_q, int n_sel, int n_kv) {
+    const int64_t total = int64_t(n_q) * n_sel;
+    const int32_t * counts_in = sel_in + total;
+    int32_t * counts_out = sel_out + total;
+    for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += int64_t(gridDim.x) * blockDim.x) {
+        if (idx < n_q) {
+            counts_out[idx] = min(counts_in[idx], n_sel);
+        }
+        const int t = int(idx / n_sel);
+        const int j = int(idx - int64_t(t) * n_sel);
+        int out_v = 0;
+        if (j < min(counts_in[t], n_sel)) {
+            const int s = sel_in[idx];
+            if ((unsigned) s < (unsigned) n_kv) {
+                out_v = remap[s];
+            }
+        }
+        sel_out[idx] = out_v;
+    }
+}
+
+template <int D>
+__launch_bounds__(128, 4)
+static __global__ void k_stage_kv_active(
+        const char * __restrict__ K_src, const char * __restrict__ V_src,
+        half * __restrict__ K_dst, half * __restrict__ V_dst,
+        const int32_t * __restrict__ active, const int32_t * __restrict__ d_cnt,
+        int n_stage_pad,
+        int64_t nb11, int64_t nb12, int64_t nb21, int64_t nb22) {
+    const int row = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 4);
+    const int cnt = *d_cnt;
+    if (row >= cnt) {
+        return;
+    }
+    const int lane16  = int(threadIdx.x) & 15;
+    const int kh      = int(blockIdx.y);
+    const int src_row = active[row];
+    nv130_copy_kv_row_16l<D>(K_src, V_src, K_dst, V_dst, src_row, row, kh, n_stage_pad, nb11, nb12, nb21, nb22, lane16);
+}
+
+template <int D>
+__launch_bounds__(128, 4)
+static __global__ void k_stage_kv_dense(
+        const char * __restrict__ K_src, const char * __restrict__ V_src,
+        half * __restrict__ K_dst, half * __restrict__ V_dst,
+        int n_kv, int n_stage_pad,
+        int64_t nb11, int64_t nb12, int64_t nb21, int64_t nb22) {
+    const int row = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 4);
+    if (row >= n_kv) {
+        return;
+    }
+    const int lane16 = int(threadIdx.x) & 15;
+    const int kh     = int(blockIdx.y);
+    nv130_copy_kv_row_16l<D>(K_src, V_src, K_dst, V_dst, row, row, kh, n_stage_pad, nb11, nb12, nb21, nb22, lane16);
+}
+
+static inline bool nv130_tensor_is_host_kv(const ggml_tensor * t) {
+    while (t && t->view_src) {
+        t = t->view_src;
+    }
+    return t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+bool ggml_cuda_try_fattn_staged_pinned_sm60(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        void (*dispatch)(ggml_backend_cuda_context &, ggml_tensor *)) {
+#if !defined(FLASH_ATTN_AVAILABLE) || defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, dst, dispatch);
+    return false;
+#else
+    static const bool opt_en = nv_opt_fa() && nv_env_enabled("NV_OPT_KV_PINNED_STAGE");
+    if (!opt_en) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const auto & dev_info = ggml_cuda_info().devices[id];
+    if (dev_info.integrated || !(nv_is_130(dev_info.cc) || nv_is_134(dev_info.cc) || nv_is_168(dev_info.cc))) {
+        return false;
+    }
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if (!nv130_tensor_is_host_kv(K) && !nv130_tensor_is_host_kv(V)) {
+        return false;
+    }
+    if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (K->ne[0] != V->ne[0] || (K->ne[0] != 128 && K->ne[0] != 256)) {
+        return false;
+    }
+    if (Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || K->ne[1] != V->ne[1] || K->ne[2] != V->ne[2]) {
+        return false;
+    }
+    if (dst->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        return false;
+    }
+    const uintptr_t k_align = reinterpret_cast<uintptr_t>(K->data) | K->nb[1] | K->nb[2];
+    const uintptr_t v_align = reinterpret_cast<uintptr_t>(V->data) | V->nb[1] | V->nb[2];
+    if ((k_align & 15u) != 0 || (v_align & 15u) != 0) {
+        return false;
+    }
+
+    const bool is_cmask = ggml_flash_attn_ext_has_cmask(dst);
+    const bool i32_sel  = mask != nullptr && mask->type == GGML_TYPE_I32 && !is_cmask;
+    if (!i32_sel && ggml_cuda_fattn_gemm_can_use(id, dst)) {
+        // Dense HGEMM prefill already stages K/V once per chunk in VRAM.
+        return false;
+    }
+
+    const int D      = int(K->ne[0]);
+    const int n_kv   = int(K->ne[1]);
+    const int n_kv_h = int(K->ne[2]);
+    const int n_q    = int(Q->ne[1]);
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+
+    // Strict LIFO declaration order required by ggml_cuda_pool_vmm:
+    // alloc order: sel_vram -> remap -> d_cnt -> active -> K_vram -> V_vram
+    // free  order: V_vram -> K_vram -> active -> d_cnt -> remap -> sel_vram
+    ggml_cuda_pool_alloc<int32_t> sel_vram(pool);
+    ggml_cuda_pool_alloc<int32_t> remap(pool);
+    ggml_cuda_pool_alloc<int32_t> d_cnt(pool);
+    ggml_cuda_pool_alloc<int32_t> active(pool);
+    ggml_cuda_pool_alloc<half>    K_vram(pool);
+    ggml_cuda_pool_alloc<half>    V_vram(pool);
+
+    int n_stage_pad = 0;
+
+    if (i32_sel) {
+        if (mask->ne[0] <= 1 || mask->ne[1] != n_q || mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_is_contiguous(mask)) {
+            return false;
+        }
+        const int n_sel = int(mask->ne[0] - 1);
+        const int32_t * sel_in = reinterpret_cast<const int32_t *>(mask->data);
+
+        if (n_q == 1) {
+            n_stage_pad = ((n_sel + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
+            sel_vram.alloc(size_t(n_sel + 1));
+            K_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+            V_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+
+            const dim3 grid((n_sel + 7) / 8, n_kv_h, 1);
+            const dim3 block(128, 1, 1);
+            if (D == 256) {
+                k_stage_kv_i32_n1<256><<<grid, block, 0, stream>>>(
+                    (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                    sel_in, sel_vram.ptr, n_sel, n_kv, n_stage_pad,
+                    K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+            } else {
+                k_stage_kv_i32_n1<128><<<grid, block, 0, stream>>>(
+                    (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                    sel_in, sel_vram.ptr, n_sel, n_kv, n_stage_pad,
+                    K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            const int64_t total      = int64_t(n_q) * n_sel;
+            const int64_t max_unique = std::min<int64_t>(n_kv, total);
+
+            sel_vram.alloc(size_t(n_sel + 1) * n_q);
+            remap.alloc(size_t(n_kv));
+            d_cnt.alloc(1);
+            active.alloc(size_t(max_unique));
+
+            CUDA_CHECK(cudaMemsetAsync(remap.ptr, 0xFF, size_t(n_kv) * sizeof(int32_t), stream));
+            CUDA_CHECK(cudaMemsetAsync(d_cnt.ptr, 0, sizeof(int32_t), stream));
+
+            const int grid_tot = int(std::min<int64_t>((total + 255) / 256, 2048));
+            const int grid_map = int(std::min<int64_t>((max_unique + 255) / 256, 256));
+            k_dedup_collect_i32<<<grid_tot, 256, 0, stream>>>(sel_in, remap.ptr, active.ptr, d_cnt.ptr, n_q, n_sel, n_kv);
+            k_dedup_write_map<<<grid_map, 256, 0, stream>>>(active.ptr, d_cnt.ptr, remap.ptr);
+            k_remap_sel_i32<<<grid_tot, 256, 0, stream>>>(sel_in, remap.ptr, sel_vram.ptr, n_q, n_sel, n_kv);
+
+            int n_stage_rows = 0;
+            const int64_t nosync_cap = (int64_t(96) << 20) / (2 * int64_t(D) * sizeof(half) * n_kv_h);
+            if (max_unique <= nosync_cap) {
+                // Zero D2H sync: avoids stalling host launch pipeline across dual GPUs.
+                // Covers all MTP/DFlash2 verify at any ctx (<=16k rows) and prefill up to 96 MiB scratch (~98k rows).
+                n_stage_rows = int(max_unique);
+            } else {
+                int32_t h_cnt = 0;
+                CUDA_CHECK(cudaMemcpyAsync(&h_cnt, d_cnt.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const int64_t max_stage_rows = (int64_t(256) << 20) / (2 * int64_t(D) * sizeof(half) * n_kv_h);
+                if (h_cnt <= 0 || h_cnt > max_stage_rows) {
+                    return false;
+                }
+                n_stage_rows = h_cnt;
+            }
+
+            n_stage_pad = ((n_stage_rows + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE) * FATTN_KQ_STRIDE;
+            K_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+            V_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+
+            const dim3 grid((n_stage_rows + 7) / 8, n_kv_h, 1);
+            const dim3 block(128, 1, 1);
+            if (D == 256) {
+                k_stage_kv_active<256><<<grid, block, 0, stream>>>(
+                    (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                    active.ptr, d_cnt.ptr, n_stage_pad,
+                    K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+            } else {
+                k_stage_kv_active<128><<<grid, block, 0, stream>>>(
+                    (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                    active.ptr, d_cnt.ptr, n_stage_pad,
+                    K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+    } else {
+        if (n_kv <= 0 || n_kv > 16384) {
+            return false;
+        }
+        n_stage_pad = n_kv;
+        K_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+        V_vram.alloc(size_t(n_stage_pad) * n_kv_h * D);
+
+        const dim3 grid((n_kv + 7) / 8, n_kv_h, 1);
+        const dim3 block(128, 1, 1);
+        if (D == 256) {
+            k_stage_kv_dense<256><<<grid, block, 0, stream>>>(
+                (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                n_kv, n_stage_pad, K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+        } else {
+            k_stage_kv_dense<128><<<grid, block, 0, stream>>>(
+                (const char *) K->data, (const char *) V->data, K_vram.ptr, V_vram.ptr,
+                n_kv, n_stage_pad, K->nb[1], K->nb[2], V->nb[1], V->nb[2]);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    ggml_tensor dst_s = *dst;
+    ggml_tensor K_s   = *K;
+    ggml_tensor V_s   = *V;
+    ggml_tensor mask_s;
+
+    K_s.data     = K_vram.ptr;
+    K_s.ne[1]    = n_stage_pad;
+    K_s.nb[0]    = sizeof(half);
+    K_s.nb[1]    = size_t(D) * sizeof(half);
+    K_s.nb[2]    = size_t(n_stage_pad) * K_s.nb[1];
+    K_s.nb[3]    = size_t(n_kv_h) * K_s.nb[2];
+    K_s.view_src = nullptr;
+    K_s.buffer   = nullptr;
+
+    V_s.data     = V_vram.ptr;
+    V_s.ne[1]    = n_stage_pad;
+    V_s.nb[0]    = sizeof(half);
+    V_s.nb[1]    = size_t(D) * sizeof(half);
+    V_s.nb[2]    = size_t(n_stage_pad) * V_s.nb[1];
+    V_s.nb[3]    = size_t(n_kv_h) * V_s.nb[2];
+    V_s.view_src = nullptr;
+    V_s.buffer   = nullptr;
+
+    dst_s.src[1] = &K_s;
+    dst_s.src[2] = &V_s;
+    if (i32_sel) {
+        mask_s          = *mask;
+        mask_s.data     = sel_vram.ptr;
+        mask_s.view_src = nullptr;
+        mask_s.buffer   = nullptr;
+        dst_s.src[3]    = &mask_s;
+    }
+
+    dispatch(ctx, &dst_s);
+    return true;
+#endif
+}
