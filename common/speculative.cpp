@@ -3663,8 +3663,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
     }();
     if (has_block_draft) {
         // Keep tiny block drafts on main_gpu when target uses -sm tensor or TP device groups unless -devd overrides.
-        if (has_draft && params_spec.devices.empty() && (result.split_mode == LLAMA_SPLIT_MODE_TENSOR || !result.device_group_sizes.empty())) {
-            result.split_mode = LLAMA_SPLIT_MODE_NONE;
+        if (has_draft && (result.split_mode == LLAMA_SPLIT_MODE_TENSOR || !result.device_group_sizes.empty())) {
+            // Block drafts (DFlash/DFlash2) do not implement tensor-split axes; use layer-split when -devd specifies multiple GPUs.
+            result.split_mode = params_spec.devices.empty() ? LLAMA_SPLIT_MODE_NONE : LLAMA_SPLIT_MODE_LAYER;
             result.device_group_sizes.clear();
         }
         // Cap default draft ubatch for block drafts (DFlash/DFlash2/DSpark) so inheriting a large
