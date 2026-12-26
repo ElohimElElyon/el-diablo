@@ -389,6 +389,10 @@ private:
         std::vector<int32_t> meta_cand_shard_offsets;
         mutable bool         meta_cand_need_fix = false;
         uint32_t             meta_cand_n_rows   = 0;
+
+        // draft vocab shortlist remap (shortlist index -> full vocab token ID, applied on synchronize)
+        mutable bool         cand_vocab_map_active = false;
+        uint32_t             cand_vocab_map_n_rows = 0;
     };
 
     sampling_info sampling;
@@ -526,6 +530,14 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+
+    // optional compact vocab shortlist for MTP draft lm_head (NV_OPT_DRAFT_VOCAB, default 65536)
+    bool                     draft_sl_tried  = false;
+    ggml_context_ptr         draft_sl_ctx;
+    ggml_backend_buffer_ptr  draft_sl_buf;
+    ggml_tensor *            draft_sl_weight = nullptr;
+    std::vector<llama_token> draft_sl_vocab_map;
+    void ensure_draft_vocab_shortlist();
 
     // perf
     mutable int64_t t_start_us  = 0;

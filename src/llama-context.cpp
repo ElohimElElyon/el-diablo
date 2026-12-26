@@ -1131,6 +1131,29 @@ void llama_context::synchronize() {
         }
     }
 
+    if (sampling.cand_vocab_map_active) {
+        sampling.cand_vocab_map_active = false;
+        const uint32_t stride = model.vocab.n_tokens();
+        for (uint32_t row = 0; row < sampling.cand_vocab_map_n_rows; ++row) {
+            const uint32_t cnt = row < sampling.candidates_count.size() ? sampling.candidates_count[row] : 0;
+            if (cnt > 0 && sampling.candidates.data != nullptr) {
+                llama_token * row_cands = sampling.candidates.data + (size_t) row * stride;
+                for (uint32_t m = 0; m < cnt; ++m) {
+                    const int32_t idx = row_cands[m];
+                    if (idx >= 0 && (size_t) idx < draft_sl_vocab_map.size()) {
+                        row_cands[m] = draft_sl_vocab_map[idx];
+                    }
+                }
+            }
+            if (sampling.sampled.data != nullptr && row < sampling.sampled.size) {
+                const int32_t idx = sampling.sampled.data[row];
+                if (idx >= 0 && (size_t) idx < draft_sl_vocab_map.size()) {
+                    sampling.sampled.data[row] = draft_sl_vocab_map[idx];
+                }
+            }
+        }
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -2127,6 +2150,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     } swap_guard(sched, slot_sched_ref, swap_sched);
 
+    if (gtype == LLM_GRAPH_TYPE_DECODER_MTP && !sampling.samplers.empty() && sampling.samplers.size() >= (size_t) cparams.n_seq_max) {
+        ensure_draft_vocab_shortlist();
+    }
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -2921,6 +2948,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     sampling.meta_cand_n_rows   = (uint32_t) (n_outputs_prev + n_outputs);
                 }
             }
+            sampling.cand_vocab_map_active = (t_logits != nullptr && !draft_sl_vocab_map.empty() &&
+                                              t_logits->ne[0] == (int64_t) draft_sl_vocab_map.size());
+            sampling.cand_vocab_map_n_rows = (uint32_t) (n_outputs_prev + n_outputs);
         }
 
         n_outputs_prev += n_outputs;
@@ -3424,7 +3454,12 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    const llm_graph_type res_gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    if (!split_only && res_gtype == LLM_GRAPH_TYPE_DECODER_MTP && !sampling.samplers.empty() && sampling.samplers.size() >= (size_t) cparams.n_seq_max) {
+        ensure_draft_vocab_shortlist();
+    }
+
+    const auto gparams = graph_params(res, ubatch, mctx, res_gtype);
 
     res->reset();
 
@@ -3465,6 +3500,151 @@ ggml_cgraph * llama_context::graph_reserve(
     return gf;
 }
 
+void llama_context::ensure_draft_vocab_shortlist() {
+    if (draft_sl_tried) {
+        return;
+    }
+    draft_sl_tried = true;
+
+    // Optional language filter: NV_OPT_DRAFT_VOCAB_LANG="en,ru" (default) or "en" (lowest BPE IDs only).
+    static const bool include_cyr = []() {
+        const char * e = std::getenv("NV_OPT_DRAFT_VOCAB_LANG");
+        if (e == nullptr || e[0] == '\0') {
+            return true;
+        }
+        return std::strstr(e, "ru") != nullptr || std::strstr(e, "cyr") != nullptr || std::strcmp(e, "all") == 0;
+    }();
+
+    static const uint32_t sl_req = []() -> uint32_t {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return 0;
+        }
+        const char * e = std::getenv("NV_OPT_DRAFT_VOCAB");
+        if (e == nullptr || e[0] == '\0') {
+            // 81920 for en+ru (~63k top BPE + all 18.6k Cyrillic), 65536 for en-only (all top 64k BPE).
+            return include_cyr ? 81920 : 65536;
+        }
+        const long long v = std::strtoll(e, nullptr, 10);
+        return v > 0 ? (uint32_t) v : 0;
+    }();
+    if (sl_req == 0) {
+        return;
+    }
+
+    if (model.output == nullptr || model.output_b != nullptr || model.output->buffer == nullptr || !ggml_is_contiguous(model.output)) {
+        return;
+    }
+    const uint32_t n_vocab = model.vocab.n_tokens();
+    if (model.output->ne[1] != (int64_t) n_vocab || sl_req >= n_vocab) {
+        return;
+    }
+
+    size_t n_shards = 1;
+    if (model.dev_output_is_meta()) {
+        const auto ss = ggml_backend_meta_tensor_split_state_pub(model.output);
+        if (ss.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+            n_shards = std::max<size_t>(1, ggml_backend_meta_dev_n_devs_pub(model.dev_output()));
+        }
+    }
+    const uint32_t align = (uint32_t) (256 * n_shards);
+    const uint32_t n_sl  = (sl_req / align) * align;
+    if (n_sl < align || n_sl >= n_vocab) {
+        return;
+    }
+
+    const int64_t t0_us = ggml_time_us();
+
+    // Select compact draft vocab: specials + optional top Cyrillic (capped at 25% of budget) +
+    // lowest BPE-ID tokens (preserves high-frequency English, code, curly quotes, em-dash, math, etc.).
+    std::vector<uint8_t> picked(n_vocab, 0);
+    std::vector<llama_token> sl_ids;
+    sl_ids.reserve(n_sl);
+    auto add_tok = [&](llama_token id) {
+        if (id >= 0 && (uint32_t) id < n_vocab && !picked[id] && sl_ids.size() < n_sl) {
+            picked[id] = 1;
+            sl_ids.push_back(id);
+        }
+    };
+
+    std::vector<llama_token> cyr_ids;
+    if (include_cyr) {
+        cyr_ids.reserve(20480);
+    }
+
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        const llama_token id = (llama_token) i;
+        if (model.vocab.is_control(id) || model.vocab.is_eog(id)) {
+            add_tok(id);
+            continue;
+        }
+        if (include_cyr) {
+            const std::string & s = model.vocab.token_to_piece(id);
+            for (size_t k = 0; k + 1 < s.size(); ++k) {
+                const uint8_t b = (uint8_t) s[k];
+                if ((b >= 0xD0 && b <= 0xD3) && (((uint8_t) s[k + 1] & 0xC0) == 0x80)) {
+                    cyr_ids.push_back(id);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (include_cyr) {
+        const size_t cyr_cap = std::min<size_t>(cyr_ids.size(), n_sl / 4);
+        for (size_t k = 0; k < cyr_cap; ++k) {
+            add_tok(cyr_ids[k]);
+        }
+    }
+    for (uint32_t i = 0; i < n_vocab && sl_ids.size() < n_sl; ++i) {
+        add_tok((llama_token) i);
+    }
+    if (sl_ids.size() != n_sl) {
+        return;
+    }
+    std::sort(sl_ids.begin(), sl_ids.end());
+
+    struct ggml_init_params init_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(init_params));
+    if (!ctx) {
+        return;
+    }
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), model.output->type, model.output->ne[0], n_sl);
+    ggml_set_name(w, "output.weight");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.output->buffer);
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: failed to allocate %u-token draft output shortlist; using full vocab\n", __func__, n_sl);
+        return;
+    }
+
+    const size_t row_bytes = model.output->nb[1];
+    std::vector<uint8_t> full_rows(ggml_nbytes(model.output));
+    ggml_backend_tensor_get(model.output, full_rows.data(), 0, full_rows.size());
+
+    std::vector<uint8_t> sl_rows((size_t) n_sl * row_bytes);
+    for (uint32_t i = 0; i < n_sl; ++i) {
+        std::memcpy(sl_rows.data() + (size_t) i * row_bytes,
+                    full_rows.data() + (size_t) sl_ids[i] * row_bytes,
+                    row_bytes);
+    }
+    ggml_backend_tensor_set(w, sl_rows.data(), 0, sl_rows.size());
+
+    draft_sl_ctx       = std::move(ctx);
+    draft_sl_buf       = std::move(buf);
+    draft_sl_weight    = w;
+    draft_sl_vocab_map = std::move(sl_ids);
+
+    const double dt_ms = (ggml_time_us() - t0_us) / 1000.0;
+    LLAMA_LOG_INFO("%s: draft lm_head shortlist %u / %u tokens (%.1f MiB total, %zu shards, %.1f ms)\n",
+                   __func__, n_sl, n_vocab, (double) sl_rows.size() / (1024.0 * 1024.0), n_shards, dt_ms);
+}
+
 llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -3486,6 +3666,7 @@ llm_graph_params llama_context::graph_params(
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ (cparams.embeddings_nextn_dev && !cparams.embeddings_nextn_skip) ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.draft_output  =*/ (gtype == LLM_GRAPH_TYPE_DECODER_MTP && !sampling.samplers.empty() && sampling.samplers.size() >= (size_t) cparams.n_seq_max) ? draft_sl_weight : nullptr,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
