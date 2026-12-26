@@ -268,6 +268,17 @@ static __global__ void ggml_cuda_ar_add_q8_0_to_f32(
     }
 }
 
+static __global__ void ggml_cuda_ar_lamport_clear_u2(
+        uint2 * __restrict__ buf,
+        int count4) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nt  = gridDim.x * blockDim.x;
+    const uint2 sentinel = make_uint2(0x80008000u, 0x80008000u);
+    for (int i = tid; i < count4; i += nt) {
+        buf[i] = sentinel;
+    }
+}
+
 static __global__ void ggml_cuda_ar_p2p_push_f32_to_f16(
         const float * __restrict__ src,
         half        * __restrict__ peer_dst,
@@ -279,30 +290,36 @@ static __global__ void ggml_cuda_ar_p2p_push_f32_to_f16(
     uint2        * dst4 = reinterpret_cast<uint2 *>(peer_dst);
     for (int i = tid; i < count4; i += nt) {
         const float4 v = src4[i];
-        const half2 h0 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(v.x), ggml_cuda_ar_clamp_f16(v.y)));
-        const half2 h1 = __float22half2_rn(make_float2(ggml_cuda_ar_clamp_f16(v.z), ggml_cuda_ar_clamp_f16(v.w)));
-        uint2 u;
-        u.x = *reinterpret_cast<const uint32_t *>(&h0);
-        u.y = *reinterpret_cast<const uint32_t *>(&h1);
-        dst4[i] = u;
+        dst4[i] = nv130_ar_pack_f16_u2(v.x, v.y, v.z, v.w);
     }
     const int tail = count4 << 2;
     for (int i = tail + tid; i < count; i += nt) {
-        peer_dst[i] = __float2half_rn(ggml_cuda_ar_clamp_f16(src[i]));
+        half h = __float2half_rn(ggml_cuda_ar_clamp_f16(src[i]));
+        uint16_t bits;
+        memcpy(&bits, &h, sizeof(uint16_t));
+        if (bits == 0x8000u) bits = 0x0000u;
+        memcpy(&h, &bits, sizeof(uint16_t));
+        peer_dst[i] = h;
     }
 }
 
 static __global__ void ggml_cuda_ar_p2p_add_f16_to_f32(
         float      * __restrict__ dst,
         const half * __restrict__ local_peer_buf,
-        int count) {
+        int count,
+        half       * __restrict__ clr_peer_buf = nullptr,
+        bool lamport = false) {
     const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const int nt     = gridDim.x * blockDim.x;
     const int count4 = count >> 2;
     float4      * dst4  = reinterpret_cast<float4 *>(dst);
     const uint2 * peer4 = reinterpret_cast<const uint2 *>(local_peer_buf);
+    uint2       * clr4  = clr_peer_buf ? reinterpret_cast<uint2 *>(clr_peer_buf) : nullptr;
     for (int i = tid; i < count4; i += nt) {
-        const uint2  u  = peer4[i];
+        const uint2  u  = lamport ? nv130_ar_lamport_load_u2(&peer4[i]) : peer4[i];
+        if (clr4 != nullptr) {
+            clr4[i] = make_uint2(0x80008000u, 0x80008000u);
+        }
         const half2  p0 = *reinterpret_cast<const half2 *>(&u.x);
         const half2  p1 = *reinterpret_cast<const half2 *>(&u.y);
         const float4 d  = dst4[i];
@@ -331,7 +348,9 @@ static __global__ void ggml_cuda_ar_p2p_add_f16_to_f32(
 // from AR N-2 by the time we get to AR N.  acquire_slot's
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+static constexpr int     GGML_CUDA_AR_POOL_SIZE          = 2;
+static constexpr int     GGML_CUDA_AR_LAMPORT_SLOTS      = 3;
+static constexpr int64_t GGML_CUDA_AR_LAMPORT_MAX_ELEMS  = 65536; // 128 KiB/slot * 3 = 384 KiB/GPU
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -411,6 +430,10 @@ struct ggml_cuda_ar_pipeline {
     uint64_t call_count;
     bool     use_fp16_wire;
     bool     p2p_ok;
+    bool     lamport_ok;
+    uint64_t lamport_seq;
+    int64_t  lamport_dirty[GGML_CUDA_AR_LAMPORT_SLOTS];
+    half   * lamport_buf[GGML_CUDA_MAX_DEVICES];
     int      ar_mode;        // 1 = 2-kernel direct P2P FP16, 2 = upstream chunked/copy
     bool     last_used_copy_engine;
     bool     last_used_small_p2p;
@@ -573,6 +596,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->p2p_ok = en_ok;
         }
     }
+    p->lamport_ok = p->p2p_ok && p->use_fp16_wire && p->ar_mode == 1 && nv_env_enabled("NV_OPT_AR_LAMPORT");
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -681,6 +705,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaFree(p->dev_tmp[i]));
+        }
+        if (p->lamport_buf[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->lamport_buf[i]));
         }
         ggml_cuda_set_device(p->devices[i]);
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
@@ -932,6 +960,43 @@ static bool ggml_cuda_ar_ensure_scratch(
     return true;
 }
 
+static bool ggml_cuda_ar_ensure_lamport(ggml_cuda_ar_pipeline * p) {
+    if (!p->lamport_ok) {
+        return false;
+    }
+    if (p->lamport_buf[0] != nullptr) {
+        return true;
+    }
+    const size_t total_elems = (size_t) GGML_CUDA_AR_LAMPORT_SLOTS * GGML_CUDA_AR_LAMPORT_MAX_ELEMS;
+    const size_t total_bytes = total_elems * sizeof(half);
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        if (cudaMalloc(reinterpret_cast<void **>(&p->lamport_buf[i]), total_bytes) != cudaSuccess) {
+            for (int j = 0; j < i; ++j) {
+                ggml_cuda_set_device(p->devices[j]);
+                CUDA_CHECK(cudaFree(p->lamport_buf[j]));
+                p->lamport_buf[j] = nullptr;
+            }
+            p->lamport_ok = false;
+            return false;
+        }
+        const int count4 = (int) (total_elems >> 2);
+        const int n_blocks = std::min<int>(256, (count4 + 255) / 256);
+        ggml_cuda_ar_lamport_clear_u2<<<n_blocks, 256>>>(reinterpret_cast<uint2 *>(p->lamport_buf[i]), count4);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    // One-time sync ensures both GPUs see initialized 0x8000 sentinels before first P2P write.
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    p->lamport_seq = 0;
+    for (int s = 0; s < GGML_CUDA_AR_LAMPORT_SLOTS; ++s) {
+        p->lamport_dirty[s] = 0;
+    }
+    return true;
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -1110,6 +1175,54 @@ bool ggml_cuda_ar_allreduce(
         const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
         static const bool opt_ar_defer = nv_env_enabled("NV_OPT_AR_DEFER");
         const bool defer_add = opt_ar_defer && ne <= slot_cap_elems && ne <= 65536;
+        if (defer_add && (ne & 3) == 0 && ne <= GGML_CUDA_AR_LAMPORT_MAX_ELEMS && ggml_cuda_ar_ensure_lamport(p)) {
+            const int slot      = (int) (p->lamport_seq % GGML_CUDA_AR_LAMPORT_SLOTS);
+            const int prev_slot = (int) ((p->lamport_seq + GGML_CUDA_AR_LAMPORT_SLOTS - 1) % GGML_CUDA_AR_LAMPORT_SLOTS);
+            const int64_t prev_ne = p->lamport_dirty[prev_slot];
+            const int chunk_ne  = (int) ne;
+            const int n_blocks  = std::min<int>(256, std::max<int>(1, (int) (((chunk_ne + 3) / 4 + 255) / 256)));
+            for (int i = 0; i < n; ++i) {
+                const int peer = 1 - i;
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+                cudaStream_t stream = cuda_ctx->stream();
+                ggml_cuda_set_device(p->devices[i]);
+                half * peer_buf = p->lamport_buf[peer] + (size_t) slot * GGML_CUDA_AR_LAMPORT_MAX_ELEMS;
+                float * loc_f32 = static_cast<float *>(tensors[i]->data);
+                const bool epilogue_done = compute_flag[i] &&
+                    saved_push[i].slot == slot &&
+                    saved_push[i].peer == peer_buf &&
+                    saved_push[i].ne == chunk_ne &&
+                    saved_push[i].pushed;
+                if (compute_flag[i]) {
+                    if (!epilogue_done) {
+                        ggml_cuda_ar_p2p_push_f32_to_f16<<<n_blocks, 256, 0, stream>>>(
+                            loc_f32, peer_buf, chunk_ne);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(loc_f32, 0, (size_t) chunk_ne * sizeof(float), stream));
+                    // 0x0000 (+0.0) is valid non-sentinel data for Lamport receivers.
+                    CUDA_CHECK(cudaMemsetAsync(peer_buf, 0, (size_t) chunk_ne * sizeof(half), stream));
+                }
+                half * local_prev = (prev_ne > 0)
+                    ? (p->lamport_buf[i] + (size_t) prev_slot * GGML_CUDA_AR_LAMPORT_MAX_ELEMS)
+                    : nullptr;
+                if (prev_ne > chunk_ne) {
+                    const int tail4 = (int) ((prev_ne - chunk_ne) >> 2);
+                    const int cblk  = std::min<int>(256, std::max<int>(1, (tail4 + 255) / 256));
+                    ggml_cuda_ar_lamport_clear_u2<<<cblk, 256, 0, stream>>>(
+                        reinterpret_cast<uint2 *>(local_prev + chunk_ne), tail4);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                const half * local_buf = p->lamport_buf[i] + (size_t) slot * GGML_CUDA_AR_LAMPORT_MAX_ELEMS;
+                cuda_ctx->ar_pending = { loc_f32, local_buf, local_prev, chunk_ne, slot, false, true };
+            }
+            p->lamport_dirty[prev_slot] = 0;
+            p->lamport_dirty[slot]      = chunk_ne;
+            p->lamport_seq++;
+            return true;
+        }
         for (int64_t off = 0; off < ne; off += slot_cap_elems) {
             const int chunk_ne = (int) std::min<int64_t>(slot_cap_elems, ne - off);
             const int slot = static_cast<int>((p->call_count++) % GGML_CUDA_AR_POOL_SIZE);
@@ -1159,7 +1272,7 @@ bool ggml_cuda_ar_allreduce(
                 const half * local_buf = reinterpret_cast<const half *>(p->dev_tmp[i] + slot_off);
                 float * loc_f32 = static_cast<float *>(tensors[i]->data) + off;
                 if (defer_add) {
-                    cuda_ctx->ar_pending = { loc_f32, local_buf, chunk_ne, slot, false };
+                    cuda_ctx->ar_pending = { loc_f32, local_buf, nullptr, chunk_ne, slot, false, false };
                 } else {
                     ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, stream>>>(
                         loc_f32, local_buf, chunk_ne);
@@ -1440,6 +1553,20 @@ bool ggml_cuda_ar_prepare_push(
     if (opt_ar_dma && fp16_wire_bytes >= 256 * 1024) {
         return false;
     }
+    static const bool opt_ar_defer = nv_env_enabled("NV_OPT_AR_DEFER");
+    if (opt_ar_defer && ne <= GGML_CUDA_AR_LAMPORT_MAX_ELEMS && ggml_cuda_ar_ensure_lamport(p)) {
+        const int slot = (int) (p->lamport_seq % GGML_CUDA_AR_LAMPORT_SLOTS);
+        for (int i = 0; i < 2; ++i) {
+            if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                continue;
+            }
+            const int peer = 1 - i;
+            auto * c = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            half * peer_buf = p->lamport_buf[peer] + (size_t) slot * GGML_CUDA_AR_LAMPORT_MAX_ELEMS;
+            c->ar_push = { tensors[i], peer_buf, ne, slot, false };
+        }
+        return true;
+    }
     const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
     if (ne > slot_cap_elems) {
         return false;
@@ -1467,7 +1594,8 @@ void ggml_cuda_ar_flush_pending(ggml_backend_cuda_context & ctx) {
         ggml_cuda_set_device(ctx.device);
         const int n_blocks = std::min<int>(256, std::max<int>(1, (int) (((ctx.ar_pending.ne + 3) / 4 + 255) / 256)));
         ggml_cuda_ar_p2p_add_f16_to_f32<<<n_blocks, 256, 0, ctx.stream()>>>(
-            ctx.ar_pending.loc, ctx.ar_pending.peer, (int) ctx.ar_pending.ne);
+            ctx.ar_pending.loc, ctx.ar_pending.peer, (int) ctx.ar_pending.ne,
+            ctx.ar_pending.clr_peer, ctx.ar_pending.lamport);
         CUDA_CHECK(cudaGetLastError());
         ctx.ar_pending.consumed = true;
     }

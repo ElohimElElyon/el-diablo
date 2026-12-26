@@ -5833,12 +5833,8 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
                 const int j = threadIdx.x / U2_PER_COL;
                 const int k = threadIdx.x - j * U2_PER_COL;
                 const int b = k * 4;
-                const half2 h0 = __float22half2_rn(make_float2(s_row[j][b + 0], s_row[j][b + 1]));
-                const half2 h1 = __float22half2_rn(make_float2(s_row[j][b + 2], s_row[j][b + 3]));
-                uint2 u;
-                memcpy(&u.x, &h0, sizeof(uint32_t));
-                memcpy(&u.y, &h1, sizeof(uint32_t));
-                reinterpret_cast<uint2 *>(peer_out + int64_t(j) * ldc)[blockIdx.x * U2_PER_COL + k] = u;
+                reinterpret_cast<uint2 *>(peer_out + int64_t(j) * ldc)[blockIdx.x * U2_PER_COL + k] =
+                    nv130_ar_pack_f16_u2(s_row[j][b + 0], s_row[j][b + 1], s_row[j][b + 2], s_row[j][b + 3]);
             }
         }
     }

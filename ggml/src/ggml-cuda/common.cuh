@@ -1577,9 +1577,11 @@ struct ggml_backend_cuda_context {
     struct ggml_cuda_ar_pending {
         float      * loc      = nullptr;
         const half * peer     = nullptr;
+        half       * clr_peer = nullptr; // previous Lamport slot to reset to -0.0 (0x8000)
         int64_t      ne       = 0;
         int          slot     = -1;
         bool         consumed = false;
+        bool         lamport  = false;   // true => spin-wait peer != 0x8000 (zero cudaEvent)
     };
     ggml_cuda_ar_pending ar_pending;
 
@@ -2006,4 +2008,44 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
+}
+
+// Lamport -0.0 (0x8000) P2P AllReduce helpers (NV130 sm_60 zero-cudaEvent sync).
+// Canonicalizing -0.0 -> +0.0 is mathematically lossless in FP16 addition (x + (-0.0) == x + (+0.0)).
+static __device__ __forceinline__ uint2 nv130_ar_pack_f16_u2(float a, float b, float c, float d) {
+    const half2 h0 = __float22half2_rn(make_float2(
+        fminf(fmaxf(a, -65504.0f), 65504.0f),
+        fminf(fmaxf(b, -65504.0f), 65504.0f)));
+    const half2 h1 = __float22half2_rn(make_float2(
+        fminf(fmaxf(c, -65504.0f), 65504.0f),
+        fminf(fmaxf(d, -65504.0f), 65504.0f)));
+    uint2 u;
+    memcpy(&u.x, &h0, sizeof(uint32_t));
+    memcpy(&u.y, &h1, sizeof(uint32_t));
+    if ((u.x & 0xFFFFu) == 0x8000u) u.x &= 0xFFFF0000u;
+    if ((u.x >> 16)     == 0x8000u) u.x &= 0x0000FFFFu;
+    if ((u.y & 0xFFFFu) == 0x8000u) u.y &= 0xFFFF0000u;
+    if ((u.y >> 16)     == 0x8000u) u.y &= 0x0000FFFFu;
+    return u;
+}
+
+static __device__ __forceinline__ uint2 nv130_ar_lamport_load_u2(const uint2 * ptr) {
+    uint2 u;
+    for (;;) {
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];"
+                     : "=r"(u.x), "=r"(u.y)
+                     : "l"(ptr));
+#else
+        const volatile uint32_t * p32 = reinterpret_cast<const volatile uint32_t *>(ptr);
+        u.x = p32[0];
+        u.y = p32[1];
+#endif
+        const uint32_t ax = u.x ^ 0x80008000u;
+        const uint32_t ay = u.y ^ 0x80008000u;
+        if (((ax & 0xFFFFu) != 0u) && ((ax >> 16) != 0u) &&
+            ((ay & 0xFFFFu) != 0u) && ((ay >> 16) != 0u)) {
+            return u;
+        }
+    }
 }

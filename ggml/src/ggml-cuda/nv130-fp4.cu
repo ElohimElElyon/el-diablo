@@ -404,12 +404,8 @@ static __global__ void fp4_gemv_hfma2_sm60(
             __syncthreads();
             if (threadIdx.x < 4) {
                 const int b = threadIdx.x * 4;
-                const half2 h0 = __float22half2_rn(make_float2(s_row[b + 0], s_row[b + 1]));
-                const half2 h1 = __float22half2_rn(make_float2(s_row[b + 2], s_row[b + 3]));
-                uint2 u;
-                memcpy(&u.x, &h0, sizeof(uint32_t));
-                memcpy(&u.y, &h1, sizeof(uint32_t));
-                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + threadIdx.x] = u;
+                reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + threadIdx.x] =
+                    nv130_ar_pack_f16_u2(s_row[b + 0], s_row[b + 1], s_row[b + 2], s_row[b + 3]);
             }
         } else {
             #pragma unroll

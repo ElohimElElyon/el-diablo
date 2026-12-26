@@ -1676,14 +1676,17 @@ static __global__ void add_rms_norm_mul_pack_f32(
         const int mul_ne1,
         const float eps,
         const half  * __restrict__ peer = nullptr,
-        float       *              loc_wb = nullptr) {
+        float       *              loc_wb = nullptr,
+        half        * __restrict__ peer_clr = nullptr,
+        const bool                 peer_lamport = false) {
     const int row    = blockIdx.x;
     const int tid    = threadIdx.x;
     const int ncols4 = ncols >> 2;
     const float4 * a4    = reinterpret_cast<const float4 *>(a       + int64_t(row) * ncols);
     const float4 * b4    = reinterpret_cast<const float4 *>(b       + int64_t(row) * ncols);
-    const uint2  * p4    = peer   ? (reinterpret_cast<const uint2  *>(peer   + int64_t(row) * ncols)) : nullptr;
-    float4       * wb4   = loc_wb ? (reinterpret_cast<float4 *>      (loc_wb + int64_t(row) * ncols)) : nullptr;
+    const uint2  * p4    = peer     ? (reinterpret_cast<const uint2 *>(peer     + int64_t(row) * ncols)) : nullptr;
+    uint2        * clr4  = peer_clr ? (reinterpret_cast<uint2 *>      (peer_clr + int64_t(row) * ncols)) : nullptr;
+    float4       * wb4   = loc_wb   ? (reinterpret_cast<float4 *>     (loc_wb   + int64_t(row) * ncols)) : nullptr;
     float4       * add4  = reinterpret_cast<float4 *>      (add_dst + int64_t(row) * ncols);
     const float4 * m4    = reinterpret_cast<const float4 *>(mul     + int64_t(mul_ne1 > 1 ? row : 0) * ncols);
     float4       * dst4  = reinterpret_cast<float4 *>      (mul_dst + int64_t(row) * ncols);
@@ -1694,7 +1697,11 @@ static __global__ void add_rms_norm_mul_pack_f32(
     for (int i = tid; i < ncols4; i += block_size) {
         float4 va = a4[i];
         if (p4 != nullptr) {
-            va = ar_add_f16_rt_vec4(va, p4[i]);
+            const uint2 pu = peer_lamport ? nv130_ar_lamport_load_u2(&p4[i]) : p4[i];
+            if (clr4 != nullptr) {
+                clr4[i] = make_uint2(0x80008000u, 0x80008000u);
+            }
+            va = ar_add_f16_rt_vec4(va, pu);
             if (wb4 != nullptr) {
                 wb4[i] = va;
             }
@@ -1834,7 +1841,9 @@ static __global__ void add_rms_norm_mul_mcta_f32(
         unsigned    * __restrict__ cnt,
         const int ncols,
         const int mul_ne1,
-        const float eps) {
+        const float eps,
+        half        * __restrict__ peer_clr = nullptr,
+        const bool                 peer_lamport = false) {
 #if NV130
     const int G      = gridDim.x;
     const int gx     = blockIdx.x;
@@ -1846,8 +1855,9 @@ static __global__ void add_rms_norm_mul_mcta_f32(
 
     const float4 * a4   = reinterpret_cast<const float4 *>(a) + b4;
     const float4 * b4p  = reinterpret_cast<const float4 *>(b) + b4;
-    const uint2  * p4   = peer   ? (reinterpret_cast<const uint2  *>(peer)   + b4) : nullptr;
-    float4       * wb4  = loc_wb ? (reinterpret_cast<float4 *>      (loc_wb) + b4) : nullptr;
+    const uint2  * p4   = peer     ? (reinterpret_cast<const uint2 *>(peer)     + b4) : nullptr;
+    uint2        * clr4 = peer_clr ? (reinterpret_cast<uint2 *>      (peer_clr) + b4) : nullptr;
+    float4       * wb4  = loc_wb   ? (reinterpret_cast<float4 *>     (loc_wb)   + b4) : nullptr;
     float4       * add4 = reinterpret_cast<float4 *>(add_dst) + b4;
     const float4 * m4   = reinterpret_cast<const float4 *>(mul + int64_t(mul_ne1 > 1 ? row : 0) * ncols) + int64_t(gx) * c4;
     float4       * dst4 = reinterpret_cast<float4 *>(mul_dst) + b4;
@@ -1858,7 +1868,11 @@ static __global__ void add_rms_norm_mul_mcta_f32(
     if (ok) {
         float4 va = a4[tid];
         if (p4 != nullptr) {
-            va = ar_add_f16_rt_vec4(va, p4[tid]);
+            const uint2 pu = peer_lamport ? nv130_ar_lamport_load_u2(&p4[tid]) : p4[tid];
+            if (clr4 != nullptr) {
+                clr4[tid] = make_uint2(0x80008000u, 0x80008000u);
+            }
+            va = ar_add_f16_rt_vec4(va, pu);
             if (wb4 != nullptr) {
                 wb4[tid] = va;
             }
@@ -2012,15 +2026,19 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
     const int64_t nrows       = add_node->ne[1];
     const int64_t total_elems = ncols * nrows;
 
-    const half * ar_peer = nullptr;
-    float      * ar_wb   = nullptr;
+    const half * ar_peer    = nullptr;
+    half       * ar_clr     = nullptr;
+    bool         ar_lamport = false;
+    float      * ar_wb      = nullptr;
     if (ctx.ar_pending.slot >= 0 && !ctx.ar_pending.consumed && ctx.ar_pending.ne == total_elems) {
         if (b->data == ctx.ar_pending.loc && a->data != ctx.ar_pending.loc) {
             std::swap(a, b);
         }
         if (a->data == ctx.ar_pending.loc && b->data != ctx.ar_pending.loc &&
                 (((uintptr_t) ctx.ar_pending.peer) & 7) == 0) {
-            ar_peer = ctx.ar_pending.peer;
+            ar_peer    = ctx.ar_pending.peer;
+            ar_clr     = ctx.ar_pending.clr_peer;
+            ar_lamport = ctx.ar_pending.lamport;
             const bool single_use = ar_tensor_is_single_use(cgraph, a);
             if (!single_use && a->data != add_node->data && a->data != mul_node->data) {
                 ar_wb = (float *) a->data;
@@ -2094,30 +2112,30 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                 (const float *) a->data, ar_peer, (const float *) b->data, (const float *) w->data,
                 (float *) add_node->data, ar_wb, (float *) mul_node->data,
                 ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, ctx.mcta_part, ctx.mcta_cnt,
-                (int) ncols, (int) w->ne[1], eps);
+                (int) ncols, (int) w->ne[1], eps, ar_clr, ar_lamport);
         } else if (block_size == 1024) {
             if (col_scale) {
                 add_rms_norm_mul_pack_f32<1024, true, true><<<grid, 1024, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             } else {
                 add_rms_norm_mul_pack_f32<1024, true, false><<<grid, 1024, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             }
         } else {
             if (col_scale) {
                 add_rms_norm_mul_pack_f32<256, true, true><<<grid, 256, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             } else {
                 add_rms_norm_mul_pack_f32<256, true, false><<<grid, 256, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    ctx.fp4_yq_scratch, ctx.fp4_yd_scratch, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             }
         }
         ctx.fp4_packed_node = fp4_consumer;
@@ -2169,17 +2187,17 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                     (const float *) a->data, ar_peer, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, ar_wb, (float *) mul_node->data,
                     nullptr, nullptr, ctx.mcta_part, ctx.mcta_cnt,
-                    (int) ncols, (int) w->ne[1], eps);
+                    (int) ncols, (int) w->ne[1], eps, ar_clr, ar_lamport);
             } else if (block_size == 1024) {
                 add_rms_norm_mul_pack_f32<1024, false, false, false><<<grid, 1024, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             } else {
                 add_rms_norm_mul_pack_f32<256, false, false, false><<<grid, 256, shmem, ctx.stream()>>>(
                     (const float *) a->data, (const float *) b->data, (const float *) w->data,
                     (float *) add_node->data, (float *) mul_node->data,
-                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+                    nullptr, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
             }
             if (ar_peer != nullptr) {
                 ctx.ar_pending.consumed = true;
@@ -2209,17 +2227,17 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
             (const float *) a->data, ar_peer, (const float *) b->data, (const float *) w->data,
             (float *) add_node->data, ar_wb, (float *) mul_node->data,
             q8_out, nullptr, ctx.mcta_part, ctx.mcta_cnt,
-            (int) ncols, (int) w->ne[1], eps);
+            (int) ncols, (int) w->ne[1], eps, ar_clr, ar_lamport);
     } else if (block_size == 1024) {
         add_rms_norm_mul_pack_f32<1024, false><<<grid, 1024, shmem, ctx.stream()>>>(
             (const float *) a->data, (const float *) b->data, (const float *) w->data,
             (float *) add_node->data, (float *) mul_node->data,
-            q8_out, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+            q8_out, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
     } else {
         add_rms_norm_mul_pack_f32<256, false><<<grid, 256, shmem, ctx.stream()>>>(
             (const float *) a->data, (const float *) b->data, (const float *) w->data,
             (float *) add_node->data, (float *) mul_node->data,
-            q8_out, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb);
+            q8_out, nullptr, (int) ncols, (int) w->ne[1], eps, ar_peer, ar_wb, ar_clr, ar_lamport);
     }
 
     auto & slot     = ctx.q8_1_cache[lru];
@@ -2439,12 +2457,7 @@ static __global__ void __launch_bounds__(512, 1) shexp_gate_tail_f32(
                                       fmaf(sv.z, g, mv.z), fmaf(sv.w, g, mv.w));
         d4[j] = ov;
         if (p2 != nullptr) {
-            const half2 h0 = __float22half2_rn(make_float2(ov.x, ov.y));
-            const half2 h1 = __float22half2_rn(make_float2(ov.z, ov.w));
-            uint2 u;
-            memcpy(&u.x, &h0, sizeof(uint32_t));
-            memcpy(&u.y, &h1, sizeof(uint32_t));
-            p2[j] = u;
+            p2[j] = nv130_ar_pack_f16_u2(ov.x, ov.y, ov.z, ov.w);
         }
     }
 }
@@ -4023,12 +4036,8 @@ static __global__ void __launch_bounds__(128, 8) q8_0_shexp_down_8l_moe_tail_sm6
     if (peer_out != nullptr) {
         __syncthreads();
         if (tid < 4) {
-            const half2 h0 = __float22half2_rn(make_float2(s_sh[tid * 4 + 0], s_sh[tid * 4 + 1]));
-            const half2 h1 = __float22half2_rn(make_float2(s_sh[tid * 4 + 2], s_sh[tid * 4 + 3]));
-            uint2 u;
-            memcpy(&u.x, &h0, sizeof(uint32_t));
-            memcpy(&u.y, &h1, sizeof(uint32_t));
-            reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + tid] = u;
+            reinterpret_cast<uint2 *>(peer_out)[blockIdx.x * 4 + tid] =
+                nv130_ar_pack_f16_u2(s_sh[tid * 4 + 0], s_sh[tid * 4 + 1], s_sh[tid * 4 + 2], s_sh[tid * 4 + 3]);
         }
     }
 #else
@@ -4337,8 +4346,10 @@ static __global__ void dsv4_hc_post_rms_norm_mul_q8_1_f32(
         const float                gate_scale_in,
         const float                gate_scale_out,
         const float                eps,
-        half        * __restrict__ f16_dst = nullptr,
-        const half  * __restrict__ peer    = nullptr) {
+        half        * __restrict__ f16_dst  = nullptr,
+        const half  * __restrict__ peer     = nullptr,
+        half        * __restrict__ peer_clr = nullptr,
+        const bool                 peer_lamport = false) {
     const int ih     = blockIdx.x;
     const int it     = blockIdx.y;
     const int tid    = threadIdx.x;
@@ -4350,12 +4361,13 @@ static __global__ void dsv4_hc_post_rms_norm_mul_q8_1_f32(
         p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
     }
 
-    const float4 * x4  = reinterpret_cast<const float4 *>(x        + int64_t(it) * n_embd);
-    const uint2  * p4  = peer ? (reinterpret_cast<const uint2 *>(peer + int64_t(it) * n_embd)) : nullptr;
-    const float4 * r4  = reinterpret_cast<const float4 *>(residual + row_idx * n_embd);
-    const float4 * w4  = reinterpret_cast<const float4 *>(w_norm   + int64_t(w_ne1 == 1 ? 0 : ih) * n_embd);
-    float4       * pd4 = reinterpret_cast<float4 *>      (post_dst + row_idx * n_embd);
-    float4       * md4 = reinterpret_cast<float4 *>      (mul_dst  + row_idx * n_embd);
+    const float4 * x4   = reinterpret_cast<const float4 *>(x        + int64_t(it) * n_embd);
+    const uint2  * p4   = peer ? (reinterpret_cast<const uint2 *>(peer + int64_t(it) * n_embd)) : nullptr;
+    uint2        * clr4 = (ih == 0 && peer_clr) ? (reinterpret_cast<uint2 *>(peer_clr + int64_t(it) * n_embd)) : nullptr;
+    const float4 * r4   = reinterpret_cast<const float4 *>(residual + row_idx * n_embd);
+    const float4 * w4   = reinterpret_cast<const float4 *>(w_norm   + int64_t(w_ne1 == 1 ? 0 : ih) * n_embd);
+    float4       * pd4  = reinterpret_cast<float4 *>      (post_dst + row_idx * n_embd);
+    float4       * md4  = reinterpret_cast<float4 *>      (mul_dst  + row_idx * n_embd);
 
     extern __shared__ float s_sum[];
     float4 v_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4363,7 +4375,11 @@ static __global__ void dsv4_hc_post_rms_norm_mul_q8_1_f32(
     for (int i = tid; i < ncols4; i += block_size) {
         float4 xv = x4[i];
         if (p4 != nullptr) {
-            xv = ar_add_f16_rt_vec4(xv, p4[i]);
+            const uint2 pu = peer_lamport ? nv130_ar_lamport_load_u2(&p4[i]) : p4[i];
+            if (clr4 != nullptr) {
+                clr4[i] = make_uint2(0x80008000u, 0x80008000u);
+            }
+            xv = ar_add_f16_rt_vec4(xv, pu);
         }
         const float4 rv = r4[i];
         const float4 v  = make_float4(xv.x * p + rv.x, xv.y * p + rv.y, xv.z * p + rv.z, xv.w * p + rv.w);
@@ -4660,12 +4676,16 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const half * ar_peer = nullptr;
+    const half * ar_peer    = nullptr;
+    half       * ar_clr     = nullptr;
+    bool         ar_lamport = false;
     if (ctx.ar_pending.slot >= 0 && !ctx.ar_pending.consumed &&
             x->data == ctx.ar_pending.loc && ggml_nelements(x) == ctx.ar_pending.ne &&
             (((uintptr_t) ctx.ar_pending.peer) & 7) == 0 &&
             ar_tensor_is_single_use(cgraph, x)) {
-        ar_peer = ctx.ar_pending.peer;
+        ar_peer    = ctx.ar_pending.peer;
+        ar_clr     = ctx.ar_pending.clr_peer;
+        ar_lamport = ctx.ar_pending.lamport;
     }
     if (require_ar && ar_peer == nullptr) {
         return 0;
@@ -4823,7 +4843,7 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
             (const float *) post_in->data, (const float *) w_norm->data,
             (float *) post_node->data, (float *) mul_node->data, q8_out,
             (int) n_embd, (int) hc, (int) w_norm->ne[1], sp1,
-            gate_in, gate_out, eps, f16_out, ar_peer);
+            gate_in, gate_out, eps, f16_out, ar_peer, ar_clr, ar_lamport);
     };
 
     const bool use_512   = (n_embd <= 2048);
