@@ -4289,6 +4289,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                                 ggml_can_fuse_subgraph(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2 }) &&
                                 ggml_cuda_try_add_rms_norm_fused_pack(*cuda_ctx, cgraph, i, /*require_ar=*/ true)) {
                             nodes_to_skip = 2;
+                        } else if (node->op == GGML_OP_RMS_NORM && i + 2 < cgraph->n_nodes &&
+                                ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 }) &&
+                                ggml_cuda_try_ar_rms_norm_mul_add(*cuda_ctx, cgraph, i)) {
+                            nodes_to_skip = 2;
                         } else if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY || node->op == GGML_OP_DSV4_HC_POST) {
                             nodes_to_skip = ggml_cuda_try_hc_post_rms_norm_mul_q8_1(*cuda_ctx, cgraph, i, /*require_ar=*/ true);
                         }
