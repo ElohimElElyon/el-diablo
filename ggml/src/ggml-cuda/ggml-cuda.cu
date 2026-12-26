@@ -902,11 +902,11 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
         CUDA_CHECK(cudaMalloc(&fp4_yq_scratch, FP4_SCRATCH_MAX_SUB * 2 * sizeof(uint4)));
         CUDA_CHECK(cudaMalloc(&fp4_yd_scratch, FP4_SCRATCH_MAX_SUB * sizeof(float)));
     }
-    if (nv_opt_global() && nv_env_enabled("NV_OPT_Q8C")) {
+    if (nv_opt_global()) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&q8_1_cache_buf, Q8_1_CACHE_SLOTS * Q8_1_CACHE_SLOT_BYTES));
     }
-    if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_q() && nv_env_enabled("NV_OPT_YPACKC")) {
+    if (nv_is_130(ggml_cuda_info().devices[device].cc) && nv_opt_q()) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&y_pack_cache_buf, Y_PACK_CACHE_SLOTS * Y_PACK_CACHE_SLOT_BYTES));
     }
@@ -2158,10 +2158,7 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
-static inline bool nv_opt_uva_get_rows() {
-    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_UVA_GET_ROWS");
-    return v;
-}
+static inline bool nv_opt_uva_get_rows() { return nv_opt_global(); }
 
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
@@ -2666,8 +2663,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     const ggml_prec prec = ggml_prec_get_acc(dst);
 
     // NV130 prefill: reuse cached FP16 MoE router weights (ffn_gate_inp) on HFMA2 instead of F32 sgemm.
-    static const bool opt_router_f16 = nv_opt_global() && nv_env_enabled("NV_OPT_ROUTER_F16");
-    if (opt_router_f16 && nv_is_130(cc) && prec != GGML_PREC_F32 &&
+    if (nv_opt_global() && nv_is_130(cc) && prec != GGML_PREC_F32 &&
             src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             src0->ne[1] == 256 && src0->ne[2] == 1 && src0->ne[3] == 1 &&
             src1->ne[1] >= 9 && (src0->ne[0] & 7) == 0 && ggml_is_contiguous(src0) &&
@@ -4091,11 +4087,10 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 #endif // USE_CUDA_GRAPH
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
-    static const bool opt_q8_cache_keep = nv_opt_global() && nv_env_enabled("NV_OPT_Q8_CACHE_KEEP");
     cuda_ctx->fp4_packed_node = nullptr;
     cuda_ctx->fp4_packed_col_scaled = false;
     cuda_ctx->fp4_packed_data = nullptr;
-    if (!opt_q8_cache_keep || use_cuda_graph) {
+    if (!nv_opt_global() || use_cuda_graph) {
         cuda_ctx->q8_1_cache_clear();
     } else {
         const uint64_t dev_epoch = g_cuda_dev_write_epoch[cuda_ctx->device].load(std::memory_order_acquire);

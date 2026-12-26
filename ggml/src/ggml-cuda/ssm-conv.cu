@@ -210,10 +210,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
                             (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
 }
 
-static inline bool nv_opt_ssm_conv_shfl() {
-    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_SSM_CONV_SHFL");
-    return v;
-}
+static inline bool nv_opt_ssm_conv_shfl() { return nv_opt_global(); }
 
 template <bool apply_silu>
 static __device__ __forceinline__ float ssm_conv_act_sm60(float x) {

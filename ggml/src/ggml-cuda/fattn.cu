@@ -982,7 +982,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         } else {
             float logit_softcap = 0.0f;
             memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-            if (nv_opt_fa() && nv_env_enabled("NV_OPT_FA_QSA") && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
+            if (nv_opt_fa() && nv_has_fast_fp16(cc) && !turing_mma_available(cc, has_tc) &&
                     !kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && dst->src[4] == nullptr &&
                     mask->ne[2] == 1 && Q->ne[2] % K->ne[2] == 0 && (Q->ne[2] / K->ne[2]) % 8 == 0 &&
                     max_bias == 0.0f && logit_softcap == 0.0f &&

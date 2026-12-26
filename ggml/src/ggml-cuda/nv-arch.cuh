@@ -46,19 +46,19 @@ inline bool nv_opt_global() {
     return enabled;
 }
 
-inline bool nv_opt_fp4()  { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP4");  return v; }
-inline bool nv_opt_fq4()  { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FQ4");  return v; }
-inline bool nv_opt_q()    { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q");    return v; }
-inline bool nv_opt_fa()   { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FA");   return v; }
-inline bool nv_opt_fa_regkq()  { static const bool v = nv_opt_fa() && nv_env_enabled("NV_OPT_FA_REGKQ");  return v; }
-inline bool nv_opt_fa_nomask() { static const bool v = nv_opt_fa() && nv_env_enabled("NV_OPT_FA_NOMASK"); return v; }
-inline bool nv_opt_ar()   { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_AR");   return v; }
-inline bool nv_opt_norm() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_NORM"); return v; }
-inline bool nv_opt_bf16() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_BF16"); return v; }
-inline bool nv_opt_fp8()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP8");      return v; }
-inline bool nv_opt_pad()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_PAD");      return v; }
-inline bool nv_opt_q6_hfma2() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q6_HFMA2"); return v; }
-inline bool nv_opt_qk_hfma2() { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_QK_HFMA2"); return v; }
+inline bool nv_opt_fp4()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP4");  return v; }
+inline bool nv_opt_fq4()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FQ4");  return v; }
+inline bool nv_opt_q()        { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q");    return v; }
+inline bool nv_opt_fa()       { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FA");   return v; }
+inline bool nv_opt_fa_regkq() { return nv_opt_fa(); }
+inline bool nv_opt_fa_nomask(){ return nv_opt_fa(); }
+inline bool nv_opt_ar()       { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_AR");   return v; }
+inline bool nv_opt_norm()     { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_NORM"); return v; }
+inline bool nv_opt_bf16()     { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_BF16"); return v; }
+inline bool nv_opt_fp8()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_FP8");  return v; }
+inline bool nv_opt_pad()      { static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_PAD");  return v; }
+inline bool nv_opt_q6_hfma2() { return nv_opt_q(); }
+inline bool nv_opt_qk_hfma2() { return nv_opt_q(); }
 
 // Centralized crossover thresholds for L1-L4 dispatch hooks.
 namespace nv_thresh {

@@ -3249,8 +3249,7 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 static int ggml_cuda_try_fuse_li_get_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    static const bool opt_li_fused = nv_opt_global() && nv_env_enabled("NV_OPT_LI_FUSED_POOL");
-    if (!opt_li_fused || i + 3 >= cgraph->n_nodes) {
+    if (!nv_opt_global() || i + 3 >= cgraph->n_nodes) {
         return 0;
     }
     const ggml_op ops[4] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER };
@@ -4173,7 +4172,6 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     if (nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) && (nv_opt_q() || nv_opt_fp4())) {
-        static const bool opt_fp4_gather = nv_env_enabled("NV_OPT_FP4_GATHER");
         auto scale_ok = [](const ggml_tensor * s) {
             return s == nullptr || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == 1);
         };
@@ -4190,7 +4188,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
             const ggml_type wt = mm0->src[0]->type;
             const bool is_q8  = (wt == GGML_TYPE_Q8_0) && nv_opt_q() && ggml_get_src_scale(mm0, 0) == nullptr;
-            const bool is_f48 = (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_F8_E4M3) && nv_opt_fp4() && opt_fp4_gather &&
+            const bool is_f48 = (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_F8_E4M3) && nv_opt_fp4() &&
                                 scale_ok(ggml_get_src_scale(mm0, 0));
             if (!is_q8 && !is_f48) {
                 continue;

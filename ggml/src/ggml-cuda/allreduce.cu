@@ -555,7 +555,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->p2p_ok = en_ok;
         }
     }
-    p->lamport_ok = p->p2p_ok && p->use_fp16_wire && p->ar_mode == 1 && nv_env_enabled("NV_OPT_AR_LAMPORT");
+    p->lamport_ok = p->p2p_ok && p->use_fp16_wire && p->ar_mode == 1;
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -1010,12 +1010,8 @@ bool ggml_cuda_ar_allreduce(
     if (input_type == GGML_TYPE_F32 && use_bf16 && p->use_fp16_wire && p->p2p_ok &&
             p->ar_mode == 1 && ggml_cuda_ar_ensure_scratch(p, backends, false) &&
             p->copy_bytes >= 4 * sizeof(half)) {
-        static const bool opt_ar_dma = []() {
-            const char * e = getenv("NV_OPT_AR_DMA");
-            return e == nullptr || e[0] != '0';
-        }();
         const size_t fp16_wire_bytes = (size_t) ne * sizeof(half);
-        if (opt_ar_dma && fp16_wire_bytes >= 256 * 1024) {
+        if (fp16_wire_bytes >= 256 * 1024) {
             const size_t slot_half_bytes = p->copy_bytes / 4; // 8 MiB loc + 8 MiB peer per slot
             const int64_t slot_cap_elems = (int64_t) (slot_half_bytes / sizeof(half));
             const int n_sub = 4;
@@ -1110,8 +1106,7 @@ bool ggml_cuda_ar_allreduce(
             return true;
         }
         const int64_t slot_cap_elems = (int64_t) ((p->copy_bytes / 2) / sizeof(half));
-        static const bool opt_ar_defer = nv_env_enabled("NV_OPT_AR_DEFER");
-        const bool defer_add = opt_ar_defer && ne <= slot_cap_elems && ne <= 65536;
+        const bool defer_add = ne <= slot_cap_elems && ne <= 65536;
         if (defer_add && (ne & 3) == 0 && ne <= GGML_CUDA_AR_LAMPORT_MAX_ELEMS && ggml_cuda_ar_ensure_lamport(p)) {
             const int slot      = (int) (p->lamport_seq % GGML_CUDA_AR_LAMPORT_SLOTS);
             const int prev_slot = (int) ((p->lamport_seq + GGML_CUDA_AR_LAMPORT_SLOTS - 1) % GGML_CUDA_AR_LAMPORT_SLOTS);
@@ -1459,8 +1454,7 @@ bool ggml_cuda_ar_prepare_push(
         auto * c = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
         c->ar_push = {};
     }
-    static const bool opt_epilogue_push = nv_opt_global() && nv_opt_ar() && nv_env_enabled("NV_OPT_AR_EPILOGUE_PUSH");
-    if (!opt_epilogue_push) {
+    if (!nv_opt_ar()) {
         return false;
     }
     if (tensors[0] == nullptr || tensors[1] == nullptr) {
@@ -1482,16 +1476,11 @@ bool ggml_cuda_ar_prepare_push(
     if (!ggml_cuda_ar_ensure_scratch(p, backends, false) || p->copy_bytes < 4 * sizeof(half)) {
         return false;
     }
-    static const bool opt_ar_dma = []() {
-        const char * e = getenv("NV_OPT_AR_DMA");
-        return e == nullptr || e[0] != '0';
-    }();
     const size_t fp16_wire_bytes = (size_t) ne * sizeof(half);
-    if (opt_ar_dma && fp16_wire_bytes >= 256 * 1024) {
+    if (fp16_wire_bytes >= 256 * 1024) {
         return false;
     }
-    static const bool opt_ar_defer = nv_env_enabled("NV_OPT_AR_DEFER");
-    if (opt_ar_defer && ne <= GGML_CUDA_AR_LAMPORT_MAX_ELEMS && ggml_cuda_ar_ensure_lamport(p)) {
+    if (ne <= GGML_CUDA_AR_LAMPORT_MAX_ELEMS && ggml_cuda_ar_ensure_lamport(p)) {
         const int slot = (int) (p->lamport_seq % GGML_CUDA_AR_LAMPORT_SLOTS);
         for (int i = 0; i < 2; ++i) {
             if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {

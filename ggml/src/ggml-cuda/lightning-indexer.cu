@@ -1463,8 +1463,7 @@ bool ggml_cuda_lightning_indexer_fused_f16(
     }
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    static const bool opt_li_hfma2 = nv_opt_global() && nv_env_enabled("NV_OPT_LI_HFMA2");
-    if (!is_fp8 && opt_li_hfma2 && nv_is_130(cc) &&
+    if (!is_fp8 && nv_opt_global() && nv_is_130(cc) &&
             (k_src->nb[1] % 16) == 0 && ((uintptr_t) k_src->data % 16) == 0) {
         constexpr int WARPS_PER_BLOCK  = 4;
         constexpr int K_PER_HW         = 4;
