@@ -1465,4 +1465,15 @@
   - **Actionable takeaway**: moving 4-bit weight unpack from ALU (`PRMT`/`LOP3`) to a conflict-free SMEM `LDS.32` LUT can offload dequant onto the dual-issued MEM pipe during compute-bound `HFMA2` prefill (`pp`), preserving ALU issue slots.
   - **INT4 SWAR math-mix dead-end for LLM inference**: theoretical peak without packing overhead is `HFMA2 + DFMA (1:1)` `151.0 MAC/c` (`21.99 TOPS` W4A8) and `DFMA + XMAD (1:1)` `190.1 MAC/c` (`27.68 TOPS` W4A4), but decode (`tg`) is HBM2-bound and prefill (`pp`) uses float `NVFP4` (`E2M1`) where SWAR pack/flush + 64-bit register pressure erase the theoretical gain.
 
+## Multi-Model KV KLD Ladder & Max Context Ceilings (`2026-12-26`, `210_657b132`, `2x P100`)
+
+- **WikiText-2 paired KV KLD ladder (`-c 2048 --chunks 8 --top-k 0`, vs `f16/f16` base)**:
+  - `Qwen4-35B-A3B UD-Q4_K_XL` (`PPL 5.3161`): `f16/f8_e4m3` (`PPL 5.3265`, `MaxKLD 2.48`, `Top1 94.00%`), `f8/f8` (`5.3381`, `2.05`, `93.60%`), `q8_0/q8_0` (`5.3288`, `2.67`, `93.24%`), `f8/nvfp4` (`5.3577`, `4.62`, `93.18%`). **Verdict**: keep `f16/f16` (pinned RAM KV runs full `1M` at `14,747 MiB/GPU`, `165.3 t/s` `MTP n=2`, `1,750.7 t/s` pp).
+  - `3.8 Flash-Next` (`--chunks 6`, `PPL 4.3353`): `f8/f8` (`PPL 4.3445`, `MaxKLD 1.18`, `Top1 95.70%`). **Verdict**: keep `f16/f16` (pinned RAM KV + `incoai DFlash2 Q4_K_M n=3` `-devd CUDA0,CUDA1` fits `64k @ -ub 1024` `77.5 t/s` / `808.7 t/s` pp and `160k @ -ub 512` `75.8 t/s` / `736.2 t/s` pp; built-in `MTP` loads `blk.48` = `986 MB` onto GPU and OOMs even at `64k @ -ub 512` `-464 MiB`).
+  - `Qwen3.8-27B-NVFP4-QAD` (`PPL 5.0008`, `n_ctx_train=262,144`): `f16/f8_e4m3` (`5.0002`, `MaxKLD 0.309`, `Top1 98.84%`), **`f8/f8`** (`5.0046`, **`MaxKLD 0.381`**, **`Top1 98.75%`**), `q8_0/q8_0` (`5.0062`, `0.364`, `98.88%`), `f8/nvfp4` (`5.0078`, `0.552`, `97.86%`), `nvfp4/nvfp4` (`5.0075`, `2.806`, `97.48%` -> stop). **Verdict**: `f8_e4m3/f8_e4m3` fits full native `262k @ -ub 2048` (`14,873 MiB/GPU`, `MTP n=2` `89.1 t/s`); `f16/f16` fits `180k`.
+  - `Qwen3.8-27B-UD-Q6_K` (`PPL 5.0532`, worse base PPL than `NVFP4-QAD`): `f16/f8_e4m3` (`5.0542`, `MaxKLD 5.860`, `Top1 97.20%`), `f8/f8` (`5.0534`, `7.545`, `96.57%`), `q8_0/q8_0` (`5.0601`, `7.496`, `97.03%`). **Verdict**: `f16/f16` only (`96k` max at `15,595 MiB/GPU`, `128k` OOM `-490 MiB`; `tg256 35.58`, `tg128 35.86`, `pp2048 501.32`, `MTP n=2 63.1 t/s`).
+  - `Muse-Glimmer-1.5-30B-INT4-FQ4_256` (`n_ctx_train=1,048,576`, `DFlash2 n=4 -devd CUDA0,CUDA1`, `-ub 2048`): `1M` loads (`16,095 MiB/GPU`) but OOMs on `2k` prefill (`-892 MiB`); **`832k` (`851,968`) `f16/f16` PASS** with real `2k` prefill (`15,429 / 15,423 MiB`, `pp=456.0`, `tg=91.3 t/s`, ~`955 MiB/GPU` free) -- zero need for KV quantization.
+- **MTP depth (`n=2` vs `n=3`)**: `n=2` verified faster across all 3 MTP models (`Qwen4`, `27B-NVFP4` `89.1 vs 79.1 t/s`, `27B-UD-Q6_K` `63.1 vs 60.5 t/s`).
+
+
 

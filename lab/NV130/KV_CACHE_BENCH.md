@@ -87,3 +87,22 @@ Direct apples-to-apples check on `1x Tesla P100` (`CUDA_VISIBLE_DEVICES=0`, `Nan
 | `q8_0 / q4_0` | `0.054818` | `90.25%` | `5.720%` | **`29.98`** | **`752.25 t/s`** | `54.89 t/s` | `13.09 t/s` |
 
 - On pure full-attention `Nanbeige4.3-3B` (1x P100), native `sm_60` `HFMA2` `f8_e4m3/f8_e4m3` reaches **`37.57 t/s` at `d=32k`** -- **faster than `f16/f16` (`35.48 t/s`, +5.9%)**, **+40.0% faster than `q8_0/q8_0` (`26.84 t/s`)**, and **2.87x faster than `q8_0/q4_0` (`13.09 t/s`)** at half the KV VRAM, with virtually tied KLD (`0.0583` vs `0.0548`) and higher Top-1 (`90.43%` vs `90.25%`) than `q8_0/q4_0`.
+
+## Multi-Model KV KLD Ladder (`2026-12-26`, `bins/210_657b132`, `2x P100`)
+
+WikiText-2 paired KLD vs `f16/f16` (`-c 2048 --chunks 8 --top-k 0`, `3.8 Flash-Next` `--chunks 6`):
+
+| Model | Base PPL (`f16/f16`) | KV Pair | PPL(Q) | Max KLD | 99.9% KLD | Same Top-1 | Verdict |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: | :--- |
+| `Qwen4-35B-A3B UD-Q4_K_XL` | `5.3161` | `f16 / f8_e4m3` | `5.3265` | `2.48` | - | `94.00%` | Stop: keep `f16/f16` (pinned `1M`) |
+| `Qwen4-35B-A3B UD-Q4_K_XL` | `5.3161` | `f8_e4m3 / f8_e4m3` | `5.3381` | `2.05` | - | `93.60%` | Rejected |
+| `3.8 Flash-Next` | `4.3353` | `f8_e4m3 / f8_e4m3` | `4.3445` | `1.18` | - | `95.70%` | Stop: keep `f16/f16` (pinned `160k`) |
+| `Qwen3.8-27B-NVFP4-QAD` | `5.0008` | `f16 / f8_e4m3` | `5.0002` | `0.309` | `0.0488` | `98.84%` | Clean |
+| `Qwen3.8-27B-NVFP4-QAD` | `5.0008` | **`f8_e4m3 / f8_e4m3`** | `5.0046` | **`0.381`** | `0.0984` | **`98.75%`** | **Recommended (`262k @ -ub 2048`)** |
+| `Qwen3.8-27B-NVFP4-QAD` | `5.0008` | `q8_0 / q8_0` | `5.0062` | `0.364` | `0.0317` | `98.88%` | Clean (slower than `f8/f8`) |
+| `Qwen3.8-27B-NVFP4-QAD` | `5.0008` | `f8_e4m3 / nvfp4` | `5.0078` | `0.552` | `0.1468` | `97.86%` | Usable |
+| `Qwen3.8-27B-NVFP4-QAD` | `5.0008` | `nvfp4 / nvfp4` | `5.0075` | `2.806` | `0.3043` | `97.48%` | Stop |
+| `Qwen3.8-27B-UD-Q6_K` | `5.0532` | `f16 / f8_e4m3` | `5.0542` | `5.860` | `0.9150` | `97.20%` | Stop: `f16/f16` only (`96k` max) |
+| `Qwen3.8-27B-UD-Q6_K` | `5.0532` | `f8_e4m3 / f8_e4m3` | `5.0534` | `7.545` | `1.1020` | `96.57%` | Rejected |
+| `Muse-Glimmer-1.5 INT4` | - | `f16 / f16` | - | `0.000` | `0.0000` | `100.00%` | Fits `832k` (`15.4 GiB/GPU`, `-ub 2048`) |
+
