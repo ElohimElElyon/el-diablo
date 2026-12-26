@@ -1114,7 +1114,8 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos,
+        ggml_backend_t dev_backend) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     const bool dev_pool_cache = !ggml_backend_buffer_is_host(pool_cells->buffer);
     GGML_ASSERT(dev_pool_cache == !ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -1270,6 +1271,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             mem->kpool_dev_sentinel = -1;
             mem->kpool_dev_dummy    = -1;
         }
+        // Async pinned-ring upload for small <= 64 KiB incremental kpool updates (avoids 4 blocking
+        // cudaStreamSynchronize calls per target verify step on 2-GPU meta buffers).
+        auto upload_dev = [&](ggml_tensor * dst, const void * src, size_t off, size_t nbytes) {
+            if (dev_backend != nullptr && nbytes <= 64 * 1024) {
+                ggml_backend_tensor_set_async(dev_backend, dst, src, off, nbytes);
+            } else {
+                if (dev_backend != nullptr) {
+                    ggml_backend_synchronize(dev_backend);
+                }
+                ggml_backend_tensor_set(dst, src, off, nbytes);
+            }
+        };
         const uint32_t start = mem->kpool_dev_synced;
         const uint32_t n_delta = n_real - start;
         if (n_delta > 0) {
@@ -1283,9 +1296,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     didxs[(size_t) d*kpool + k] = (int32_t) sq.cells[j + k].second;
                 }
             }
-            ggml_backend_tensor_set(mem->kpool_dev_cells, dcells.data(),
+            upload_dev(mem->kpool_dev_cells, dcells.data(),
                 (size_t) start * sizeof(int32_t), (size_t) n_delta * sizeof(int32_t));
-            ggml_backend_tensor_set(mem->kpool_dev_idxs, didxs.data(),
+            upload_dev(mem->kpool_dev_idxs, didxs.data(),
                 (size_t) start * kpool * sizeof(int32_t), (size_t) n_delta * kpool * sizeof(int32_t));
             mem->kpool_dev_synced = n_real;
             if (mem->kpool_dev_pad_lo < n_real) {
@@ -1299,9 +1312,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t cnt = hi - lo;
             std::vector<int32_t> pcells(cnt, dummy_slot);
             std::vector<int32_t> pidxs((size_t) cnt * kpool, sentinel);
-            ggml_backend_tensor_set(mem->kpool_dev_cells, pcells.data(),
+            upload_dev(mem->kpool_dev_cells, pcells.data(),
                 (size_t) lo * sizeof(int32_t), (size_t) cnt * sizeof(int32_t));
-            ggml_backend_tensor_set(mem->kpool_dev_idxs, pidxs.data(),
+            upload_dev(mem->kpool_dev_idxs, pidxs.data(),
                 (size_t) lo * kpool * sizeof(int32_t), (size_t) cnt * kpool * sizeof(int32_t));
         };
         const bool pad_valid = (sentinel == mem->kpool_dev_sentinel) && (dummy_slot == mem->kpool_dev_dummy) &&

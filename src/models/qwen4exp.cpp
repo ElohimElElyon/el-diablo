@@ -740,7 +740,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, kpool_dev_backend);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -778,6 +778,7 @@ public:
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
     ggml_tensor * keep_i32      = nullptr; // I32 [n_sel + 1]      shared shape tensor for GGML_OP_TOP_K_MASK(I32)
 
+    ggml_backend_t kpool_dev_backend = nullptr;
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -820,6 +821,30 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_tensor * di = mctx_hyb->get_kpool_dev_idxs();
         inp->pool_cells = ggml_view_1d(ctx0, dc, n_pool, 0);
         inp->pool_idxs  = ggml_view_2d(ctx0, di, kpool, n_pool, di->nb[1], 0);
+        static const bool opt_kpool_async = []() {
+            const char * g = std::getenv("NV_OPT");
+            if (g != nullptr && std::strcmp(g, "0") == 0) {
+                return false;
+            }
+            const char * e = std::getenv("NV_OPT_KPOOL_ASYNC");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+        if (opt_kpool_async && dc->buffer != nullptr && sched != nullptr) {
+            ggml_backend_buffer_type_t dc_buft = ggml_backend_buffer_get_type(dc->buffer);
+            const int n_b = ggml_backend_sched_get_n_backends(sched);
+            for (int bi = 0; bi < n_b; ++bi) {
+                ggml_backend_t b = ggml_backend_sched_get_backend(sched, bi);
+                ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                if (ggml_backend_dev_buffer_type(dev) == dc_buft) {
+                    ggml_backend_dev_props props;
+                    ggml_backend_dev_get_props(dev, &props);
+                    if (props.caps.fast_async_host_input) {
+                        inp->kpool_dev_backend = b;
+                    }
+                    break;
+                }
+            }
+        }
     } else {
         inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
         inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);

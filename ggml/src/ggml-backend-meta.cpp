@@ -8,11 +8,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <map>
 #include <memory>
 #include <mutex>
@@ -2736,6 +2741,9 @@ struct ggml_backend_meta_context {
 
     // Persistent prelaunch worker thread for 2-GPU tensor-split subgraph 0 (avoids per-call
     // pthread create/join jitter and cold CUDA runtime TLS on backend 1).
+    // Uses a lock-free Dekker handshake + adaptive _mm_pause() spin (NV_OPT_META_SPIN_MS,
+    // default 25 ms) so active decode/MTP rounds wake in <1 us with zero futex overhead,
+    // while sleeping at 0% CPU when idle between requests.
     struct prelaunch_worker {
         std::thread             th;
         std::mutex              mtx;
@@ -2744,34 +2752,73 @@ struct ggml_backend_meta_context {
         std::atomic<bool>       has_work{false};
         std::atomic<bool>       done{true};
         std::atomic<bool>       stop{false};
+        std::atomic<bool>       worker_sleeping{false};
+        std::atomic<bool>       waiter_sleeping{false};
         ggml_backend_t          backend = nullptr;
         ggml_cgraph *           cgraph  = nullptr;
         ggml_status             status  = GGML_STATUS_SUCCESS;
+
+        static inline void cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        }
+
+        static int64_t spin_timeout_us() {
+            static const int64_t val = []() -> int64_t {
+                const char * e = std::getenv("NV_OPT_META_SPIN_MS");
+                if (e == nullptr || e[0] == '\0') {
+                    return 25000; // 25 ms covers tg128 (~7.5 ms), 27B (~19 ms), and MTP (~1-11 ms)
+                }
+                const int64_t ms = std::strtoll(e, nullptr, 10);
+                return ms > 0 ? ms * 1000 : 0;
+            }();
+            return val;
+        }
 
         void ensure_started() {
             if (th.joinable()) {
                 return;
             }
             th = std::thread([this]() {
+                const int64_t max_spin_us = spin_timeout_us();
                 for (;;) {
-                    // Brief spin before sleeping so consecutive MTP draft/verify calls wake in ~1 us.
-                    for (int s = 0; s < 2000 && !has_work.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire); ++s) {
-                        std::this_thread::yield();
+                    if (max_spin_us > 0 && !has_work.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire)) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        uint32_t it = 0;
+                        while (!has_work.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire)) {
+                            cpu_pause();
+                            if ((++it & 4095u) == 0) {
+                                const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - t0).count();
+                                if (dt >= max_spin_us) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     if (!has_work.load(std::memory_order_acquire)) {
                         std::unique_lock<std::mutex> lk(mtx);
-                        cv_work.wait(lk, [&]() { return stop.load(std::memory_order_acquire) || has_work.load(std::memory_order_acquire); });
+                        worker_sleeping.store(true, std::memory_order_seq_cst);
+                        if (!has_work.load(std::memory_order_seq_cst) && !stop.load(std::memory_order_seq_cst)) {
+                            cv_work.wait(lk, [&]() {
+                                return stop.load(std::memory_order_acquire) || has_work.load(std::memory_order_acquire);
+                            });
+                        }
+                        worker_sleeping.store(false, std::memory_order_release);
                         if (stop.load(std::memory_order_acquire) && !has_work.load(std::memory_order_acquire)) {
                             return;
                         }
                     }
                     status = ggml_backend_graph_compute_async(backend, cgraph);
                     has_work.store(false, std::memory_order_release);
-                    done.store(true, std::memory_order_release);
-                    {
+                    done.store(true, std::memory_order_seq_cst);
+                    if (waiter_sleeping.load(std::memory_order_seq_cst)) {
                         std::lock_guard<std::mutex> lk(mtx);
+                        cv_done.notify_one();
                     }
-                    cv_done.notify_one();
                 }
             });
         }
@@ -2782,29 +2829,33 @@ struct ggml_backend_meta_context {
             cgraph  = cg;
             status  = GGML_STATUS_SUCCESS;
             done.store(false, std::memory_order_release);
-            {
+            has_work.store(true, std::memory_order_seq_cst);
+            if (worker_sleeping.load(std::memory_order_seq_cst)) {
                 std::lock_guard<std::mutex> lk(mtx);
-                has_work.store(true, std::memory_order_release);
+                cv_work.notify_one();
             }
-            cv_work.notify_one();
         }
 
         ggml_status wait() {
-            for (int s = 0; s < 2000 && !done.load(std::memory_order_acquire); ++s) {
-                std::this_thread::yield();
+            for (int s = 0; s < 200000 && !done.load(std::memory_order_acquire); ++s) {
+                cpu_pause();
             }
             if (!done.load(std::memory_order_acquire)) {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv_done.wait(lk, [&]() { return done.load(std::memory_order_acquire); });
+                waiter_sleeping.store(true, std::memory_order_seq_cst);
+                if (!done.load(std::memory_order_seq_cst)) {
+                    cv_done.wait(lk, [&]() { return done.load(std::memory_order_acquire); });
+                }
+                waiter_sleeping.store(false, std::memory_order_release);
             }
             return status;
         }
 
         ~prelaunch_worker() {
             if (th.joinable()) {
+                stop.store(true, std::memory_order_seq_cst);
                 {
                     std::lock_guard<std::mutex> lk(mtx);
-                    stop.store(true, std::memory_order_release);
                 }
                 cv_work.notify_one();
                 th.join();
@@ -3543,8 +3594,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // mutex-guarded capture counter, thread-safe CUDA runtime).  Disable for
     // other configurations via NV_OPT_META_PRELAUNCH=0.
     static const bool meta_prelaunch = []() {
+        const char * g = std::getenv("NV_OPT");
+        if (g != nullptr && std::strcmp(g, "0") == 0) {
+            return false;
+        }
         const char * e = std::getenv("NV_OPT_META_PRELAUNCH");
-        return e != nullptr && std::strcmp(e, "0") != 0;
+        return e == nullptr || std::strcmp(e, "0") != 0;
     }();
     const bool prelaunch_first = meta_prelaunch && n_backends == 2 && backend_ctx->comm_ctx != nullptr;
 
