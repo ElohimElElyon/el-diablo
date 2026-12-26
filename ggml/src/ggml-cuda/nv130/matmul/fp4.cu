@@ -1,5 +1,4 @@
 #include "nv130/matmul/fp4.cuh"
-#include "nv130/autotune.cuh"
 #include "nv130/pad.cuh"
 #include "convert.cuh"
 #include "mmid.cuh"
@@ -2823,47 +2822,14 @@ bool ggml_cuda_mul_mat_fp4(
         const char * e = getenv("NV_OPT_REGY_MIN_N");
         return (e && e[0]) ? std::max<int64_t>(1, atol(e)) : 16;
     }();
-    static const int regy_force_ch = []() {
-        const char * e = getenv("NV_OPT_REGY_FORCE_CH");
-        return (e && e[0]) ? atoi(e) : -1;
-    }();
     static const int regy_sk_min_tiles = []() {
         const char * e = getenv("NV_OPT_REGY_SK_MIN_TILES");
         return (e && e[0]) ? std::max<int>(0, atoi(e)) : 224;
     }();
     static const bool regy_ypackc = nv_env_enabled("NV_OPT_YPACKC") && nv_env_enabled("NV_OPT_REGY_YPACKC");
 
-    static thread_local int tl_force_fp4_path = -1;
-    if (tl_force_fp4_path == -1 && regy_force_ch >= 0 && allow_fp16_acc && !is_mxfp4 && (ne00 % 256 == 0)) {
-        tl_force_fp4_path = (regy_force_ch == 0) ? 0 : ((regy_force_ch == 1) ? 2 : 1);
-        const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
-        tl_force_fp4_path = -1;
-        return ok;
-    }
-    if (tl_force_fp4_path == -1 && nv130_autotune::enabled() && allow_fp16_acc && !is_mxfp4 &&
-            ne11 >= regy_min_n && ne11 <= std::max<int64_t>(512, regy_max_n) && (ne00 % 256 == 0) && ctx.cublas_handle() != nullptr) {
-        const nv130_autotune::Key key{4, (int) src0->type, (int) ne01, (int) ne11, (int) ne00,
-                                      (has_gate ? 1 : 0) | (x_padded ? 2 : 0)};
-        const int def_ch = (ne11 > 256) ? 1 : ((ne11 >= 65) ? 0 : 2);
-        int best_ch = def_ch;
-        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
-                if (c == 0 && ne11 > regy_max_n) return false;
-                if (c == 2 && ne11 > 256) return false;
-                tl_force_fp4_path = c;
-                const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
-                tl_force_fp4_path = -1;
-                return ok;
-            });
-        }
-        tl_force_fp4_path = best_ch;
-        const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
-        tl_force_fp4_path = -1;
-        return ok;
-    }
-
     // Path 4 (N > regy_max_n, NVFP4): Chunked NVFP4->FP16 + cublasGemmEx (CUDA_R_16F)
-    if (allow_fp16_acc && ((tl_force_fp4_path == 1) || (tl_force_fp4_path == -1 && ne11 > regy_max_n)) &&
+    if (allow_fp16_acc && ne11 > regy_max_n &&
             ctx.cublas_handle() != nullptr && (ne00 % 2 == 0)) {
         const int M = (int) ne01;
         const int N = (int) ne11;
@@ -2986,8 +2952,7 @@ bool ggml_cuda_mul_mat_fp4(
     // Path 3-NEW (NVFP4): Exp/16-17 Reg-Y + .H0_H0/.H1_H1 + Stream-K / 2D data-parallel
     const bool fp4_regy_glu_small = has_gate && ne01 <= 4096 && ne11 >= std::max<int64_t>(16, regy_min_n) && ne11 <= 17;
     if (allow_fp16_acc && !is_mxfp4 &&
-            ((tl_force_fp4_path == 0 && ne11 >= 16 && ne11 <= std::max<int64_t>(2048, regy_max_n)) ||
-             (tl_force_fp4_path == -1 && (fp4_regy_glu_small || (ne11 >= std::max<int64_t>(65, regy_min_n) && ne11 <= regy_max_n)))) &&
+            (fp4_regy_glu_small || (ne11 >= std::max<int64_t>(65, regy_min_n) && ne11 <= regy_max_n)) &&
             (ne00 % 256 == 0)) {
         const int M = (int) ne01, N = (int) ne11, K = (int) ne00;
         const int lds = (int) (nb11 / sizeof(float));
@@ -3121,8 +3086,7 @@ bool ggml_cuda_mul_mat_fp4(
     const uint4 * y_q_ptr = nullptr;
     const float * y_d_ptr = nullptr;
     auto & glu_cache = s_fp4_glu_cache[ctx.device];
-    static const bool opt_b58 = nv_env_enabled("NV_OPT_FP4_B58");
-    const bool use_glu_cache = !is_mxfp4 && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 &&
+    const bool use_glu_cache = !is_mxfp4 && ne11 <= 8 && ctx.curr_stream_no == 0 &&
                                glu_cache.yq != nullptr &&
                                glu_cache.node == src1 && glu_cache.data == src1->data &&
                                (size_t) total_sub <= glu_cache.max_sub;
@@ -3374,7 +3338,7 @@ bool ggml_cuda_mul_mat_fp4(
                 CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
             }
             const dim3 grid_h2((unsigned int) h2_m_tiles, 1, (unsigned int) h2_split_k);
-            const bool pack_glu = has_gate && !use_gate_r1 && (h2_split_k == 1) && ne11 <= (opt_b58 ? 8 : 4) && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
+            const bool pack_glu = has_gate && !use_gate_r1 && (h2_split_k == 1) && ne11 <= 8 && ctx.curr_stream_no == 0 && (ne01 % 16) == 0 && ne01 <= 32768;
             uint4 * out_yq = nullptr;
             float * out_yd = nullptr;
             if (pack_glu) {

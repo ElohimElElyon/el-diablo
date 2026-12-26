@@ -645,13 +645,6 @@ static inline int nv_opt_fp8_regy_kc_mode() {
     }();
     return v;
 }
-static inline int nv_opt_fp8_regy_force_sk() {
-    static const int v = []() {
-        const char * e = std::getenv("NV_OPT_FP8_REGY_FORCE_SK");
-        return (e && e[0]) ? std::atoi(e) : -1; // -1=auto, 0=2D, 1=SK
-    }();
-    return v;
-}
 
 #if NV130
 static __device__ __forceinline__ void fp8_hfma2_h0h1(
@@ -1118,9 +1111,8 @@ static bool fp8_try_dense_regy_sm60(
     const int64_t ldc = dst->nb[1]  / sizeof(float);
     const int tiles_m = (M + 63) / 64;
     const int tiles_64x128 = tiles_m * ((N + 127) / 128);
-    const int force_sk = nv_opt_fp8_regy_force_sk();
-    const bool use_sk_small = (N <= 64) && ((force_sk == 1) || (force_sk < 0 && tiles_m < 168));
-    const bool use_sk_128   = (N > 64)  && ((force_sk == 1) || (force_sk < 0 && ((N <= 256) || (tiles_64x128 < nv_opt_fp8_regy_sk_min_tiles()))));
+    const bool use_sk_small = (N <= 64) && (tiles_m < 168);
+    const bool use_sk_128   = (N > 64)  && ((N <= 256) || (tiles_64x128 < nv_opt_fp8_regy_sk_min_tiles()));
 
     ggml_cuda_pool_alloc<half>  yh_buf(ctx.pool());
     ggml_cuda_pool_alloc<float> yd_buf(ctx.pool());
@@ -1406,12 +1398,11 @@ bool ggml_cuda_mul_mat_fp8_nv(
                         stride_w, stride_y, stride_d, 1);
                 }
             };
-            static const bool opt_fp8_b56 = nv_env_enabled("NV_OPT_FP8_B56");
             if (ne11 <= 4) {
                 launch_shfl(std::integral_constant<int, 4>{});
-            } else if (opt_fp8_b56 && ne11 == 5) {
+            } else if (ne11 == 5) {
                 launch_shfl(std::integral_constant<int, 5>{});
-            } else if (opt_fp8_b56 && ne11 == 6) {
+            } else if (ne11 == 6) {
                 launch_shfl(std::integral_constant<int, 6>{});
             } else {
                 launch_shfl(std::integral_constant<int, 8>{});

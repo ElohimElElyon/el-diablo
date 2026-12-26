@@ -1,5 +1,4 @@
 #include "nv130/matmul/quant.cuh"
-#include "nv130/autotune.cuh"
 #include "nv130/pad.cuh"
 #include "nv130/emu/no_int.cuh"
 #include "mmid.cuh"
@@ -2666,17 +2665,7 @@ static bool q6k_try_gemv_n1_sm60(
     };
 
     const int def_ch = can_sb_small ? 0 : 1;
-    int best_ch = def_ch;
-    if (nv130_autotune::enabled() && can_sb_small) {
-        const nv130_autotune::Key key{5, (int) src0->type, (int) ne01, (int) n_tok, (int) ne00,
-                                      (has_gate ? 1 : 0) | ((int) n_slots << 1)};
-        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            best_ch = nv130_autotune::select_or_tune(key, 2, def_ch, stream, [&](int c) {
-                return run_q6_ch(c, (float *) dst->data);
-            });
-        }
-    }
-    return run_q6_ch(best_ch, (float *) dst->data);
+    return run_q6_ch(def_ch, (float *) dst->data);
 }
 
 #if NV130
@@ -3558,17 +3547,7 @@ static bool qk_try_gemv_n1_sm60(
     };
 
     const int def_ch = can_sb_small ? 0 : ((!has_gate && ne01 >= 1024) ? 1 : 2);
-    int best_ch = def_ch;
-    if (nv130_autotune::enabled()) {
-        const nv130_autotune::Key key{3, (int) src0->type, (int) ne01, (int) n_tok, (int) ne00,
-                                      (has_gate ? 1 : 0) | ((int) n_slots << 1)};
-        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
-                return run_choice(c, (float *) dst->data);
-            });
-        }
-    }
-    return run_choice(best_ch, (float *) dst->data);
+    return run_choice(def_ch, (float *) dst->data);
 }
 
 // ---------------------------------------------------------------------------
@@ -6962,13 +6941,6 @@ static inline int nv_opt_regy_min_n() {
     }();
     return v;
 }
-static inline int nv_opt_regy_force_ch() {
-    static const int v = []() {
-        const char * e = getenv("NV_OPT_REGY_FORCE_CH");
-        return (e && e[0]) ? atoi(e) : -1;
-    }();
-    return v;
-}
 static inline int nv_opt_regy_sk_min_tiles() {
     static const int v = []() {
         const char * e = getenv("NV_OPT_REGY_SK_MIN_TILES");
@@ -7039,7 +7011,7 @@ static bool q4k_try_dense_regy_sm60(
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit,
         const void * w_ptr, const void * g_ptr) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
-    const int min_regy_n = (nv_opt_regy_force_ch() == 0) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    const int min_regy_n = std::max<int>(65, nv_opt_regy_min_n());
     if (N < min_regy_n || N > nv_opt_regy_max_n() || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
     const int lds = (int) (src1->nb[1] / sizeof(float));
@@ -7331,7 +7303,7 @@ static bool q8_0_try_dense_regy_sm60(
         const void * w_ptr, const void * g_ptr, bool x_padded) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
     const bool q8_glu_small = (gate != nullptr && M <= 6144 && N >= nv_opt_regy_min_n() && N <= 64);
-    const int min_regy_n = (nv_opt_regy_force_ch() == 0 || q8_glu_small) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    const int min_regy_n = q8_glu_small ? 16 : std::max<int>(65, nv_opt_regy_min_n());
     const int max_regy_n = (gate == nullptr && M <= 320 && K >= 2048) ? std::max<int>(512, nv_opt_regy_max_n()) : nv_opt_regy_max_n();
     if (N < min_regy_n || N > max_regy_n || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
@@ -7596,29 +7568,6 @@ bool ggml_cuda_mul_mat_q_hfma2(
                 return false;
         }
     };
-
-    const int force_ch = nv_opt_regy_force_ch();
-    if (force_ch == 2) {
-        return false;
-    }
-    if (force_ch == 0 || force_ch == 1) {
-        return run_dense_choice(force_ch, dst);
-    }
-
-    if (nv130_autotune::enabled() && ne11 >= 16 && ne11 <= nv_opt_regy_max_n() && (ne00 % 256) == 0) {
-        const nv130_autotune::Key key{1, (int) src0->type, (int) ne01, (int) ne11, (int) ne00,
-                                      (has_gate ? 1 : 0) | (x_padded ? 2 : 0)};
-        const bool q8_glu_win = (src0->type == GGML_TYPE_Q8_0 && has_gate && ne01 <= 6144 && ne11 >= nv_opt_regy_min_n() && ne11 <= 64);
-        const int def_ch = (ne11 >= 65 || q8_glu_win) ? 0 : 1;
-        int best_ch = def_ch;
-        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            best_ch = nv130_autotune::select_or_tune(key, 2, def_ch, stream, [&](int c) {
-                return run_dense_choice(c, dst);
-            });
-        }
-        if (run_dense_choice(best_ch, dst)) return true;
-        return run_dense_choice(1 - best_ch, dst);
-    }
 
     if (run_dense_choice(0, dst)) return true;
     return run_dense_choice(1, dst);
@@ -9038,7 +8987,7 @@ static bool q_try_dense_regy_all_sm60(
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit,
         const void * w_ptr, const void * g_ptr, bool x_padded) {
     const int M = (int) src0->ne[1], N = (int) src1->ne[1], K = (int) src0->ne[0];
-    const int min_regy_n = (nv_opt_regy_force_ch() == 0) ? 16 : (nv130_autotune::enabled() ? nv_opt_regy_min_n() : std::max<int>(65, nv_opt_regy_min_n()));
+    const int min_regy_n = std::max<int>(65, nv_opt_regy_min_n());
     if (N < min_regy_n || N > nv_opt_regy_max_n() || (K % 256) != 0) return false;
     cudaStream_t stream = ctx.stream();
     const int lds = (int) (src1->nb[1] / sizeof(float));
@@ -9873,19 +9822,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         }
     };
 
-    int best_ch = def_ch;
-    if (nv130_autotune::enabled()) {
-        const int tune_op = (n_eff >= 16) ? 6 : 2;
-        const int n_cand  = (n_eff >= 16) ? 4 : 3;
-        const nv130_autotune::Key key{tune_op, (int) src0->type, (int) ne01, (int) n_tokens, (int) ne00,
-                                      (has_gate ? 1 : 0) | ((int) ne02 << 2)};
-        if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            best_ch = nv130_autotune::select_or_tune(key, n_cand, def_ch, stream, [&](int c) {
-                return run_mmid_ch(c, (float *) dst->data);
-            });
-        }
-    }
-    return run_mmid_ch(best_ch, (float *) dst->data);
+    return run_mmid_ch(def_ch, (float *) dst->data);
 }
 
 // ---------------------------------------------------------------------------
