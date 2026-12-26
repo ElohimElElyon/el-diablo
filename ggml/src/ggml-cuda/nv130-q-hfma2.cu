@@ -2671,9 +2671,8 @@ static bool q6k_try_gemv_n1_sm60(
         const nv130_autotune::Key key{5, (int) src0->type, (int) ne01, (int) n_tok, (int) ne00,
                                       (has_gate ? 1 : 0) | ((int) n_slots << 1)};
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
             best_ch = nv130_autotune::select_or_tune(key, 2, def_ch, stream, [&](int c) {
-                return run_q6_ch(c, scratch.get());
+                return run_q6_ch(c, (float *) dst->data);
             });
         }
     }
@@ -3564,9 +3563,8 @@ static bool qk_try_gemv_n1_sm60(
         const nv130_autotune::Key key{3, (int) src0->type, (int) ne01, (int) n_tok, (int) ne00,
                                       (has_gate ? 1 : 0) | ((int) n_slots << 1)};
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
             best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
-                return run_choice(c, scratch.get());
+                return run_choice(c, (float *) dst->data);
             });
         }
     }
@@ -7618,11 +7616,8 @@ bool ggml_cuda_mul_mat_q_hfma2(
         const int def_ch = (ne11 >= 65 || q8_glu_win) ? 0 : 1;
         int best_ch = def_ch;
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
-            ggml_tensor dst_tmp = *dst;
-            dst_tmp.data = scratch.get();
             best_ch = nv130_autotune::select_or_tune(key, 2, def_ch, stream, [&](int c) {
-                return run_dense_choice(c, &dst_tmp);
+                return run_dense_choice(c, dst);
             });
         }
         if (run_dense_choice(best_ch, dst)) return true;
@@ -9889,9 +9884,8 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         const nv130_autotune::Key key{tune_op, (int) src0->type, (int) ne01, (int) n_tokens, (int) ne00,
                                       (has_gate ? 1 : 0) | ((int) ne02 << 2)};
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
             best_ch = nv130_autotune::select_or_tune(key, n_cand, def_ch, stream, [&](int c) {
-                return run_mmid_ch(c, scratch.get());
+                return run_mmid_ch(c, (float *) dst->data);
             });
         }
     }

@@ -1958,6 +1958,9 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
 }
 
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
+    if (w != nullptr && w == draft_output) {
+        w = model.output ? model.output : (cparams.ctx_other ? llama_get_model(cparams.ctx_other)->output : w);
+    }
     ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
     // weights shared from the target model
     if (s == nullptr && cparams.ctx_other) {
@@ -1967,6 +1970,9 @@ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
 }
 
 ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+    if (w != nullptr && w == draft_output) {
+        w = model.output ? model.output : (cparams.ctx_other ? llama_get_model(cparams.ctx_other)->output : w);
+    }
     ggml_tensor * s = w_scales ? w_scales->get_input(w) : nullptr;
     // weights shared from the target model
     if (s == nullptr && cparams.ctx_other) {
@@ -1978,15 +1984,18 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    ggml_tensor * w_meta = (w != nullptr && w == draft_output)
+            ? (model.output ? model.output : (cparams.ctx_other ? llama_get_model(cparams.ctx_other)->output : w))
+            : w;
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
-    ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    ggml_tensor * cur_mm = build_hadamard_input(w_meta, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }
 
-    prec_policy.apply(res, w);
+    prec_policy.apply(res, w_meta);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

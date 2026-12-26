@@ -2820,14 +2820,11 @@ bool ggml_cuda_mul_mat_fp4(
         const int def_ch = (ne11 > 256) ? 1 : ((ne11 >= 65) ? 0 : 2);
         int best_ch = def_ch;
         if (!nv130_autotune::Cache::instance().lookup(key, best_ch)) {
-            ggml_cuda_pool_alloc<float> scratch(ctx.pool(), ggml_nelements(dst));
-            ggml_tensor dst_tmp = *dst;
-            dst_tmp.data = scratch.get();
             best_ch = nv130_autotune::select_or_tune(key, 3, def_ch, stream, [&](int c) {
                 if (c == 0 && ne11 > regy_max_n) return false;
                 if (c == 2 && ne11 > 256) return false;
                 tl_force_fp4_path = c;
-                const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, &dst_tmp, weight_scale, gate, gate_scale, glu_op, glu_limit);
+                const bool ok = ggml_cuda_mul_mat_fp4(ctx, src0, src1, dst, weight_scale, gate, gate_scale, glu_op, glu_limit);
                 tl_force_fp4_path = -1;
                 return ok;
             });

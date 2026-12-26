@@ -197,3 +197,5 @@
 - `NV130`: `Qwen4` MTP `q8_0_hc_up_pre` (`BN=3` lacks prefetch `DO_PF=false`, 64 CTAs) & `hc_down_scale_silu_packed` (Phase 2C)
 - `NV130`: `common/sampling.cpp:430` grammar + backend sampling lossless fast path + `llama_sampler_meta_supported` standalone `greedy`
 - `NV130`: `q_hfma2_tiled_mmid_sm60` `BN=64` for large-ubatch (`-ub 2048`) MoE prefill (`1799 t/s`)
+- `NV130`: Replace `PRMT`/`LOP3` ALU 4-bit unpack with conflict-free SMEM `LDS.32` LUT in compute-bound `HFMA2` prefill GEMMs (`nv130-fq4.cu` `fq4_unpack8_prmt_h2x4`, `nv130-fp4.cu`, `nv130-q-hfma2.cu`) so dequant dual-issues on the MEM pipe (`2.24-2.28 w-ins/c`) instead of stealing `HFMA2` ALU issue slots
+

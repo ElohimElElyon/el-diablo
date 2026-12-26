@@ -3622,6 +3622,7 @@ void llama_context::ensure_draft_vocab_shortlist() {
         LLAMA_LOG_WARN("%s: failed to allocate %u-token draft output shortlist; using full vocab\n", __func__, n_sl);
         return;
     }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     const size_t row_bytes = model.output->nb[1];
     std::vector<uint8_t> full_rows(ggml_nbytes(model.output));
