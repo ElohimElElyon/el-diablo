@@ -4,7 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
-#include "nv130-fattn-gemm.cuh"
+#include "nv130/fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
 

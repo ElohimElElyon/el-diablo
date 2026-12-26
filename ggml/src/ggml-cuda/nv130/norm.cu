@@ -1,8 +1,8 @@
-#include "nv130-norm-fp4.cuh"
-#include "nv130-fp4.cuh"
+#include "nv130/norm.cuh"
+#include "nv130/matmul/fp4.cuh"
 #include "convert.cuh"
-#include "nv-pad.cuh"
-#include "no_int_hfma2.cuh"
+#include "nv130/pad.cuh"
+#include "nv130/emu/no_int.cuh"
 #include "unary.cuh"
 
 #include <cstdint>

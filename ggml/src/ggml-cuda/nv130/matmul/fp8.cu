@@ -1,7 +1,7 @@
-#include "nv130-fp8.cuh"
+#include "nv130/matmul/fp8.cuh"
 #include "convert.cuh"
 #include "mmid.cuh"
-#include "no_fp8.cuh"
+#include "nv130/emu/no_fp8.cuh"
 
 #include <algorithm>
 #include <cstdint>

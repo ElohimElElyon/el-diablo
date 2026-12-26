@@ -4,7 +4,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
-#include "no_fp4.cuh"
+#include "nv130/emu/no_fp4.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>

@@ -1,10 +1,10 @@
 // Compact chunked cuBLAS HGEMM FlashAttention for NV130 (sm_60 / Tesla P100) prefill.
 // Supports native F8_E4M3 (via on-the-fly chunk dequant using no_fp8.cuh) and F16 KV.
 
-#include "nv130-fattn-gemm.cuh"
+#include "nv130/fattn.cuh"
 #include "fattn-common.cuh"
-#include "no_fp4.cuh"
-#include "no_fp8.cuh"
+#include "nv130/emu/no_fp4.cuh"
+#include "nv130/emu/no_fp8.cuh"
 
 #include <algorithm>
 #include <cmath>

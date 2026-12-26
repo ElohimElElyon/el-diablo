@@ -1,5 +1,5 @@
 #include "common.cuh"
-#include "nv-pad.cuh"
+#include "nv130/pad.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"

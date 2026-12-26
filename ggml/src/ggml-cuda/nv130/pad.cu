@@ -1,4 +1,4 @@
-#include "nv-pad.cuh"
+#include "nv130/pad.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 

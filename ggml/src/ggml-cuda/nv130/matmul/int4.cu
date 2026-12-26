@@ -1,8 +1,8 @@
-#include "nv130-fq4.cuh"
-#include "nv130-fp4.cuh"
-#include "nv-chip.cuh"
-#include "nv-pad.cuh"
-#include "no_int_hfma2.cuh"
+#include "nv130/matmul/int4.cuh"
+#include "nv130/matmul/fp4.cuh"
+#include "nv-arch.cuh"
+#include "nv130/pad.cuh"
+#include "nv130/emu/no_int.cuh"
 
 #include <algorithm>
 #include <cmath>

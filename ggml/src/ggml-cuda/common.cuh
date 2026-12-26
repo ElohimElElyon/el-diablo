@@ -39,11 +39,11 @@
 #endif // defined(GGML_USE_HIP)
 
 #include "ggml-common.h"
-#include "nv-chip.cuh"
-#include "no_dp4a.cuh"
-#include "no_fp8.cuh"
-#include "no_fp4.cuh"
-#include "no_bf16.cuh"
+#include "nv-arch.cuh"
+#include "nv130/emu/no_dp4a.cuh"
+#include "nv130/emu/no_fp8.cuh"
+#include "nv130/emu/no_fp4.cuh"
+#include "nv130/emu/no_bf16.cuh"
 
 #define STRINGIZE_IMPL(...) #__VA_ARGS__
 #define STRINGIZE(...) STRINGIZE_IMPL(__VA_ARGS__)

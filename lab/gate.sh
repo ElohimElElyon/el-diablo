@@ -12,14 +12,14 @@ cmake --build "$BUILD" --target ggml-cuda test-backend-ops llama-bench llama-com
 
 echo "[2/3] Checking cuobjdump STACK:0 on CUDA objects ..."
 BAD_STACK=0
-for obj in "$BUILD"/ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/*.cu.o; do
+while IFS= read -r obj; do
     [ -e "$obj" ] || continue
     if cuobjdump --dump-resource-usage "$obj" | grep "STACK:" | grep -qv "STACK:0"; then
-        echo "FAIL: non-zero stack spill in $(basename "$obj")"
+        echo "FAIL: non-zero stack spill in ${obj#$BUILD/ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/}"
         cuobjdump --dump-resource-usage "$obj" | grep -B1 "STACK:" | grep -v "STACK:0" || true
         BAD_STACK=1
     fi
-done
+done < <(find "$BUILD/ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir" -name '*.cu.o')
 if [ "$BAD_STACK" -ne 0 ]; then
     exit 1
 fi

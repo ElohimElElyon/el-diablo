@@ -1,6 +1,6 @@
 #include "convert.cuh"
 #include "fp8.cuh"
-#include "nv130-fp8.cuh"
+#include "nv130/matmul/fp8.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
 

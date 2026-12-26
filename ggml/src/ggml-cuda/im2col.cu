@@ -1,5 +1,5 @@
 #include "im2col.cuh"
-#include "nv-chip.cuh"
+#include "nv-arch.cuh"
 
 #define MAX_GRIDDIM_Y 65535
 #define MAX_GRIDDIM_Z 65535
