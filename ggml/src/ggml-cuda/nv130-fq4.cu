@@ -651,7 +651,7 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
 //                     8w4r db for medium M, 4w1r MWPR for small M (<=256)
 //    - N=3..4 fused gate+up: 8w2r db zero-branch fast path (252 us, 272 GB/s!)
 // ============================================================================
-template <int BN, int NWARPS, int RPW, bool HAS_GATE, int MIN_CTA, bool CHECK_M, bool CHECK_N, bool DB_Y = true, bool SPLIT_AB = false>
+template <int BN, int NWARPS, int RPW, bool HAS_GATE, int MIN_CTA, bool CHECK_M, bool CHECK_N, bool DB_Y = true, bool SPLIT_AB = false, bool PUSH_PEER = false>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_db_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -662,7 +662,8 @@ static __global__ void fq4_smalln_pair_db_sm60(
         const float2  * __restrict__ yds,
         float         * __restrict__ D,
         int M, int N, int K, int nbd1_f,
-        ggml_glu_op glu_op, float glu_limit) {
+        ggml_glu_op glu_op, float glu_limit,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     static_assert(HAS_GATE || (RPW % 2 == 0), "RPW must be even when !HAS_GATE");
     constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
@@ -870,6 +871,8 @@ static __global__ void fq4_smalln_pair_db_sm60(
         __syncthreads();
     }
 
+    constexpr int CTA_ROWS = NWARPS * RPW;
+    float * s_peer = reinterpret_cast<float *>(sY);
     if (!CHECK_M || row0 < M) {
 #pragma unroll
         for (int p = 0; p < PAIRS; ++p) {
@@ -895,18 +898,34 @@ static __global__ void fq4_smalln_pair_db_sm60(
                         } else {
                             if (!CHECK_M || ra < M) D[(int64_t) c * nbd1_f + ra] = va;
                             if (!CHECK_M || rb < M) D[(int64_t) c * nbd1_f + rb] = vb;
+                            if constexpr (PUSH_PEER && !CHECK_M) {
+                                s_peer[c * CTA_ROWS + warp_id * RPW + 2 * p + 0] = va;
+                                s_peer[c * CTA_ROWS + warp_id * RPW + 2 * p + 1] = vb;
+                            }
                         }
                     }
                 }
             }
         }
     }
+    if constexpr (!HAS_GATE && PUSH_PEER && !CHECK_M) {
+        __syncthreads();
+        constexpr int Q_PER_ROW = CTA_ROWS >> 2;
+        const int total_q = N * Q_PER_ROW;
+        for (int idx = tid; idx < total_q; idx += NWARPS * 32) {
+            const int c = idx / Q_PER_ROW;
+            const int q = idx & (Q_PER_ROW - 1);
+            const float * sp = s_peer + c * CTA_ROWS + (q << 2);
+            reinterpret_cast<uint2 *>(peer_out + (int64_t) c * nbd1_f + (int64_t) blockIdx.x * CTA_ROWS)[q] =
+                nv130_ar_pack_f16_u2(sp[0], sp[1], sp[2], sp[3]);
+        }
+    }
 #else
-    GGML_UNUSED_VARS(W_qs, W_do, G_qs, G_do, yh, yds, D, M, N, K, nbd1_f, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_qs, W_do, G_qs, G_do, yh, yds, D, M, N, K, nbd1_f, glu_op, glu_limit, peer_out);
 #endif
 }
 
-template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false, bool HAS_GATE = true, bool CHECK_M = false>
+template <int BN, int NWARPS, int RPW, int MIN_CTA, bool FAST_SWIGLU = false, bool CHECK_N = false, bool HAS_GATE = true, bool CHECK_M = false, bool PUSH_PEER = false>
 __launch_bounds__(NWARPS * 32, MIN_CTA)
 static __global__ void fq4_smalln_pair_bt2_sm60(
         const uint8_t * __restrict__ W_qs,
@@ -917,7 +936,8 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         const float2  * __restrict__ yds,
         float         * __restrict__ D,
         int M, int N, int K, int nbd1_f,
-        ggml_glu_op glu_op, float glu_limit) {
+        ggml_glu_op glu_op, float glu_limit,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     static_assert(HAS_GATE || (RPW % 2 == 0), "RPW must be even when !HAS_GATE");
     constexpr int PAIRS = HAS_GATE ? RPW : (RPW / 2);
@@ -1206,6 +1226,8 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
         __syncthreads();
     }
 
+    constexpr int CTA_ROWS = NWARPS * RPW;
+    float * s_peer = reinterpret_cast<float *>(sY);
 #pragma unroll
     for (int p = 0; p < PAIRS; ++p) {
         const int r = HAS_GATE ? (row0 + p) : (row0 + 2 * p + is_B);
@@ -1229,12 +1251,27 @@ static __global__ void fq4_smalln_pair_bt2_sm60(
             } else {
                 if ((lane & 15) == 0 && (!CHECK_N || c < N) && (!CHECK_M || r < M)) {
                     D[(int64_t) c * nbd1_f + r] = v;
+                    if constexpr (PUSH_PEER && !CHECK_M) {
+                        s_peer[c * CTA_ROWS + warp_id * RPW + 2 * p + is_B] = v;
+                    }
                 }
             }
         }
     }
+    if constexpr (!HAS_GATE && PUSH_PEER && !CHECK_M) {
+        __syncthreads();
+        constexpr int Q_PER_ROW = CTA_ROWS >> 2;
+        const int total_q = N * Q_PER_ROW;
+        for (int idx = tid; idx < total_q; idx += NWARPS * 32) {
+            const int c = idx / Q_PER_ROW;
+            const int q = idx & (Q_PER_ROW - 1);
+            const float * sp = s_peer + c * CTA_ROWS + (q << 2);
+            reinterpret_cast<uint2 *>(peer_out + (int64_t) c * nbd1_f + (int64_t) blockIdx.x * CTA_ROWS)[q] =
+                nv130_ar_pack_f16_u2(sp[0], sp[1], sp[2], sp[3]);
+        }
+    }
 #else
-    GGML_UNUSED_VARS(W_qs, W_do, G_qs, G_do, yh, yds, D, M, N, K, nbd1_f, glu_op, glu_limit);
+    GGML_UNUSED_VARS(W_qs, W_do, G_qs, G_do, yh, yds, D, M, N, K, nbd1_f, glu_op, glu_limit, peer_out);
 #endif
 }
 
@@ -2174,6 +2211,17 @@ bool ggml_cuda_mul_mat_fq4(
                 X_ptr, p_yh, p_yds, (int) N, (int) K, nb11_f);
         }
 
+        auto try_claim_ar = [&](int64_t cta_rows) -> half * {
+            if (!has_gate && (M % cta_rows) == 0 && (int64_t) nbd1_f == M &&
+                    ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                    ctx.ar_push.node == dst && ctx.ar_push.ne == int64_t(M) * N &&
+                    (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+                ctx.ar_push.pushed = true;
+                return ctx.ar_push.peer;
+            }
+            return nullptr;
+        };
+
         if (N <= 2) {
             if (has_gate) {
                 if (N == 2 && (M % 32 == 0)) {
@@ -2200,13 +2248,25 @@ bool ggml_cuda_mul_mat_fq4(
                     W_ptr, W_do, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f);
             } else if (N == 2 && M <= 4096 && (M % 16 == 0)) {
-                fq4_smalln_pair_db_sm60<2, 4, 4, false, 6, false, false, true, true><<<(unsigned int) (M / 16), 128, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(16)) {
+                    fq4_smalln_pair_db_sm60<2, 4, 4, false, 6, false, false, true, true, true><<<(unsigned int) (M / 16), 128, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_db_sm60<2, 4, 4, false, 6, false, false, true, true, false><<<(unsigned int) (M / 16), 128, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (N == 2 && (M % 32 == 0)) {
-                fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, false, false, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(32)) {
+                    fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, false, false, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, false, false, true, true, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else {
                 dim3 grid((unsigned int) ((M + 31) / 32), 1);
                 fq4_smalln_pair_db_sm60<2, 8, 4, false, 3, true, true, true, true><<<grid, 256, 0, stream>>>(
@@ -2250,17 +2310,35 @@ bool ggml_cuda_mul_mat_fq4(
                     W_ptr, W_do, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f);
             } else if (exact_n4 && M <= 4096 && (M % 16 == 0)) {
-                fq4_smalln_pair_db_sm60<4, 4, 4, false, 3, false, false, true, true><<<(unsigned int) (M / 16), 128, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(16)) {
+                    fq4_smalln_pair_db_sm60<4, 4, 4, false, 3, false, false, true, true, true><<<(unsigned int) (M / 16), 128, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_db_sm60<4, 4, 4, false, 3, false, false, true, true, false><<<(unsigned int) (M / 16), 128, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (exact_n4 && (M % 32 == 0)) {
-                fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, false, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(32)) {
+                    fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, false, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, false, true, true, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (M % 32 == 0) {
-                fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(32)) {
+                    fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, true, true, true, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, false, true, true, true, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else {
                 fq4_smalln_pair_db_sm60<4, 8, 4, false, 2, true, true, true, true><<<(unsigned int) ((M + 31) / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
@@ -2308,33 +2386,63 @@ bool ggml_cuda_mul_mat_fq4(
                     W_ptr, W_do, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f);
             } else if (exact_n8 && M <= 4096 && (M % 16 == 0)) {
-                fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(16)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, false, false, false, true><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 2, 2, false, false, false, false, false><<<(unsigned int) (M / 16), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (exact_n8 && (M > 4096) && (M % 64 == 0)) {
-                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(64)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, false, true><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (exact_n8 && (M > 4096) && (M % 8 == 0)) {
                 fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, false, false, true><<<(unsigned int) ((M + 63) / 64), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (!exact_n8 && (M > 4096) && (M % 64 == 0)) {
-                fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(64)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, false, true><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, false, false><<<(unsigned int) (M / 64), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (!exact_n8 && (M > 4096) && (M % 8 == 0)) {
                 fq4_smalln_pair_bt2_sm60<8, 8, 8, 2, false, true, false, true><<<(unsigned int) ((M + 63) / 64), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
                     D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
             } else if (exact_n8 && (M % 32 == 0)) {
-                fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(32)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, false, false, false, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, false, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else if (M % 32 == 0) {
-                fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, true, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
-                    W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
-                    D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                if (half * ar_peer = try_claim_ar(32)) {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, true, false, false, true><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit, ar_peer);
+                } else {
+                    fq4_smalln_pair_bt2_sm60<8, 8, 4, 2, false, true, false, false, false><<<(unsigned int) (M / 32), 256, 0, stream>>>(
+                        W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
+                        D_ptr, (int) M, (int) N, (int) K, nbd1_f, glu_op, glu_limit);
+                }
             } else {
                 fq4_smalln_pair_db_sm60<8, 8, 4, false, 2, true, true, false, false><<<(unsigned int) ((M + 31) / 32), 256, 0, stream>>>(
                     W_ptr, W_do, nullptr, nullptr, yh_ptr, yds_ptr,
