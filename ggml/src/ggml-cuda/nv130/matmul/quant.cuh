@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 // GP100 (NV130, sm_60) subnormal HFMA2 GEMM/MMID for Q8_0/Q4_0/Q4_K/Q5_K/Q6_K/IQ4_XS/IQ4_NL/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ1_S/IQ1_M/Q2_0.
 static constexpr __host__ __device__ bool ggml_cuda_is_q_hfma2_type(ggml_type type) {

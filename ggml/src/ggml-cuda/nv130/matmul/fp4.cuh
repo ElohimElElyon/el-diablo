@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 // GP100 (NV130, sm_60) native HFMA2 NVFP4 / MXFP4 matrix multiplication.
 // Returns true if handled, false to fall back to generic MMVQ/MMQ/cuBLAS.

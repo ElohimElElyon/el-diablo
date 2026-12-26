@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 #include <cstdint>
 #include <cstring>
 

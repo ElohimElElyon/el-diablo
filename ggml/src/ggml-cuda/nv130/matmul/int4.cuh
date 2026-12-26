@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 // GP100 (NV130, sm_60) native HFMA2 GEMV/GEMM + fused GLU for GGML_TYPE_FQ4_256
 // (Muse-Glimmer-1.5 fractional_q4 gs=256: w = (q + o) * d, 4.125 bpw).

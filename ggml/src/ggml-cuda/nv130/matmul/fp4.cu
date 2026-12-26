@@ -4165,7 +4165,7 @@ bool ggml_cuda_mul_mat_id_fp4(
             const int si1 = (int) (ids->nb[1] / sizeof(int32_t));
             ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
                 (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn, si1, /*sis1=*/1, /*write_inverse=*/false,
-                (float *) dst->data, (int) ne0, (int) s1, (int) s2, stream);
+                (float *) dst->data, (int) ne0, (int) s1, (int) s2, GGML_TYPE_F32, stream);
 
             const dim3 grid_t((unsigned int) m_tiles, (unsigned int) ntj, 1);
             const size_t base_smem = (bn == 16) ? 5568u : 6784u;

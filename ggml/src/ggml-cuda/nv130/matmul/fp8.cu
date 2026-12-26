@@ -2456,7 +2456,7 @@ bool ggml_cuda_mul_mat_id_fp8_block128_nv(
             const int si1 = (int) (ids->nb[1] / sizeof(int32_t));
             ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
                 (int) n_experts, (int) n_tok, (int) n_ids, (int) src1->ne[1], bn, si1, /*sis1=*/1, /*write_inverse=*/false,
-                (float *) dst->data, (int) src0->ne[1], (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)), stream);
+                (float *) dst->data, (int) src0->ne[1], (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)), GGML_TYPE_F32, stream);
 
             const dim3 grid((unsigned int) ((src0->ne[1] + 15) / 16), (unsigned int) ntj, 1);
             if (has_gate) {

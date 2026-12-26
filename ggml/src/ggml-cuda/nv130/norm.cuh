@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 // NV130 (sm_60): Fused RMSNorm + Mul + NVFP4 activation even/odd pack.
 // Writes both standard F32 mul output (for any non-NVFP4 consumers) and

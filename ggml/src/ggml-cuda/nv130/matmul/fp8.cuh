@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 // NV130 (sm_60) native HFMA2 FP8 E4M3 GEMM (2 <= N <= 128) and
 // NV130/NV168 (sm_60/sm_75) scaled FP8 -> F16 cuBLAS HGEMM (N > 128).

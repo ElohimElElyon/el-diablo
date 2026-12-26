@@ -244,7 +244,7 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) :
             if (hparams.is_recr(il)) {
                 cur = build_layer_attn_linear(inp->get_recr(), cur, il);
             } else {
-                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il);
             }
 
             if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !extract_final_inp) {
@@ -289,7 +289,7 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) :
             if (hparams.is_recr(il)) {
                 cur = build_layer_attn_linear(inp->get_recr(), cur, il);
             } else {
-                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
+                cur = build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il);
             }
             mhc_res = mhc_merge(cur, mhc_res, post_a, comb_a, phys_il);
 

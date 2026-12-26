@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "nv130/common.cuh"
 
 bool nv130_try_top_k_radix(
         ggml_cuda_pool & pool,

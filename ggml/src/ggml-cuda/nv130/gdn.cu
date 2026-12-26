@@ -1,3 +1,4 @@
+#include "nv130/common.cuh"
 #include "nv130/gdn.cuh"
 
 #include <cstdint>
@@ -425,7 +426,7 @@ static __global__ void gdn_conv_small_n_f2_sm60(
         unsigned      n_ctas_per_qk,
         float         scale,
         const gdn_replay_args rep,
-        const ggml_cuda_ssm_conv_state conv) {
+        const ggml_cuda_ssm_conv_state<float> conv) {
 #if NV130
     constexpr int S_v            = 128;
     constexpr int NUM_WARPS      = 8;
@@ -751,7 +752,7 @@ static __global__ void gdn_conv_n1_f2_sm60(
         unsigned      n_ctas_per_qk,
         float         scale,
         const gdn_replay_args rep,
-        const ggml_cuda_ssm_conv_state conv) {
+        const ggml_cuda_ssm_conv_state<float> conv) {
 #if NV130
     constexpr int S_v            = 128;
     constexpr int NUM_WARPS      = 8;
@@ -2019,7 +2020,7 @@ bool ggml_cuda_op_gated_delta_net_conv_prologue(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_cuda_gated_delta_net_fused_cache & cache,
         const ggml_cuda_gated_delta_net_prologue & pro,
-        const ggml_cuda_ssm_conv_state & conv,
+        const ggml_cuda_ssm_conv_state<float> & conv,
         const ggml_tensor * conv_w) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!nv_opt_gdn_conv_fuse() || !nv_is_130(cc) || ctx.curr_stream_no != 0 || ctx.mcta_cnt == nullptr) {

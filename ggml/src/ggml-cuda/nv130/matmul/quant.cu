@@ -9518,7 +9518,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, (size_t) ntj_c * sizeof(ggml_cuda_mm_id_tile_spec), stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn_c, si1, /*sis1=*/1, /*write_inverse=*/false,
-            out_ptr, (int) ne0, (int) (nb1 / sizeof(float)), (int) (nb2 / sizeof(float)), stream);
+            out_ptr, (int) ne0, (int) (nb1 / sizeof(float)), (int) (nb2 / sizeof(float)), GGML_TYPE_F32, stream);
         const dim3 grid_c((unsigned int) m_tiles, (unsigned int) ntj_c, 1);
         const size_t dyn_smem = lut_smem;
 
