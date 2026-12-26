@@ -198,6 +198,106 @@ static __global__ void rms_norm_mul_fq4_pack_f32(
 #endif
 }
 
+// Multi-CTA (G=8, 4 warps/CTA) single-pass RMS_NORM + MUL + FQ4_256 Y-pack for n_blk <= 32.
+static __global__ void rms_norm_mul_fq4_pack_mcta_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ mul,
+        float       * __restrict__ dst,
+        uint4       * __restrict__ yh_out,
+        float2      * __restrict__ yds_out,
+        float       * __restrict__ part,
+        unsigned    * __restrict__ cnt,
+        const int ncols,
+        const float eps) {
+#if NV130
+    constexpr int G = 8;
+    const int gx    = blockIdx.x;
+    const int row   = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int n_blk = ncols >> 8;
+    const int b0    = (gx * n_blk) / G;
+    const int b1    = ((gx + 1) * n_blk) / G;
+    const int blk   = b0 + wid;
+    const bool ok   = (blk < b1);
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x   + int64_t(row) * ncols);
+    const float4 * m4 = reinterpret_cast<const float4 *>(mul);
+    float4       * d4 = reinterpret_cast<float4 *>(dst + int64_t(row) * ncols);
+
+    float4 vx0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 vx1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float ss = 0.0f;
+    const int idx4 = (blk << 6) + lane * 2;
+    if (ok) {
+        vx0 = x4[idx4 + 0];
+        vx1 = x4[idx4 + 1];
+        ss = (vx0.x * vx0.x + vx0.y * vx0.y + vx0.z * vx0.z + vx0.w * vx0.w)
+           + (vx1.x * vx1.x + vx1.y * vx1.y + vx1.z * vx1.z + vx1.w * vx1.w);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
+    __shared__ float sw[4];
+    __shared__ float s_scale;
+    if (lane == 0) {
+        sw[wid] = ss;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        part[row * G + gx] = (sw[0] + sw[1]) + (sw[2] + sw[3]);
+        __threadfence();
+        const unsigned old    = atomicAdd(&cnt[row], 1u);
+        const unsigned target = (old / (unsigned) G + 1u) * (unsigned) G;
+        while ((int) (*(volatile unsigned *) &cnt[row] - target) < 0) { }
+        __threadfence();
+        float tot = 0.0f;
+        for (int k = 0; k < G; ++k) {
+            tot += *(volatile float *) &part[row * G + k];
+        }
+        s_scale = rsqrtf(tot / (float) ncols + eps);
+    }
+    __syncthreads();
+    if (ok) {
+        const float scale = s_scale;
+        const float4 vm0 = m4[idx4 + 0];
+        const float4 vm1 = m4[idx4 + 1];
+        const float4 f0 = make_float4(scale * vx0.x * vm0.x, scale * vx0.y * vm0.y, scale * vx0.z * vm0.z, scale * vx0.w * vm0.w);
+        const float4 f1 = make_float4(scale * vx1.x * vm1.x, scale * vx1.y * vm1.y, scale * vx1.z * vm1.z, scale * vx1.w * vm1.w);
+        d4[idx4 + 0] = f0;
+        d4[idx4 + 1] = f1;
+
+        float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w)));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+        float sum_x = (f0.x + f0.y + f0.z + f0.w) + (f1.x + f1.y + f1.z + f1.w);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax  = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+            sum_x +=            __shfl_xor_sync(0xffffffffu, sum_x, off);
+        }
+        const int grp_g = row * n_blk + blk;
+        const bool use_v1 = (gridDim.y > 1);
+        if (lane == 0) {
+            yds_out[grp_g] = make_float2(amax * 16.0f, sum_x);
+        }
+        const float inv_lo = (amax > 1e-30f) ? ((use_v1 ? 32768.0f : 16384.0f) / amax) : 0.0f;
+        const float inv_hi = (amax > 1e-30f) ? ((use_v1 ?  2048.0f : 16384.0f) / amax) : 0.0f;
+        uint4 u;
+        *reinterpret_cast<half2 *>(&u.x) = __float22half2_rn(make_float2(f0.x * inv_lo, f1.x * inv_lo));
+        *reinterpret_cast<half2 *>(&u.y) = __float22half2_rn(make_float2(f0.z * inv_lo, f1.z * inv_lo));
+        *reinterpret_cast<half2 *>(&u.z) = __float22half2_rn(make_float2(f0.y * inv_hi, f1.y * inv_hi));
+        *reinterpret_cast<half2 *>(&u.w) = __float22half2_rn(make_float2(f0.w * inv_hi, f1.w * inv_hi));
+        const int sub_lane = lane >> 2;
+        const int wi       = lane & 3;
+        yh_out[int64_t(grp_g) * 32 + wi * 8 + sub_lane] = u;
+    }
+#else
+    GGML_UNUSED_VARS(x, mul, dst, yh_out, yds_out, part, cnt, ncols, eps);
+#endif
+}
+
 template <int MODE>
 static __global__ void act_fq4_pack_f32(
         const float * __restrict__ x,
@@ -366,17 +466,28 @@ bool ggml_cuda_try_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx,
         }
         float eps = 0.0f;
         memcpy(&eps, node->op_params, sizeof(float));
-        const dim3 grid(nrows, 1, 1);
-        const int block_size = (ncols >= 2048) ? 1024 : 256;
-        const size_t shmem = (block_size / WARP_SIZE) * sizeof(float);
-        if (block_size == 1024) {
-            rms_norm_mul_fq4_pack_f32<1024><<<grid, 1024, shmem, ctx.stream()>>>(
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        if (ctx.mcta_cnt != nullptr && ctx.mcta_part != nullptr &&
+                nrows <= 8 && n_blk >= 8 && n_blk <= 32 &&
+                nrows * 8 <= ggml_backend_cuda_context::MCTA_PART_FLOATS &&
+                nrows * 8 <= nsm * 2) {
+            const dim3 mgrid(8, (unsigned int) nrows, 1);
+            rms_norm_mul_fq4_pack_mcta_f32<<<mgrid, 128, 0, ctx.stream()>>>(
                 (const float *) rms_src->data, (const float *) mul_src->data, (float *) mul_node->data,
-                reinterpret_cast<uint4 *>(r_yh), r_yds, ncols, eps);
+                reinterpret_cast<uint4 *>(r_yh), r_yds, ctx.mcta_part, ctx.mcta_cnt, ncols, eps);
         } else {
-            rms_norm_mul_fq4_pack_f32<256><<<grid, 256, shmem, ctx.stream()>>>(
-                (const float *) rms_src->data, (const float *) mul_src->data, (float *) mul_node->data,
-                reinterpret_cast<uint4 *>(r_yh), r_yds, ncols, eps);
+            const dim3 grid(nrows, 1, 1);
+            const int block_size = (ncols >= 2048) ? 1024 : 256;
+            const size_t shmem = (block_size / WARP_SIZE) * sizeof(float);
+            if (block_size == 1024) {
+                rms_norm_mul_fq4_pack_f32<1024><<<grid, 1024, shmem, ctx.stream()>>>(
+                    (const float *) rms_src->data, (const float *) mul_src->data, (float *) mul_node->data,
+                    reinterpret_cast<uint4 *>(r_yh), r_yds, ncols, eps);
+            } else {
+                rms_norm_mul_fq4_pack_f32<256><<<grid, 256, shmem, ctx.stream()>>>(
+                    (const float *) rms_src->data, (const float *) mul_src->data, (float *) mul_node->data,
+                    reinterpret_cast<uint4 *>(r_yh), r_yds, ncols, eps);
+            }
         }
         return true;
     }

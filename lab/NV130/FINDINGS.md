@@ -1516,6 +1516,16 @@
   - **Gates**: `STACK:0` (`rope.cu.o` 175 fns, `quant.cu.o` 903 fns), `test-backend-ops` `ROPE` 714/714, `MUL_MAT q6_K` 118/118, `MUL_MAT_ID q6_K` 21/21 PASS, greedy `--temp 0` bit-exact on `3.8-FN`.
   - **Reverted dead-ends**: `q_mmid_regy64_sm60` `BN=32` (`Qwen4 pp512 1835 -> 1799 -2.0%`), `f16_hc_down NR=1/NW=4` (`+4.69 ms` in `nsys`), `f16_hc_up RPC=16` (`+3.00 ms` in `nsys`).
   - **Benchmark trap recorded**: `bins/NN_*/llama-bench` carries `RUNPATH=/home/el/projects/el-diablo/build-exp/bin`; always pass explicit `LD_LIBRARY_PATH="$dir"` during snapshot A/B comparisons.
+- **Muse-Glimmer-1.5 INT4 (`FQ4_256`) `pp5`/`tg128` & Meta 4-Slot Ring Fix (`219_*`, `2x P100`)**:
+  - **`ggml-backend-meta.cpp` (`N_COMPUTE_SLOTS = 5`)**: fixed `GGML_ASSERT(arr != nullptr)` crash during long `DFlash2 n=4` generation (`n_predict=256`). Because `stc_compute[stc_compute_index_next]` is pre-cleared on every `needs_rebuild`, `N_COMPUTE_SLOTS = 4` only retained 3 live slots while `llama_context::stc_ring_live` assumed 4 live slots; raising `N_COMPUTE_SLOTS` to `5` (`N_GRAPH_SLOTS + 1`) keeps all 4 cached graph slots live.
+  - **`nv130/matmul/int4.cu`**:
+    - Added exact `BN=5` (`10 KB` `sY`, `CHECK_N=false`, `USE_PG2` for even `PAIRS`, `MIN_CTA=3` at `REG:72` for `M <= 4096`) in `fq4_smalln_pair_bt2_sm60` and `fq4_smalln_mwpr_sm60<5, 4, 1>` for `N == 5` (`DFlash2 n=4` verify), eliminating `+60%` wasted work from padding `N=5` to `BN=8` (`ffn_gate+up 267.0 -> 197.8 us`, `ffn_down 89.2 -> 67.3 us`, `attn_q/gate 52.7 -> 43.3 us`, `attn_k/v 12.8 -> 10.5 us`).
+    - Added `N=1` `fq4_gemv_n1_mwpr_sm60` `RPW=1` for `M <= 512` (`attn_k/v 6.2 -> 5.2 us`), `RPW=8` for `M >= 2048` (`attn_q/gate 17.7 -> 17.5 us`), and fused epilogue `PUSH_PEER` (`nv130_ar_pack_f16_u2`, eliminating 104 standalone `ggml_cuda_ar_p2p_push_f32_to_f16` launches / `0.61 ms/tok`).
+  - **`nv130/norm.cu`**: added 8-CTA single-pass `rms_norm_mul_fq4_pack_mcta_f32` (`G=8`, 4 warps/CTA, `REG:30 STACK:0`) for `n_blk in [8, 32]` (`Muse tg128 +1.85%` standalone).
+  - **True `LD_LIBRARY_PATH` ABAB vs `218_a274065` (`Muse-Glimmer-1.5-30B FQ4_256`, `2x P100 250W -sm tensor`)**: **`pp5 144.34 -> 184.00 t/s (+27.48%, -7.47 ms/verify)`**, **`tg64 55.44 -> 57.90 (+4.44%)`**, **`tg128 55.45 -> 57.90 (+4.42%, +/-0.00)`**, `pp512 460.0 -> 459.8` (neutral). Live `llama-server` `DFlash2 n=4` (`n=64`, warm, `37/62` accepted, bit-exact): **`64.42 -> 74.61 t/s (+15.82%)`**; `n=256` runs cleanly at **`85.63 t/s`**.
+  - **Gates**: `STACK:0 LOCAL:0` (`int4.cu.o` 91 fns, `norm.cu.o` 215 fns), `test-backend-ops` `MUL_MAT fq4_256` 73/73 + `RMS_NORM` 121/121 PASS, greedy `--temp 0` bit-exact on `DFlash2 n=4` and prompts 2/3.
+  - **Reverted dead-ends**: single-CTA register-cached `rms_norm_mul_fq4_pack_f32<1024>` (`7.7 -> 7.9 us`, `+0.2 us` slower); `BN=5` `has_gate` `RPW=2 MIN_CTA=3` (`180.0` vs `RPW=4 182.0 t/s`).
+
 
 
 
