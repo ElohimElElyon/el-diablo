@@ -49,10 +49,10 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                                            bool                        require_ar = false);
 
 // NV130 (sm_60): Fused deferred P2P AllReduce add (Lamport -0.0 or event-fenced) + post-norm
-// RMS_NORM -> MUL -> ADD (Gemma/Muse residual pattern), eliminating standalone ar_p2p_add launches.
-bool ggml_cuda_try_ar_rms_norm_mul_add(ggml_backend_cuda_context & ctx,
-                                       const ggml_cgraph *         cgraph,
-                                       int                         i);
+// RMS_NORM -> MUL -> ADD (returns 2), optionally + pre-norm RMS_NORM -> MUL -> FQ4_256 pack (returns 4).
+int ggml_cuda_try_ar_rms_norm_mul_add(ggml_backend_cuda_context & ctx,
+                                      const ggml_cgraph *         cgraph,
+                                      int                         i);
 
 // NV130 (sm_60): 1-CTA-per-row (4 warps along K) Q8_0 super4 x Q8_1 GEMV for small-M large-K
 // matrices (e.g. Qwen4 hc_down_inject M=260, K=8192) that underfill 56 SMs with 4-row CTAs.

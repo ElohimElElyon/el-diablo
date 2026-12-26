@@ -3601,6 +3601,38 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
         }
+        // Sibling FQ4_256 multi-projection fusion on NV130: 2..4 adjacent MUL_MAT(FQ4_256, x) sharing src[1] (e.g. Q+K+V+gate).
+        if (nv_opt_fq4() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                !scaled_mm && node->src[0]->type == GGML_TYPE_FQ4_256 && node->src[1]->type == GGML_TYPE_F32 &&
+                node->src[1]->ne[1] == 1) {
+            if (i + 3 < cgraph->n_nodes) {
+                const ggml_op ops4[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out4[] = { i, i + 1, i + 2, i + 3 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 4, ops4, out4, 4) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, out4, 4) &&
+                        ggml_cuda_mul_mat_fq4_multi(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3])) {
+                    return 3;
+                }
+            }
+            if (i + 2 < cgraph->n_nodes) {
+                const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out3[] = { i, i + 1, i + 2 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 3) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 3) &&
+                        ggml_cuda_mul_mat_fq4_multi(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                    return 2;
+                }
+            }
+            if (i + 1 < cgraph->n_nodes) {
+                const ggml_op ops2[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+                const int out2[] = { i, i + 1 };
+                if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2) &&
+                        ggml_cuda_mul_mat_fq4_multi(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+                    return 1;
+                }
+            }
+        }
     }
 
     // mul_mat + add
@@ -3871,15 +3903,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
             const ggml_type wt = mm0->src[0]->type;
             const bool is_q8  = (wt == GGML_TYPE_Q8_0) && nv_opt_q() && ggml_get_src_scale(mm0, 0) == nullptr;
+            const bool is_fq4 = (wt == GGML_TYPE_FQ4_256) && nv_opt_fq4() && ggml_get_src_scale(mm0, 0) == nullptr;
             const bool is_f48 = (wt == GGML_TYPE_NVFP4 || wt == GGML_TYPE_F8_E4M3) && nv_opt_fp4() &&
                                 scale_ok(ggml_get_src_scale(mm0, 0));
-            if (!is_q8 && !is_f48) {
+            if (!is_q8 && !is_fq4 && !is_f48) {
                 continue;
             }
             const ggml_tensor * x_root = ggml_cuda_view_root(mm0->src[1]);
             int n_gathered = 1;
+            const int max_g = is_fq4 ? 4 : 3;
             const int max_k = std::min(i + 64, cgraph->n_nodes);
-            for (int k = i + 1; k < max_k && n_gathered < 3; ++k) {
+            for (int k = i + 1; k < max_k && n_gathered < max_g; ++k) {
                 ggml_tensor * cand = cgraph->nodes[k];
                 if (cand->op != GGML_OP_MUL_MAT || cand->type != GGML_TYPE_F32 ||
                         cand->src[0]->type != wt || cand->src[1] != mm0->src[1] ||
@@ -3888,7 +3922,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     continue;
                 }
                 const ggml_tensor * scale_b = ggml_get_src_scale(cand, 0);
-                if (is_q8 ? (scale_b != nullptr) : !scale_ok(scale_b)) {
+                if ((is_q8 || is_fq4) ? (scale_b != nullptr) : !scale_ok(scale_b)) {
                     continue;
                 }
                 if ((k + 1 < cgraph->n_nodes && cgraph->nodes[k + 1]->op == GGML_OP_GLU &&

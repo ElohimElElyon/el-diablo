@@ -12,3 +12,11 @@ bool ggml_cuda_mul_mat_fq4(
         const ggml_tensor * gate = nullptr,
         ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU,
         float glu_limit = 0.0f);
+
+// Fused multi-projection N=1 GEMV for 2..4 sibling FQ4_256 matrices sharing src1 (e.g. Muse Q+K+V+gate).
+bool ggml_cuda_mul_mat_fq4_multi(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * n0,
+        ggml_tensor * n1,
+        ggml_tensor * n2 = nullptr,
+        ggml_tensor * n3 = nullptr);

@@ -1533,6 +1533,13 @@
   - Live `llama-server` A/B vs `220_01779aa` (`--temp 0`, `n=256`, `2x P100 250W -sm tensor`):
     - **`Muse-Glimmer-1.5` (`DFlash2 n=4`)**: `code` **`73.23 -> 74.94 (+2.34%)`**, `prose` **`67.28 -> 69.05 (+2.63%)`**, `repo_edit` **`134.81 -> 247.58 t/s (+83.64%, 248/248 accepted, bit-exact)`**.
     - **`3.8-FN` (`DFlash2 n=3`)**: `code` **`70.02 -> 74.31 (+6.12%)`**, `prose` `69.93 -> 69.64 (-0.43%)`, `repo_edit` **`100.19 -> 212.12 t/s (+111.72%, 247/247 accepted, bit-exact)`**.
+- **Muse-Glimmer-1.5 `tg128` 60+ t/s push: 4-way `Q+K+V+gate` GEMV & 5-op AR+post-norm+add+pre-norm+FQ4 pack (`222_*`, `2x P100`)**:
+  - **`nv130/matmul/int4.cu` + `fusion.cu`**: added `GGML_TYPE_FQ4_256` (`max_g=4`) to the sibling gatherer in `ggml_cuda_fusion_add_alloc_deps` and added `fq4_gemv_n1_multi_mwpr_sm60<4, 8>` (`REG:64 STACK:0`) fusing `Q+K+V+attn_gate` (`M_total=4352`, `544` CTAs) into 1 launch on all 52/52 layers (`37.8 us` vs `45.4 us` separate).
+  - **`nv130/norm.cu` + `ggml-cuda.cu`**: added 8-CTA 5-op `ar_post_add_pre_norm_fq4_pack_mcta_f32` (`REG:42 STACK:0`, split `mcta_part` across two 8-CTA barriers) fusing `AR + post_norm + mul + add + pre_norm + mul + FQ4_256 Y-pack` on 102/104 layer boundaries (`9.8 us`; standalone `rms_norm_mul_fq4_pack_mcta_f32` launches cut `6,760 -> 130`, `ar_rms_norm_mul_add_mcta_f32` cut `6,695 -> 65`).
+  - **True `LD_LIBRARY_PATH` ABAB vs `221_6f1c28b` (`Muse-Glimmer-1.5 FQ4_256`, `2x P100 250W -sm tensor`)**: **`tg64 57.84 -> 60.34 t/s (+4.33%)`**, **`tg128 57.77 -> 60.34 t/s (+4.45%, +/-0.00)`**, **`pp5 182.13 -> 183.62 (+0.82%)`** (cumulative vs `218_a274065`: `tg128 55.44 -> 60.34 (+8.84%)`, `pp5 144.34 -> 183.62 (+27.21%)`). Live `DFlash2+ngram`: `code 72.81 -> 74.76 (+2.68%)`, `repo_edit 247.91 t/s` (`248/248` accepted, bit-exact).
+  - **Gates**: `STACK:0 LOCAL:0` (`int4.cu.o` 92 fns, `norm.cu.o` 216 fns), `test-backend-ops` `MUL_MAT fq4_256` 73/73 + `RMS_NORM` 121/121 PASS.
+  - **Reverted dead-ends**: 1-warp-per-RPW `fq4_gemv_n1_sm60` (`REG:80`, regressed `57.87 -> 52.60 t/s` due to lost HBM2 row-buffer locality); `NWARPS=2` on `attn_out` (`K=2048`, `22.8 us` vs `21.1 us` at `NWARPS=4`).
+
 
 
 

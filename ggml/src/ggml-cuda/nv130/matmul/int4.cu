@@ -657,6 +657,97 @@ static __global__ void fq4_gemv_n1_mwpr_sm60(
 #endif
 }
 
+struct fq4_multi_desc {
+    const uint8_t * W_qs[4];
+    const half2   * W_do[4];
+    float         * D[4];
+    int             row_end[4];
+    int             n_mats;
+};
+
+template <int NWARPS, int RPW>
+__launch_bounds__(NWARPS * 32)
+static __global__ void fq4_gemv_n1_multi_mwpr_sm60(
+        fq4_multi_desc desc,
+        const uint4   * __restrict__ yh,
+        const float2  * __restrict__ yds,
+        int K) {
+#if NV130
+    __shared__ float smem_u[NWARPS][RPW];
+
+    const int g_row0 = blockIdx.x * RPW;
+    const uint8_t * W_qs = desc.W_qs[0];
+    const half2   * W_do = desc.W_do[0];
+    float         * D    = desc.D[0];
+    int row0 = g_row0;
+    if (g_row0 >= desc.row_end[0]) {
+        if (desc.n_mats > 2 && g_row0 >= desc.row_end[1]) {
+            if (desc.n_mats > 3 && g_row0 >= desc.row_end[2]) {
+                W_qs = desc.W_qs[3]; W_do = desc.W_do[3]; D = desc.D[3]; row0 = g_row0 - desc.row_end[2];
+            } else {
+                W_qs = desc.W_qs[2]; W_do = desc.W_do[2]; D = desc.D[2]; row0 = g_row0 - desc.row_end[1];
+            }
+        } else {
+            W_qs = desc.W_qs[1]; W_do = desc.W_do[1]; D = desc.D[1]; row0 = g_row0 - desc.row_end[0];
+        }
+    }
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int n_blk   = K >> 8;
+    const uint32_t row_qs_stride = (uint32_t) (K >> 1);
+    const int blk_lane = warp_id * 4 + (lane >> 3);
+    const int sub_lane = lane & 7;
+    const int blk_step = NWARPS * 4;
+    const float off_mask = (sub_lane == 0) ? 1.0f : 0.0f;
+
+    const uint8_t * w_base = W_qs + (int64_t) row0 * row_qs_stride + (sub_lane << 4);
+    const half2   * d_base = W_do + (int64_t) row0 * n_blk;
+
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (int b = blk_lane; b < n_blk; b += blk_step) {
+        const uint4 y0 = __ldg(&yh[b * 32 + sub_lane + 0]);
+        const uint4 y1 = __ldg(&yh[b * 32 + sub_lane + 8]);
+        const uint4 y2 = __ldg(&yh[b * 32 + sub_lane + 16]);
+        const uint4 y3 = __ldg(&yh[b * 32 + sub_lane + 24]);
+        const float2 ds = __ldg(&yds[b]);
+        const float ds_off = ds.y * off_mask;
+        const uint32_t b_off = (uint32_t) b << 7;
+
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const uint4 q4 = __ldcs(reinterpret_cast<const uint4 *>(w_base + (uint32_t) r * row_qs_stride + b_off));
+            const float2 dof = __half22float2(__ldcs(&d_base[r * n_blk + b]));
+            const half2 s = fq4_dot32_eo(q4, y0, y1, y2, y3);
+            const float2 sf = __half22float2(s);
+            acc[r] = fmaf(dof.x, fmaf(sf.x + sf.y, ds.x, dof.y * ds_off), acc[r]);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) smem_u[warp_id][r] = v;
+    }
+    __syncthreads();
+    if (warp_id == 0 && lane < RPW) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NWARPS; ++w) v += smem_u[w][lane];
+        D[row0 + lane] = v;
+    }
+#else
+    GGML_UNUSED_VARS(desc, yh, yds, K);
+#endif
+}
+
 // ============================================================================
 // 2. Small-N Paired-Row Subnormal HFMA2 GEMM (N = 2..4 planar, single & fused gate+up)
 //    Double-buffered 4-block sY with lean half2 offset folding (NMSE=1.8e-6).
@@ -2802,6 +2893,105 @@ bool ggml_cuda_mul_mat_fq4(
     return true;
 }
 
+bool ggml_cuda_mul_mat_fq4_multi(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * n0,
+        ggml_tensor * n1,
+        ggml_tensor * n2,
+        ggml_tensor * n3) {
+    if (!nv_opt_fq4()) return false;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!nv_is_130(cc)) return false;
+
+    ggml_tensor * nodes[4] = { n0, n1, n2, n3 };
+    int n_mats = 0;
+    for (int k = 0; k < 4 && nodes[k] != nullptr; ++k) n_mats++;
+    if (n_mats < 2) return false;
+
+    const ggml_tensor * src1 = n0->src[1];
+    if (src1->type != GGML_TYPE_F32 || src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) return false;
+    if (!ggml_is_contiguous(src1)) return false;
+    const int64_t K = src1->ne[0];
+    if (K <= 0 || (K % QK_FQ4_256) != 0) return false;
+
+    fq4_multi_desc desc{};
+    desc.n_mats = n_mats;
+    int total_m = 0;
+    cudaStream_t stream = ctx.stream();
+
+    for (int k = 0; k < n_mats; ++k) {
+        ggml_tensor * dst = nodes[k];
+        if (dst->src[1] != src1 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) return false;
+        if (ctx.ar_push.node == dst) return false;
+        const ggml_tensor * src0 = dst->src[0];
+        if (src0->type != GGML_TYPE_FQ4_256 || !ggml_is_contiguous(src0)) return false;
+        if (src0->ne[0] != K || src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+        const int64_t M = src0->ne[1];
+        if (M <= 0 || (M % 8) != 0) return false;
+        if (dst->ne[0] != M || dst->ne[1] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return false;
+        bool w_planar = false;
+        const uint8_t * W_qs = static_cast<const uint8_t *>(ggml_cuda_get_padded_weight(src0, stream, &w_planar));
+        if (!w_planar) return false;
+        const int64_t total_blocks = M * (K / QK_FQ4_256);
+        const half2 * W_do = reinterpret_cast<const half2 *>(W_qs + (size_t) total_blocks * 128);
+        desc.W_qs[k]    = W_qs;
+        desc.W_do[k]    = W_do;
+        desc.D[k]       = reinterpret_cast<float *>(dst->data);
+        total_m        += (int) M;
+        desc.row_end[k] = total_m;
+    }
+
+    const int n_blk = (int) (K / QK_FQ4_256);
+    const size_t yh_bytes  = (size_t) n_blk * 32 * sizeof(uint4);
+    const size_t yds_bytes = (size_t) n_blk * sizeof(float2);
+    ggml_cuda_pool_alloc<uint4>  yh_alloc(ctx.pool());
+    ggml_cuda_pool_alloc<float2> yds_alloc(ctx.pool());
+    const uint4  * yh_ptr  = nullptr;
+    const float2 * yds_ptr = nullptr;
+    bool need_pack = true;
+    {
+        const void   * c_yh  = nullptr;
+        const float2 * c_yds = nullptr;
+        if (ctx.y_pack_cache_find(src1->data, ggml_backend_cuda_context::Y_PACK_FMT_FQ4_EO,
+                K, 1, 1, src1->nb[1], 0, c_yh, c_yds)) {
+            yh_ptr    = reinterpret_cast<const uint4 *>(c_yh);
+            yds_ptr   = c_yds;
+            need_pack = false;
+        } else {
+            int      slot  = -1;
+            void   * r_yh  = nullptr;
+            float2 * r_yds = nullptr;
+            if (ctx.y_pack_cache_reserve(src1, src1->data, ggml_backend_cuda_context::Y_PACK_FMT_FQ4_EO,
+                    K, 1, 1, src1->nb[1], 0, yh_bytes, yds_bytes, slot, r_yh, r_yds)) {
+                yh_ptr  = reinterpret_cast<const uint4 *>(r_yh);
+                yds_ptr = r_yds;
+            }
+        }
+    }
+    if (need_pack) {
+        uint4  * p_yh  = nullptr;
+        float2 * p_yds = nullptr;
+        if (yh_ptr != nullptr) {
+            p_yh  = const_cast<uint4 *>(yh_ptr);
+            p_yds = const_cast<float2 *>(yds_ptr);
+        } else {
+            yh_alloc.alloc((size_t) n_blk * 32);
+            yds_alloc.alloc((size_t) n_blk);
+            p_yh    = yh_alloc.get();
+            p_yds   = yds_alloc.get();
+            yh_ptr  = p_yh;
+            yds_ptr = p_yds;
+        }
+        const int nb11_f = (int) (src1->nb[1] / sizeof(float));
+        const int pack_thr = n_blk * 32;
+        fq4_pack_y_eo_sm60<<<(pack_thr + 127) / 128, 128, 0, stream>>>(
+            reinterpret_cast<const float *>(src1->data), p_yh, p_yds, 1, (int) K, nb11_f);
+    }
+
+    fq4_gemv_n1_multi_mwpr_sm60<4, 8><<<total_m / 8, 128, 0, stream>>>(desc, yh_ptr, yds_ptr, (int) K);
+    return true;
+}
+
 #else
 
 bool ggml_cuda_mul_mat_fq4(
@@ -2813,6 +3003,16 @@ bool ggml_cuda_mul_mat_fq4(
         ggml_glu_op glu_op,
         float glu_limit) {
     GGML_UNUSED_VARS(ctx, src0, src1, dst, gate, glu_op, glu_limit);
+    return false;
+}
+
+bool ggml_cuda_mul_mat_fq4_multi(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor * n0,
+        ggml_tensor * n1,
+        ggml_tensor * n2,
+        ggml_tensor * n3) {
+    GGML_UNUSED_VARS(ctx, n0, n1, n2, n3);
     return false;
 }
 
