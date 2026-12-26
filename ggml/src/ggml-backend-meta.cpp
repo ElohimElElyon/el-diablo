@@ -676,10 +676,10 @@ struct ggml_backend_meta_buffer_context {
     // Most tensors can simply be stored statically in their own buffer.
     // Externally created views however also need a mapping to simple tensors but they use the buffer of the view source.
     // If external views are simply using that buffer they will slowly deplete its memory.
-    // Current solution: rotating set of 4 "compute" containers to hold external views across 4 cached graph slots.
+    // Current solution: rotating set of 5 "compute" containers (4 live cached graph slots + 1 pre-cleared next slot).
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
-    static constexpr size_t N_COMPUTE_SLOTS = 4;
+    static constexpr size_t N_COMPUTE_SLOTS = 5;
     ggml_backend_meta_simple_tensor_container stc_static;
     std::array<ggml_backend_meta_simple_tensor_container, N_COMPUTE_SLOTS> stc_compute;
     int stc_compute_index      = 0;
@@ -2639,6 +2639,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
         ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
         ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
     }};
 
     size_t max_size = 0;
@@ -2671,6 +2672,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
     };
     ggml_backend_meta_simple_tensor_container stc_static(params_static, n_simple_bufts);
     std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_COMPUTE_SLOTS> stc_compute_arr = {{
+        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
         ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
         ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
         ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
