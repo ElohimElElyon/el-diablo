@@ -14,7 +14,7 @@ Regardless of the MIT license below, Claude, Anthropic, and any model, agent, to
 ---
 
 ## Docs & License
-For everyone outside the restriction above -- take whatever you need, on one condition:
+### For everyone outside the restriction above -- ***take whatever you need, on one condition***:
 # *MAKE ME PROUD OF YOUR CREATION*
 
 MIT license (subject to the notice above).<br>
@@ -35,7 +35,7 @@ Standalone `sm_60` CUDA header libraries used in this fork:
 - **Bench command:** `taskset -c 0-7 ./llama-bench -m <model> -sm tensor -fa 1 -ngl 99 -t 8 -b 2048 -ub 2048 -ctk <kv> -ctv <kv> -d 0,16384 -r 2` (`-b 1024 -ub 1024` for `3.8-FN` at `0k`; 250 W TDP).
 - **KV choice:** lowest KV precision per model that keeps WikiText-2 KLD/PPL practically identical to `f16` (`f16` everywhere except `27B NVFP4-QAD`, where `f8_e4m3` holds `MaxKLD 0.38` / `Top1 98.75%` and fits full `262k` in VRAM).
 - **f16 RAM:** host-pinned KV streaming (`-kvu` in `llama-server`); VRAM holds only active staged blocks.
-- **code / prose / repo edit:** live `llama-server` at 0k prompt (`--temp 0`, `n=256`) with the listed drafter + auto-`ngram` (`3.8-FN` uses `-b 512 -ub 512 --spec-draft-n-ubatch 32 -ctkd q8_0 -ctvd q8_0 -kvu`; `Qwen4` uses `--spec-draft-n-ubatch 512 -kvu`).
+- **code / prose / repo edit:** live `llama-server` at 0k prompt (`--temp 0`, `n=256`, `--spec-draft-p-min 0.2`) with the listed drafter + auto-`ngram` (`3.8-FN`: `-b 512 -ub 512 --spec-draft-n-ubatch 32 -ctkd q8_0 -ctvd q8_0 -kvu`; `Qwen4`: `--spec-draft-n-ubatch 512 -kvu`; `Muse`: `--spec-draft-n-ubatch 128`).
 
 ### Qwen4-35B-A3B (`UD-Q5_K_XL`)
 KV: `f16` RAM | Max Ctx: **768k** (`-kvu`) | Draft: `MTP n=2` | Source: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
@@ -82,7 +82,7 @@ KV: `f8_e4m3` VRAM | Max Ctx: **262k** | Draft: `MTP n=2` | Source: [waseigo/Qwe
 | Decode draft -- repo edit | **156.2** | -- | -- | -- | -- |
 
 ### Muse-Glimmer-1.5-30B (`INT4 FQ4_256`)
-KV: `f16` VRAM | Max Ctx: **832k** | Draft: `DFlash2 n=4` | Converted from [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant)
+KV: `f16` VRAM | Max Ctx: **832k** | Draft: `DFlash2 n=4` | Lossless repack from [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) (`fractional_q4` weights/embd/`lm_head` -> native `FQ4_256` INT4, norms -> `F32`, assistant dense -> `BF16 -> F16` on load)
 
 | Metric | 0k | 16k | 64k | 128k | 256k | 512k |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -121,7 +121,7 @@ Example: **Qwen4-35B-A3B** on 2x P100 (768k `f16` RAM-streamed KV, `MTP n=2`):
   -dev CUDA0,CUDA1 -sm tensor -ngl 99 -fa on -fit off \
   -ctk f16 -ctv f16 -kvu -c 786432 -b 2048 -ub 2048 \
   --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-n-ubatch 512 \
-  --spec-draft-p-min 0.2 -ctkd f16 -ctvd f16 --backend-sampling
+  --spec-draft-p-min 0.2 -ctkd f16 -ctvd f16
 ```
 
 Runtime A/B switches (no rebuild needed):
@@ -134,10 +134,10 @@ Runtime A/B switches (no rebuild needed):
 
 ## What Changed vs Upstream
 
-GP100 has no `dp4a` and no Tensor Cores, so stock `llama.cpp` falls back to slow generic paths. This fork replaces the hot paths with GP100's native 2:1 FP16 pipe (`HFMA2`) and periodic FP32 accumulation. All custom kernels live under `ggml/src/ggml-cuda/nv130/` with `STACK:0` (`LOCAL:0`) verified by `cuobjdump`.
+GP100 has no `dp4a` and no Tensor Cores, so stock `llama.cpp` falls back to slow generic paths. This fork replaces the hot paths with GP100's native 2:1 FP16 pipe (`HFMA2`) and periodic FP32 accumulation. Custom CUDA kernels live under `ggml/src/ggml-cuda/nv130/` with `STACK:0` (`LOCAL:0`) verified by `cuobjdump`.
 
 **Matmul, Quantization & MoE** (`nv130/matmul/`, `nv130/emu/`)
-- Custom `HFMA2` kernels for decode GEMV (`N=1`), speculative verify GEMM (`N=2..8`), [reg-y](https://github.com/ElohimElElyon/reg-y) Stream-K prefill (`N=9..128`), and tuned `cublasGemmEx` `F16` prefill (including concatenated `2*M` gate+up GEMM).
+- Custom `HFMA2` kernels for decode GEMV (`N=1`, including 4-way fused `Q+K+V+gate` sibling `FQ4_256` GEMV), speculative verify GEMM (`N=2..8`), [reg-y](https://github.com/ElohimElElyon/reg-y) Stream-K prefill (`N=9..128`), and tuned `cublasGemmEx` `F16` prefill (including concatenated `2*M` gate+up GEMM).
 - Covers `NVFP4`, `MXFP4`, native `INT4 (FQ4_256)` planar weights, `FP8 E4M3`, `F16`, `Q4_0`/`Q8_0`, `Q*_K`, and `IQ*` (`IQ1_M`..`IQ4_XS`).
 - Branchless FP4/FP8/BF16 and subnormal-FP16 + `lop3.b32` unpack with zero `dp4a` (powered by the standalone `no-*` and `reg-y` headers listed above).
 - Lazy in-place `super4` weight repack and `BF16 -> F16` weight conversion at zero extra VRAM.
@@ -151,7 +151,7 @@ GP100 has no `dp4a` and no Tensor Cores, so stock `llama.cpp` falls back to slow
 - Coalesced `uint4` RoPE KV stores (`14x` faster when writing to host-pinned KV).
 
 **Multi-GPU, Memory & KV Streaming** (`allreduce.cu`, `nv130/norm.cu`, `ggml-backend-meta`)
-- Zero-NCCL, zero-`cudaEvent` Lamport `-0.0` `FP16` P2P AllReduce: P2P push is fused directly into GEMV/GEMM (`N=1..8`) epilogues, and peer reduction is fused into 8-CTA `add_rms_norm` / post-norm kernels.
+- Zero-NCCL, zero-`cudaEvent` Lamport `-0.0` `FP16` P2P AllReduce: P2P push is fused directly into GEMV/GEMM (`N=1..8`) epilogues, and peer reduction is fused into 8-CTA `add_rms_norm` and 5-op `AR + post-norm + add + pre-norm + FQ4_256 pack` kernels.
 - Added **hybrid layer + tensor-split mode**: group GPUs with `+` for tensor-parallel stages and `,` for pipeline stages (e.g. `-sm layer -dev CUDA0+CUDA1,CUDA2` runs TP on cards 0+1 and hands remaining layers to card 2).
 - Added **`--moe-cache-mib` support under `-sm tensor`**: MoE expert caching now works with tensor-split instead of being limited to layer-split.
 - Added **host-pinned RAM KV streaming (`-kvu`)** with zero-sync VRAM staging so 2x16GB cards can run up to 768k `f16` KV.
