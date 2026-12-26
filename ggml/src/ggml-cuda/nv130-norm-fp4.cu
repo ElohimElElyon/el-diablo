@@ -5103,6 +5103,122 @@ static __global__ void q8_0_hc_down_scale_silu_packed_sm60(
 #endif
 }
 
+template <int BN, int NR, int NW>
+__launch_bounds__(NW * 32, (NW >= 8) ? 3 : 6)
+static __global__ void q8_0_hc_down_scale_silu_packed_mr_sm60(
+        const super_q8_0_x4 * __restrict__ W,
+        const hc_y_h2_blk   * __restrict__ Y_h2,
+        float               * __restrict__ scale_dst,
+        float               * __restrict__ silu_dst,
+        const int M,
+        const int n_lo,
+        const int n_sup,
+        const int stride_sup,
+        const int n_b32,
+        const float scale,
+        const float bias) {
+#if NV130
+    const int row0 = blockIdx.x * NR;
+    if (row0 >= M) {
+        return;
+    }
+    float acc[NR][BN];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            acc[r][t] = 0.0f;
+        }
+    }
+
+    const int warp     = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int sup_in_w = lane >> 3;
+    const int idx      = lane & 7;
+    const int blk      = idx >> 1;
+    const int hb       = idx & 1;
+
+    for (int s = warp * 4 + sup_in_w; s < n_sup; s += NW * 4) {
+        uint2 q0[NR], q1[NR];
+        float dw[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const int rr = (row0 + r < M) ? (row0 + r) : (M - 1);
+            const super_q8_0_x4 * sp = W + int64_t(rr) * stride_sup + s;
+            q0[r] = __ldg(reinterpret_cast<const uint2 *>(sp->qs) + idx * 2 + 0);
+            q1[r] = __ldg(reinterpret_cast<const uint2 *>(sp->qs) + idx * 2 + 1);
+            dw[r] = __half2float(__ldg(&sp->d[blk]));
+        }
+
+        const int b32 = (s << 2) + blk;
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            const hc_y_h2_blk * yb = Y_h2 + int64_t(t) * n_b32 + b32;
+            const uint4  yh0 = __ldg(reinterpret_cast<const uint4 *>(yb->yh) + hb * 2 + 0);
+            const uint4  yh1 = __ldg(reinterpret_cast<const uint4 *>(yb->yh) + hb * 2 + 1);
+            const float2 yds = __ldg(&yb->yds);
+            const half2 * h0 = reinterpret_cast<const half2 *>(&yh0);
+            const half2 * h1 = reinterpret_cast<const half2 *>(&yh1);
+
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) {
+                half2 we, wo;
+                no_int8x4_to_half2x2_sub_raw(q0[r].x, we, wo);
+                half2 ha = __hfma2(wo, h0[1], __hmul2(we, h0[0]));
+                no_int8x4_to_half2x2_sub_raw(q0[r].y, we, wo);
+                ha = __hfma2(we, h0[2], ha);
+                ha = __hfma2(wo, h0[3], ha);
+                no_int8x4_to_half2x2_sub_raw(q1[r].x, we, wo);
+                ha = __hfma2(we, h1[0], ha);
+                ha = __hfma2(wo, h1[1], ha);
+                no_int8x4_to_half2x2_sub_raw(q1[r].y, we, wo);
+                ha = __hfma2(we, h1[2], ha);
+                ha = __hfma2(wo, h1[3], ha);
+                const float2 f = __half22float2(ha);
+                acc[r][t] += ((f.x + f.y) * yds.x + yds.y * 2.0f) * dw[r];
+            }
+        }
+    }
+
+    __shared__ float s_w[NR][BN][NW];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            float v = acc[r][t];
+            v += __shfl_xor_sync(0xffffffffu, v, 16);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane == 0) {
+                s_w[r][t][warp] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < NR * BN) {
+        const int r_i = threadIdx.x / BN;
+        const int t   = threadIdx.x % BN;
+        const int row = row0 + r_i;
+        if (row < M) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                sum += s_w[r_i][t][w];
+            }
+            const float sv = sum * scale + bias;
+            scale_dst[int64_t(t) * M + row] = sv;
+            if (row < n_lo) {
+                silu_dst[int64_t(t) * n_lo + row] = sv * hc_sigmoid_ftz_sm60(sv);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W, Y_h2, scale_dst, silu_dst, M, n_lo, n_sup, stride_sup, n_b32, scale, bias);
+#endif
+}
+
 template <int BN, int NR, int NWARPS>
 __launch_bounds__(NWARPS * 32, (NWARPS == 16) ? 2 : 4)
 static __global__ void q8_0_hc_down_scale_silu_sm60(
@@ -5922,17 +6038,19 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                 (int) M, n_lo, n_sup, n_sup, (int) (K >> 5), scale, bias);
             return silu_idx - i;
         }
-        auto launch_p = [&](auto bn_tag, auto nw_tag) {
+        auto launch_mr = [&](auto bn_tag, auto nr_tag, auto nw_tag) {
             constexpr int BN = decltype(bn_tag)::value;
+            constexpr int NR = decltype(nr_tag)::value;
             constexpr int NW = decltype(nw_tag)::value;
-            q8_0_hc_down_scale_silu_packed_sm60<BN, NW><<<(unsigned int) M, NW * 32, 0, ctx.stream()>>>(
+            const unsigned int gx = (unsigned int) ((M + NR - 1) / NR);
+            q8_0_hc_down_scale_silu_packed_mr_sm60<BN, NR, NW><<<gx, NW * 32, 0, ctx.stream()>>>(
                 reinterpret_cast<const super_q8_0_x4 *>(w_ptr), y_h2,
                 (float *) scale_node->data, (float *) silu_node->data,
                 (int) M, n_lo, n_sup, n_sup, (int) (K >> 5), scale, bias);
         };
-        if      (nt == 2) launch_p(std::integral_constant<int, 2>{}, std::integral_constant<int, 1>{});
-        else if (nt == 3) launch_p(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
-        else              launch_p(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        if      (nt == 2) launch_mr(std::integral_constant<int, 2>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 8>{});
+        else if (nt == 3) launch_mr(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
+        else              launch_mr(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
         return silu_idx - i;
     }
 
