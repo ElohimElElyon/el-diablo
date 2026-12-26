@@ -589,7 +589,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         !model.d2t &&
         cur->ne[0] == (int64_t) model.vocab.n_tokens() &&
         cur->ne[1] <= 16 &&
-        hparams.f_logit_scale == 0.0f &&
+        (hparams.f_logit_scale == 0.0f || hparams.f_logit_scale == 1.0f) &&
         (hparams.f_final_logit_softcapping <= 0.0f || hparams.dflash_softcap_post) &&
         samplers.empty();
     if (!df2_sharded_topk &&
@@ -611,7 +611,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
     if (model.dflash_selector_hidden) {
-        if (hparams.f_logit_scale != 0.0f) {
+        if (hparams.f_logit_scale != 0.0f && hparams.f_logit_scale != 1.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
         if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {

@@ -182,7 +182,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
             !model.d2t &&
             res->t_logits->ne[0] == (int64_t) model.vocab.n_tokens() &&
             n_lg_rows <= 16 &&
-            hparams.f_logit_scale == 0.0f &&
+            (hparams.f_logit_scale == 0.0f || hparams.f_logit_scale == 1.0f) &&
             (hparams.f_final_logit_softcapping <= 0.0f || hparams.dflash_softcap_post) &&
             g.samplers.empty()) {
         const auto * m_tgt = llama_get_model(g.cparams.ctx_other);
@@ -362,7 +362,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         cparams.ctx_other != nullptr && llama_get_model(cparams.ctx_other)->dev_output_is_meta() &&
         !model.d2t && res->t_logits->ne[0] == (int64_t) model.vocab.n_tokens() &&
         res->t_logits->ne[1] <= 16 &&
-        hparams.f_logit_scale == 0.0f &&
+        (hparams.f_logit_scale == 0.0f || hparams.f_logit_scale == 1.0f) &&
         (hparams.f_final_logit_softcapping <= 0.0f || hparams.dflash_softcap_post) &&
         samplers.empty() &&
         []() { const char * v = std::getenv("NV_OPT_DF2_SHARD_TOPK"); return v == nullptr || std::strcmp(v, "0") != 0; }();
