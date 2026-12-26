@@ -1031,6 +1031,9 @@ static __global__ void rms_norm_mul_rope(
     const int tid = threadIdx.x;
 
     extern __shared__ float s_sum[];
+#if NV130
+    __shared__ alignas(16) half s_rope_out[512];
+#endif
 
     ggml_cuda_pdl_sync();
 
@@ -1060,6 +1063,11 @@ static __global__ void rms_norm_mul_rope(
                 idst = row*s1 + row_indices[channel]*set_rows_stride;
             }
             D * dstc = dst + idst;
+#if NV130
+            const bool stage_u4 = std::is_same_v<D, half> && set_rows_stride != 0 &&
+                                  ncols <= 512 && (ncols & 7) == 0 &&
+                                  ((reinterpret_cast<uintptr_t>(dstc) & 15) == 0);
+#endif
 
             for (int i0 = 2*tid; i0 < ncols; i0 += 2*block_size) {
                 int ix0;
@@ -1076,6 +1084,13 @@ static __global__ void rms_norm_mul_rope(
                 const float x1 = scale * ggml_cuda_cast<float>(xc[ix1]) * mulc[fastmodulo(ix1, mul_ncols_packed)];
 
                 if (i0 >= n_dims) {
+#if NV130
+                    if (stage_u4) {
+                        s_rope_out[ix0] = __float2half(x0);
+                        s_rope_out[ix1] = __float2half(x1);
+                        continue;
+                    }
+#endif
                     dstc[ix0] = rope_cast_dst<D>(x0);
                     dstc[ix1] = rope_cast_dst<D>(x1);
                     continue;
@@ -1090,9 +1105,27 @@ static __global__ void rms_norm_mul_rope(
                 float sin_theta;
                 rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, cos_theta, sin_theta);
 
+#if NV130
+                if (stage_u4) {
+                    s_rope_out[ix0] = __float2half(x0*cos_theta - x1*sin_theta);
+                    s_rope_out[ix1] = __float2half(x0*sin_theta + x1*cos_theta);
+                    continue;
+                }
+#endif
                 dstc[ix0] = rope_cast_dst<D>(x0*cos_theta - x1*sin_theta);
                 dstc[ix1] = rope_cast_dst<D>(x0*sin_theta + x1*cos_theta);
             }
+#if NV130
+            if (stage_u4) {
+                __syncthreads();
+                uint4 * dst4 = reinterpret_cast<uint4 *>(dstc);
+                const uint4 * src4 = reinterpret_cast<const uint4 *>(s_rope_out);
+                const int n_u4 = ncols >> 3;
+                for (int j = tid; j < n_u4; j += block_size) {
+                    dst4[j] = src4[j];
+                }
+            }
+#endif
 
             if constexpr (block_size > WARP_SIZE) {
                 // sync is needed as we reuse s_sum across block_reduce invocations, see #26385

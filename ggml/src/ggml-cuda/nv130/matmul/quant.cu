@@ -1597,26 +1597,26 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
             // super_q6_K_x4 is 840B (8 mod 16), so ql/qh are 8-byte aligned (uint2).
             const uint2 * ql2p = reinterpret_cast<const uint2 *>(sup->ql[sub] + ql_byte_off);
             const uint2 * qh2p = reinterpret_cast<const uint2 *>(sup->qh[sub] + qh_byte_off);
-            const uint2 ql_a = __ldg(&ql2p[0]);
-            const uint2 ql_b = __ldg(&ql2p[1]);
-            const uint2 qh_a = __ldg(&qh2p[0]);
-            const uint2 qh_b = __ldg(&qh2p[1]);
+            const uint2 ql_a = __ldcs(&ql2p[0]);
+            const uint2 ql_b = __ldcs(&ql2p[1]);
+            const uint2 qh_a = __ldcs(&qh2p[0]);
+            const uint2 qh_b = __ldcs(&qh2p[1]);
             w_ql4[r] = make_uint4(ql_a.x, ql_a.y, ql_b.x, ql_b.y);
             w_qh4[r] = make_uint4(qh_a.x, qh_a.y, qh_b.x, qh_b.y);
-            w_sc2[r] = __ldg(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
-            w_d[r]   = __ldg(&sup->d[sub]);
+            w_sc2[r] = __ldcs(reinterpret_cast<const uint2 *>(sup->scales[sub] + sc_u2_off));
+            w_d[r]   = __ldcs(&sup->d[sub]);
             if constexpr (HAS_GATE) {
                 const super_q6_K_x4 * gsup = G_exp + (g_blk >> 2);
                 const uint2 * gql2p = reinterpret_cast<const uint2 *>(gsup->ql[sub] + ql_byte_off);
                 const uint2 * gqh2p = reinterpret_cast<const uint2 *>(gsup->qh[sub] + qh_byte_off);
-                const uint2 gql_a = __ldg(&gql2p[0]);
-                const uint2 gql_b = __ldg(&gql2p[1]);
-                const uint2 gqh_a = __ldg(&gqh2p[0]);
-                const uint2 gqh_b = __ldg(&gqh2p[1]);
+                const uint2 gql_a = __ldcs(&gql2p[0]);
+                const uint2 gql_b = __ldcs(&gql2p[1]);
+                const uint2 gqh_a = __ldcs(&gqh2p[0]);
+                const uint2 gqh_b = __ldcs(&gqh2p[1]);
                 g_ql4[r] = make_uint4(gql_a.x, gql_a.y, gql_b.x, gql_b.y);
                 g_qh4[r] = make_uint4(gqh_a.x, gqh_a.y, gqh_b.x, gqh_b.y);
-                g_sc2[r] = __ldg(reinterpret_cast<const uint2 *>(gsup->scales[sub] + sc_u2_off));
-                g_d[r]   = __ldg(&gsup->d[sub]);
+                g_sc2[r] = __ldcs(reinterpret_cast<const uint2 *>(gsup->scales[sub] + sc_u2_off));
+                g_d[r]   = __ldcs(&gsup->d[sub]);
             }
         }
 
@@ -1629,10 +1629,10 @@ static __global__ void q6k_gemv_n1_hfma2_sm60(
                                   half2 y0_ev, half2 y0_od, half2 y1_ev, half2 y1_od,
                                   half2 & h0, half2 & h1, bool first) {
                 const uint32_t h = qh >> qh_shift;
-                const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-                const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-                const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-                const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                const uint32_t r0_ev = no_lop3_or_and(h << 8, 0x03000300u, (ql << 4) & 0x00F000F0u);
+                const uint32_t r0_od = no_lop3_or_and(h,      0x03000300u, (ql >> 4) & 0x00F000F0u);
+                const uint32_t r1_ev = no_lop3_or_and(h << 4, 0x03000300u,  ql       & 0x00F000F0u);
+                const uint32_t r1_od = no_lop3_or_and(h >> 4, 0x03000300u, (ql >> 8) & 0x00F000F0u);
                 const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
                 const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
                 const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
@@ -1793,10 +1793,10 @@ static __global__ void q6k_gemv_sb1_hfma2_sm60(
                               half2 y0_ev, half2 y0_od, half2 y1_ev, half2 y1_od,
                               half2 & h0, half2 & h1, bool first) {
             const uint32_t h = qh >> qh_shift;
-            const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-            const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-            const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-            const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+            const uint32_t r0_ev = no_lop3_or_and(h << 8, 0x03000300u, (ql << 4) & 0x00F000F0u);
+            const uint32_t r0_od = no_lop3_or_and(h,      0x03000300u, (ql >> 4) & 0x00F000F0u);
+            const uint32_t r1_ev = no_lop3_or_and(h << 4, 0x03000300u,  ql       & 0x00F000F0u);
+            const uint32_t r1_od = no_lop3_or_and(h >> 4, 0x03000300u, (ql >> 8) & 0x00F000F0u);
             const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
             const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
             const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
@@ -2114,8 +2114,8 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
                         for (int w = 0; w < 4; ++w) {
                             const uint32_t ql = qls[w];
                             const uint32_t h  = qhs[w] >> qh_shift;
-                            const uint32_t r_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-                            const uint32_t r_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
+                            const uint32_t r_ev = no_lop3_or_and(h << 8, 0x03000300u, (ql << 4) & 0x00F000F0u);
+                            const uint32_t r_od = no_lop3_or_and(h,      0x03000300u, (ql >> 4) & 0x00F000F0u);
                             w_ev[w] = *reinterpret_cast<const half2 *>(&r_ev);
                             w_od[w] = *reinterpret_cast<const half2 *>(&r_od);
                         }
@@ -2144,8 +2144,8 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
                         for (int w = 0; w < 4; ++w) {
                             const uint32_t ql = qls[w];
                             const uint32_t h  = qhs[w] >> qh_shift;
-                            const uint32_t r_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-                            const uint32_t r_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                            const uint32_t r_ev = no_lop3_or_and(h << 4, 0x03000300u,  ql       & 0x00F000F0u);
+                            const uint32_t r_od = no_lop3_or_and(h >> 4, 0x03000300u, (ql >> 8) & 0x00F000F0u);
                             w_ev[w] = *reinterpret_cast<const half2 *>(&r_ev);
                             w_od[w] = *reinterpret_cast<const half2 *>(&r_od);
                         }
@@ -2199,10 +2199,10 @@ static __global__ void q6k_gemm_small_n_hfma2_sm60(
                     for (int w = 0; w < 4; ++w) {
                         const uint32_t ql = qls[w];
                         const uint32_t h  = qhs[w] >> qh_shift;
-                        const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-                        const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-                        const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-                        const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                        const uint32_t r0_ev = no_lop3_or_and(h << 8, 0x03000300u, (ql << 4) & 0x00F000F0u);
+                        const uint32_t r0_od = no_lop3_or_and(h,      0x03000300u, (ql >> 4) & 0x00F000F0u);
+                        const uint32_t r1_ev = no_lop3_or_and(h << 4, 0x03000300u,  ql       & 0x00F000F0u);
+                        const uint32_t r1_od = no_lop3_or_and(h >> 4, 0x03000300u, (ql >> 8) & 0x00F000F0u);
                         const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
                         const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
                         const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);
@@ -2371,10 +2371,10 @@ static __global__ void q6k_gemm_small_n_wide_hfma2_sm60(
                     for (int w = 0; w < 4; ++w) {
                         const uint32_t ql = qls[w];
                         const uint32_t h  = qhs[w] >> qh_shift;
-                        const uint32_t r0_ev = ((ql << 4) & 0x00F000F0u) | ((h << 8) & 0x03000300u);
-                        const uint32_t r0_od = ((ql >> 4) & 0x00F000F0u) | ( h       & 0x03000300u);
-                        const uint32_t r1_ev = ( ql       & 0x00F000F0u) | ((h << 4) & 0x03000300u);
-                        const uint32_t r1_od = ((ql >> 8) & 0x00F000F0u) | ((h >> 4) & 0x03000300u);
+                        const uint32_t r0_ev = no_lop3_or_and(h << 8, 0x03000300u, (ql << 4) & 0x00F000F0u);
+                        const uint32_t r0_od = no_lop3_or_and(h,      0x03000300u, (ql >> 4) & 0x00F000F0u);
+                        const uint32_t r1_ev = no_lop3_or_and(h << 4, 0x03000300u,  ql       & 0x00F000F0u);
+                        const uint32_t r1_od = no_lop3_or_and(h >> 4, 0x03000300u, (ql >> 8) & 0x00F000F0u);
                         const half2 w0_ev = *reinterpret_cast<const half2 *>(&r0_ev);
                         const half2 w0_od = *reinterpret_cast<const half2 *>(&r0_od);
                         const half2 w1_ev = *reinterpret_cast<const half2 *>(&r1_ev);

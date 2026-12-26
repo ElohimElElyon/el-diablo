@@ -1510,6 +1510,12 @@
 - **Audit: `lop3.b32` + `prmt.b32` dequant in `Q4_K`/`Q5_K`/`Q6_K`**:
   - Verified in `no_int.cuh`, `quant.cu`, and `cuobjdump --dump-sass`: `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ3_*` already use zero-`HSUB2` subnormal-FP16 unpack + explicit `lop3.b32` (`0xea`/`0x6a`/`0xf8`). `q4k_gemm_regy` has `520` `HFMA2`s vs `8` `HMUL2`s per K-tile; `q_dense_regy_all` (`Q5_K`/`Q6_K`) has `1,024` `HFMA2`s + `10-27` `LOP3.LUT`s. Zero ALU dequant bottleneck remains.
 - **Repo cleanup**: Removed `NV134` (`P104-100`) and `NV168` (`GTX 1650S`) macros/branches (`lab/NV134/`, `lab/NV168/`, `nv-arch.cuh`, `fattn*`, `convert*`, `mm.cu`, `fusion.cu`, `nv130/*`), leaving `pushin-P` pure `NV130` (`sm_60`).
+- **3.8 Flash-Next `pp512`/`pp1024` & `Q6_K` GEMV (`217_*`, `2x P100`)**:
+  - **`rope.cu` coalesced `uint4` SMEM-staged KV writes (`rms_norm_mul_rope` when `D == half && set_rows_stride != 0 && ncols <= 512`)**: eliminates scalar 2-byte `STG.E.U16` writes over PCIe 3.0 x8 to host-pinned KV (`CUDA_Host`). `nsys` `3.8-FN pp512`: `rms_norm_mul_rope` **`106.61 -> 7.60 ms` (`14.03x`, `-99.01 ms`)**. True `LD_LIBRARY_PATH` ABAB vs `216_c39b8c6`: **`3.8-FN pp512 944.9 -> 969.7 (+2.63%)`**, **`pp1024 1052.7 -> 1092.7 (+3.80%)`**, `Qwen4 Q5_K_XL pp2048 2262.4 -> 2267.7 (+0.23%)`.
+  - **`nv130/matmul/quant.cu` `no_lop3_or_and` + `__ldcs` in `Q6_K` GEMV / small-N (`q6k_gemv_n1`, `q6k_gemv_sb1`, `q6k_gemm_small_n`, `q6k_gemm_small_n_wide`)**: `nsys` `3.8-FN tg64`: `q6k_gemv_n1_hfma2_sm60` **`723.84 -> 716.19 ms` (`-7.65 ms`)**.
+  - **Gates**: `STACK:0` (`rope.cu.o` 175 fns, `quant.cu.o` 903 fns), `test-backend-ops` `ROPE` 714/714, `MUL_MAT q6_K` 118/118, `MUL_MAT_ID q6_K` 21/21 PASS, greedy `--temp 0` bit-exact on `3.8-FN`.
+  - **Reverted dead-ends**: `q_mmid_regy64_sm60` `BN=32` (`Qwen4 pp512 1835 -> 1799 -2.0%`), `f16_hc_down NR=1/NW=4` (`+4.69 ms` in `nsys`), `f16_hc_up RPC=16` (`+3.00 ms` in `nsys`).
+  - **Benchmark trap recorded**: `bins/NN_*/llama-bench` carries `RUNPATH=/home/el/projects/el-diablo/build-exp/bin`; always pass explicit `LD_LIBRARY_PATH="$dir"` during snapshot A/B comparisons.
 
 
 
