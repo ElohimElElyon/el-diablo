@@ -1487,5 +1487,14 @@
   - `Muse-Glimmer-1.5-30B-INT4-FQ4_256` (`n_ctx_train=1,048,576`, `DFlash2 n=4 -devd CUDA0,CUDA1`, `-ub 2048`): `1M` loads (`16,095 MiB/GPU`) but OOMs on `2k` prefill (`-892 MiB`); **`832k` (`851,968`) `f16/f16` PASS** with real `2k` prefill (`15,429 / 15,423 MiB`, `pp=456.0`, `tg=91.3 t/s`, ~`955 MiB/GPU` free) -- zero need for KV quantization.
 - **MTP depth (`n=2` vs `n=3`)**: `n=2` verified faster across all 3 MTP models (`Qwen4`, `27B-NVFP4` `89.1 vs 79.1 t/s`, `27B-UD-Q6_K` `63.1 vs 60.5 t/s`).
 
+## Dead-Ends Verified (`2026-12-26`, post-`213_397aa7a`)
+
+- **`mmvf.cu` FP8 `2`-row `LDG` preload + `nrows >= 2048` (`27B-NVFP4`, REVERTED)**: warm ABBA `tg128 53.33 -> 53.36 (+0.04%)`, `pp1 +0.02%` (completely HBM2-bound at `557 GB/s`).
+- **`NV_OPT_KV_PINNED_ASYNC` multi-stream QSA pinned-KV prefetch overlapping `QKV + RoPE + SET_ROWS` (`Qwen4 @ d=16384`, REVERTED)**:
+  - Expanded `sel` before `QKV` (`qwen4exp.cpp`), hooked fused `TOP_K + TOP_K_MASK`, prepared persistent VRAM staging before CUDA Graph capture (`spills=0`, `n=1` bit-exact, `8k` needle PASS, `nsys` verified `k_stage_kv_i32_n1_skip` `320` calls and `k_stage_kv_active_skip` `20` calls).
+  - Warm ABBA (`Qwen4 @ d=16384`, `f16` pinned KV): `CTAS=16` regressed `tg64 85.67 -> 74.05 t/s (-13.57%)` and `pp3 124.63 -> 109.31 t/s (-12.29%)`; `CTAS=32` regressed `tg64 85.67 -> 74.57 t/s (-12.96%)` and `pp3 124.63 -> 115.71 t/s (-7.16%)`; unfiltered `pp2048` regressed `1417.11 -> 1347.58 t/s (-4.91%)`.
+  - **Root cause**: concurrent PCIe staging on `aux_s` steals SMs and HBM2 write bandwidth from full-grid `QKV` (`nv130_mmvq` / `cuBLAS`), slows staging (`327.7 -> 371.8 us`), and adds `k_stage_kv_patch_n1` (`43.4 us`) + cross-stream event sync overhead inside CUDA Graph on Pascal (`sm_60`). Sequential full-grid `k_stage_kv` remains strictly faster.
+
+
 
 
