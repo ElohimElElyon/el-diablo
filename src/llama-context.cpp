@@ -3888,24 +3888,45 @@ void llama_context::ensure_draft_vocab_shortlist() {
     }
     draft_sl_tried = true;
 
-    // Optional language filter: NV_OPT_DRAFT_VOCAB_LANG="en,ru" (default) or "en" (lowest BPE IDs only).
-    static const bool include_cyr = []() {
-        const char * e = std::getenv("NV_OPT_DRAFT_VOCAB_LANG");
-        if (e == nullptr || e[0] == '\0') {
-            return true;
+    // Optional language filter for MTP draft lm_head shortlist (MTP only; DFlash2 uses its own d2t vocab).
+    // Base is always English/code (65536 top BPE IDs); append extra scripts via NV_OPT_DRAFT_VOCAB_LANG:
+    //   en (default), ru (Cyrillic), ja (Kana+CJK), zh (CJK), ko (Hangul), eu (Latin-Ext), all (full vocab).
+    const char * lang_env = std::getenv("NV_OPT_DRAFT_VOCAB_LANG");
+    const std::string lang_str = (lang_env != nullptr && lang_env[0] != '\0') ? std::string(lang_env) : std::string("en");
+    auto has_lang = [&](const char * tok) {
+        const size_t n = std::strlen(tok);
+        for (size_t pos = 0; pos < lang_str.size(); ) {
+            const size_t comma = lang_str.find(',', pos);
+            const size_t end   = (comma == std::string::npos) ? lang_str.size() : comma;
+            if (end - pos == n && lang_str.compare(pos, n, tok) == 0) {
+                return true;
+            }
+            pos = (comma == std::string::npos) ? lang_str.size() : comma + 1;
         }
-        return std::strstr(e, "ru") != nullptr || std::strstr(e, "cyr") != nullptr || std::strcmp(e, "all") == 0;
-    }();
+        return false;
+    };
+    const bool lang_all = has_lang("all");
+    const bool inc_ru   = has_lang("ru") || has_lang("cyr");
+    const bool inc_ja   = has_lang("ja") || has_lang("jp");
+    const bool inc_zh   = has_lang("zh") || has_lang("cjk");
+    const bool inc_ko   = has_lang("ko") || has_lang("kr");
+    const bool inc_eu   = has_lang("eu") || has_lang("latin");
+    const bool inc_cjk  = inc_ja || inc_zh;
+    const bool inc_any  = inc_ru || inc_ja || inc_zh || inc_ko || inc_eu;
 
-    static const uint32_t sl_req = []() -> uint32_t {
+    const uint32_t sl_req = [&]() -> uint32_t {
         const char * g = std::getenv("NV_OPT");
-        if (g != nullptr && std::strcmp(g, "0") == 0) {
+        if ((g != nullptr && std::strcmp(g, "0") == 0) || lang_all) {
             return 0;
         }
         const char * e = std::getenv("NV_OPT_DRAFT_VOCAB");
         if (e == nullptr || e[0] == '\0') {
-            // 81920 for en+ru (~63k top BPE + all 18.6k Cyrillic), 65536 for en-only (all top 64k BPE).
-            return include_cyr ? 81920 : 65536;
+            uint32_t budget = 65536;
+            if (inc_ru)  budget += 16384;
+            if (inc_cjk) budget += 24576;
+            if (inc_ko)  budget += 16384;
+            if (inc_eu)  budget += 8192;
+            return budget;
         }
         const long long v = std::strtoll(e, nullptr, 10);
         return v > 0 ? (uint32_t) v : 0;
@@ -3937,8 +3958,8 @@ void llama_context::ensure_draft_vocab_shortlist() {
 
     const int64_t t0_us = ggml_time_us();
 
-    // Select compact draft vocab: specials + optional top Cyrillic (capped at 25% of budget) +
-    // lowest BPE-ID tokens (preserves high-frequency English, code, curly quotes, em-dash, math, etc.).
+    // Select compact draft vocab: specials + optional extra-language tokens (capped so English/code stays intact)
+    // + lowest BPE-ID tokens (high-frequency English, code, punctuation, math).
     std::vector<uint8_t> picked(n_vocab, 0);
     std::vector<llama_token> sl_ids;
     sl_ids.reserve(n_sl);
@@ -3949,10 +3970,36 @@ void llama_context::ensure_draft_vocab_shortlist() {
         }
     };
 
-    std::vector<llama_token> cyr_ids;
-    if (include_cyr) {
-        cyr_ids.reserve(20480);
+    std::vector<llama_token> extra_ids;
+    if (inc_any) {
+        extra_ids.reserve(32768);
     }
+
+    auto match_extra = [&](const std::string & s) -> bool {
+        const size_t len = s.size();
+        for (size_t k = 0; k < len; ++k) {
+            const uint8_t b0 = (uint8_t) s[k];
+            if (b0 < 0xC0) {
+                continue;
+            }
+            if (b0 < 0xE0 && k + 1 < len) {
+                const uint8_t b1 = (uint8_t) s[k + 1];
+                if ((b1 & 0xC0) != 0x80) continue;
+                if (inc_ru && b0 >= 0xD0 && b0 <= 0xD3) return true; // Cyrillic U+0400..U+04FF
+                if (inc_eu && b0 >= 0xC3 && b0 <= 0xC9) return true; // Latin-1/Ext U+00C0..U+024F
+                ++k;
+            } else if (b0 < 0xF0 && k + 2 < len) {
+                const uint8_t b1 = (uint8_t) s[k + 1];
+                const uint8_t b2 = (uint8_t) s[k + 2];
+                if (((b1 & 0xC0) != 0x80) || ((b2 & 0xC0) != 0x80)) continue;
+                if (inc_ja  && b0 == 0xE3 && b1 >= 0x81 && b1 <= 0x83) return true; // Hiragana/Katakana U+3040..U+30FF
+                if (inc_cjk && b0 >= 0xE4 && b0 <= 0xE9)               return true; // CJK Unified U+4E00..U+9FFF
+                if (inc_ko  && ((b0 == 0xEA && b1 >= 0xB0) || (b0 >= 0xEB && b0 <= 0xEC) || (b0 == 0xED && b1 <= 0x9E))) return true; // Hangul U+AC00..U+D7AF
+                k += 2;
+            }
+        }
+        return false;
+    };
 
     for (uint32_t i = 0; i < n_vocab; ++i) {
         const llama_token id = (llama_token) i;
@@ -3960,22 +4007,15 @@ void llama_context::ensure_draft_vocab_shortlist() {
             add_tok(id);
             continue;
         }
-        if (include_cyr) {
-            const std::string & s = model.vocab.token_to_piece(id);
-            for (size_t k = 0; k + 1 < s.size(); ++k) {
-                const uint8_t b = (uint8_t) s[k];
-                if ((b >= 0xD0 && b <= 0xD3) && (((uint8_t) s[k + 1] & 0xC0) == 0x80)) {
-                    cyr_ids.push_back(id);
-                    break;
-                }
-            }
+        if (inc_any && match_extra(model.vocab.token_to_piece(id))) {
+            extra_ids.push_back(id);
         }
     }
 
-    if (include_cyr) {
-        const size_t cyr_cap = std::min<size_t>(cyr_ids.size(), n_sl / 4);
-        for (size_t k = 0; k < cyr_cap; ++k) {
-            add_tok(cyr_ids[k]);
+    if (inc_any) {
+        const size_t extra_cap = std::min<size_t>(extra_ids.size(), n_sl > 65536 ? (n_sl - 57344) : (n_sl / 3));
+        for (size_t k = 0; k < extra_cap; ++k) {
+            add_tok(extra_ids[k]);
         }
     }
     for (uint32_t i = 0; i < n_vocab && sl_ids.size() < n_sl; ++i) {
