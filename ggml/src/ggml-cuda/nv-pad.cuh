@@ -96,3 +96,4 @@ void nv_pad_unrepack_fq4_planar_inplace(void * data, int64_t n_blocks, cudaStrea
 const void * ggml_cuda_get_padded_weight(const ggml_tensor * t, cudaStream_t stream, bool * out_is_padded);
 bool         ggml_cuda_is_padded_weight(const ggml_tensor * t);
 void         ggml_cuda_ensure_unpadded(const ggml_tensor * t, cudaStream_t stream);
+void         ggml_cuda_dequantize_super4_q8_0_f16(const void * src, half * dst, int64_t n_el, cudaStream_t stream);

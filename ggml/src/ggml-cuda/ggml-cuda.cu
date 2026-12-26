@@ -2357,15 +2357,37 @@ static void ggml_cuda_mul_mat_cublas_impl(
         ggml_is_contiguously_allocated(src0) && ggml_is_contiguously_allocated(gate) &&
         ne01 <= 2048 && (ne01 & 3) == 0;
 
+    auto can_dequant_super4_q8 = [&](const ggml_tensor * t) -> bool {
+        if constexpr (compute_type == GGML_TYPE_F16) {
+            if (t->type == GGML_TYPE_Q8_0 && nv_is_130(cc) && nv_opt_pad() &&
+                    ggml_is_contiguously_allocated(t) && (ggml_nelements(t) & 127) == 0 &&
+                    (t->view_src == nullptr || (((const char *) t->data - (const char *) t->view_src->data) % sizeof(super_q8_0_x4)) == 0) &&
+                    ggml_cuda_is_padded_weight(t)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto dequant_cont = [&](const ggml_tensor * t, cuda_t * out) {
+        const size_t n_el = ggml_nelements(t);
+        if constexpr (compute_type == GGML_TYPE_F16) {
+            if (can_dequant_super4_q8(t)) {
+                ggml_cuda_dequantize_super4_q8_0_f16(t->data, (half *) out, (int64_t) n_el, main_stream);
+                return;
+            }
+        }
+        const auto convert_func = traits::convert(t->type);
+        GGML_ASSERT(convert_func != nullptr);
+        convert_func(t->data, out, n_el, main_stream);
+    };
+
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else if (concat_gate) {
         const size_t n_el = ggml_nelements(src0);
         src0_alloc.alloc(2 * n_el);
-        const auto convert_func = traits::convert(src0->type);
-        GGML_ASSERT(convert_func != nullptr);
-        convert_func(src0->data, src0_alloc.get(),        n_el, main_stream);
-        convert_func(gate->data, src0_alloc.get() + n_el, n_el, main_stream);
+        dequant_cont(src0, src0_alloc.get());
+        dequant_cont(gate, src0_alloc.get() + n_el);
         const size_t src0_bs = ggml_blck_size(src0->type);
         s01 *= src0_bs;
         s02 *= src0_bs;
@@ -2375,9 +2397,7 @@ static void ggml_cuda_mul_mat_cublas_impl(
         src0_alloc.alloc(ggml_nelements(src0));
 
         if (ggml_is_contiguously_allocated(src0)) {
-            const auto convert_func = traits::convert(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            dequant_cont(src0, src0_alloc.get());
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
@@ -2561,9 +2581,7 @@ static void ggml_cuda_mul_mat_cublas_impl(
                     if (src0_alloc.get() == nullptr) {
                         src0_alloc.alloc(ggml_nelements(gate));
                     }
-                    const auto convert_func = traits::convert(gate->type);
-                    GGML_ASSERT(convert_func != nullptr);
-                    convert_func(gate->data, src0_alloc.get(), ggml_nelements(gate), main_stream);
+                    dequant_cont(gate, src0_alloc.get());
                     gate_ptr = src0_alloc.get();
                 }
                 ggml_cuda_pool_alloc<cuda_t> gate_temp(ctx.pool(), ne_dst);
@@ -2637,8 +2655,13 @@ static void ggml_cuda_mul_mat_cublas_impl(
     }
 }
 
+static bool ggml_cuda_cublas_can_keep_super4_q8(const ggml_tensor * t, const ggml_type compute_type, const int cc) {
+    return compute_type == GGML_TYPE_F16 && t->type == GGML_TYPE_Q8_0 && nv_is_130(cc) && nv_opt_pad() &&
+           ggml_is_contiguously_allocated(t) && (ggml_nelements(t) & 127) == 0 &&
+           (t->view_src == nullptr || (((const char *) t->data - (const char *) t->view_src->data) % sizeof(super_q8_0_x4)) == 0);
+}
+
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    ggml_cuda_ensure_unpadded(src0, ctx.stream());
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
 
@@ -2713,6 +2736,10 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         } else if (env_cpp != "auto") {
             GGML_LOG_WARN("%s: unknown value for GGML_CUDA_CUBLAS_COMPUTE_TYPE: %s", __func__, env_cpp.c_str());
         }
+    }
+
+    if (!ggml_cuda_cublas_can_keep_super4_q8(src0, compute_type, cc)) {
+        ggml_cuda_ensure_unpadded(src0, ctx.stream());
     }
 
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
@@ -2815,8 +2842,12 @@ bool ggml_cuda_mul_mat_cublas_glu(
             (ggml_get_op_params_f32(glu, 2) != 1.702f || glu_limit != 7.0f)) {
         return false;
     }
-    ggml_cuda_ensure_unpadded(src0, ctx.stream());
-    ggml_cuda_ensure_unpadded(gate_w, ctx.stream());
+    if (!ggml_cuda_cublas_can_keep_super4_q8(src0, GGML_TYPE_F16, cc)) {
+        ggml_cuda_ensure_unpadded(src0, ctx.stream());
+    }
+    if (!ggml_cuda_cublas_can_keep_super4_q8(gate_w, GGML_TYPE_F16, cc)) {
+        ggml_cuda_ensure_unpadded(gate_w, ctx.stream());
+    }
     ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, glu, gate_w, glu_op, glu_limit);
     return true;
 }

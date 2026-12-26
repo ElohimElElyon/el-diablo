@@ -5495,6 +5495,12 @@ static __global__ void dequantize_super4_q8_0_f16_sm60(
     reinterpret_cast<uint2 *>(dst + idx * 128)[lane] = out;
 }
 
+void ggml_cuda_dequantize_super4_q8_0_f16(const void * src, half * dst, int64_t n_el, cudaStream_t stream) {
+    const int64_t n_sup = n_el / 128;
+    dequantize_super4_q8_0_f16_sm60<<<(unsigned int) ((n_sup + 3) / 4), 128, 0, stream>>>(
+        reinterpret_cast<const super_q8_0_x4 *>(src), dst, n_sup);
+}
+
 template <int M_TAIL>
 __launch_bounds__(128, 4)
 static __global__ void hc_down_tail_f16_sm60(
