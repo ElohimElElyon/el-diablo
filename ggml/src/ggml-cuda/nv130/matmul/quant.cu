@@ -7398,7 +7398,7 @@ static __global__ void f16_gemm_regy_fine_sk_sm60(
     __shared__ alignas(16) half sW[2][BK][SW_STRIDE];
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, lm = lane & 7, ln = lane >> 3;
     const int tm_base = lm * 8, tn_base = wid * WARP_N + ln * TN;
-    const int w_r = tid >> 1, w_h = tid & 1;
+    const int w_r = tid & 63, w_h = tid >> 6;
     const int y_pair = lane & (PAIRS - 1), y_kgrp = lane / PAIRS;
     const int y_col0 = wid * WARP_N + y_pair * 2, y_k0 = y_kgrp * K_PER_LANE;
 
@@ -8629,7 +8629,7 @@ static __global__ void q_dense_regy_all_sm60(
     }
 
     const int tm_base = lm * 8, tn_base = wid * WARP_N + ln * TN;
-    const int w_r = tid >> 1, w_h = tid & 1;
+    const int w_r = tid & 63, w_h = tid >> 6;
     const int y_pair = lane & (PAIRS - 1), y_kgrp = lane / PAIRS;
     const int y_col0 = wid * WARP_N + y_pair * 2, y_k0 = y_kgrp * K_PER_LANE;
 
@@ -9095,30 +9095,24 @@ static __global__ void q_hfma2_tiled_mmid_sm60(
 #endif
 }
 
-struct q_regy_sw_row_eo_sm60 {
+struct q_regy_sw_row_lin_sm60 {
     half (*sW_st)[72];
-    int w_r_pair; // (w_r & ~1)
-    int is_odd_r; // (w_r & 1), equals ((tid >> 1) & 1) -> partner is tid ^ 2
+    int w_r;
     struct Elem {
         half (*sW_st)[72];
-        int w_r_pair;
-        int is_odd_r;
-        int idx;
+        int w_r, idx;
         __device__ __forceinline__ void operator=(half2 v) const {
-            const uint32_t u_self = *reinterpret_cast<const uint32_t *>(&v);
-            const uint32_t u_part = __shfl_xor_sync(0xffffffffu, u_self, 2);
-            const uint32_t packed = is_odd_r
-                ? __byte_perm(u_part, u_self, 0x7632)
-                : __byte_perm(u_self, u_part, 0x5410);
-            *reinterpret_cast<uint32_t *>(&sW_st[idx * 2 + is_odd_r][w_r_pair]) = packed;
+            const half * hp = reinterpret_cast<const half *>(&v);
+            sW_st[idx * 2 + 0][w_r] = hp[0];
+            sW_st[idx * 2 + 1][w_r] = hp[1];
         }
     };
     __device__ __forceinline__ Elem operator[](int idx) const {
-        return Elem{sW_st, w_r_pair, is_odd_r, idx};
+        return Elem{sW_st, w_r, idx};
     }
 };
 
-// MoE Reg-Y BN=64 HFMA2 GEMM (64x64, THR=128, BK=32, STS.32+LDS.128 on sW, Reg-Y via SHFL, .H0_H0/.H1_H1)
+// MoE Reg-Y BN=64 HFMA2 GEMM (64x64, THR=128, BK=32, STS.16+LDS.128 on sW, Reg-Y via SHFL, .H0_H0/.H1_H1)
 // Fuses gate+up via warp-lane split (lm 0..3 = W, lm 4..7 = G, single shfl_xor(4) at epilogue = zero extra acc regs).
 template <ggml_type TYPE, bool X_PADDED, bool HAS_GATE, bool FAST_SWIGLU = false>
 __launch_bounds__(128, (TYPE == GGML_TYPE_IQ1_S || TYPE == GGML_TYPE_IQ1_M) ? 3 : 4)
@@ -9213,7 +9207,7 @@ static __global__ void q_mmid_regy64_sm60(
 
     const int tm_base = lm * 8;
     const int tn_base = wid * WARP_N + ln * TN;
-    const int w_r = tid >> 1, w_h = tid & 1;
+    const int w_r = tid & 63, w_h = tid >> 6;
     const int y_pair = lane & (PAIRS - 1), y_kgrp = lane / PAIRS; // y_kgrp in 0..3
     const int y_col0 = wid * WARP_N + y_pair * 2;
 
@@ -9256,22 +9250,9 @@ static __global__ void q_mmid_regy64_sm60(
         }
     };
     auto store_w = [&](int st, int b32) {
-        if (full_m) {
+        if (w_valid) {
             w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, b32, w_h,
-                q_regy_sw_row_eo_sm60{sW[st], w_r & ~1, w_r & 1}, s_lut, s_ksgn);
-        } else if (w_valid) {
-            struct ScalarDst {
-                half (*sW_st)[72]; int w_r;
-                struct E { half (*sW_st)[72]; int w_r, idx;
-                    __device__ __forceinline__ void operator=(half2 v) const {
-                        const half * hp = reinterpret_cast<const half *>(&v);
-                        sW_st[idx * 2 + 0][w_r] = hp[0];
-                        sW_st[idx * 2 + 1][w_r] = hp[1];
-                    }
-                };
-                __device__ __forceinline__ E operator[](int idx) const { return E{sW_st, w_r, idx}; }
-            };
-            w_cache.dequant_to_smem(mat_base, block_m + r_local, nb01, n_sb, b32, w_h, ScalarDst{sW[st], w_r}, s_lut, s_ksgn);
+                q_regy_sw_row_lin_sm60{sW[st], w_r}, s_lut, s_ksgn);
         } else {
             const half z = __float2half(0.0f);
             #pragma unroll

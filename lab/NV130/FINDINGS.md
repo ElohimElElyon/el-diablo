@@ -1525,6 +1525,10 @@
   - **True `LD_LIBRARY_PATH` ABAB vs `218_a274065` (`Muse-Glimmer-1.5-30B FQ4_256`, `2x P100 250W -sm tensor`)**: **`pp5 144.34 -> 184.00 t/s (+27.48%, -7.47 ms/verify)`**, **`tg64 55.44 -> 57.90 (+4.44%)`**, **`tg128 55.45 -> 57.90 (+4.42%, +/-0.00)`**, `pp512 460.0 -> 459.8` (neutral). Live `llama-server` `DFlash2 n=4` (`n=64`, warm, `37/62` accepted, bit-exact): **`64.42 -> 74.61 t/s (+15.82%)`**; `n=256` runs cleanly at **`85.63 t/s`**.
   - **Gates**: `STACK:0 LOCAL:0` (`int4.cu.o` 91 fns, `norm.cu.o` 215 fns), `test-backend-ops` `MUL_MAT fq4_256` 73/73 + `RMS_NORM` 121/121 PASS, greedy `--temp 0` bit-exact on `DFlash2 n=4` and prompts 2/3.
   - **Reverted dead-ends**: single-CTA register-cached `rms_norm_mul_fq4_pack_f32<1024>` (`7.7 -> 7.9 us`, `+0.2 us` slower); `BN=5` `has_gate` `RPW=2 MIN_CTA=3` (`180.0` vs `RPW=4 182.0 t/s`).
+- **Reg-Y `quant.cu` SMEM `store_w` bank-conflict cleanup (`220_*`, `2x P100`)**:
+  - Replaced `w_r = tid >> 1, w_h = tid & 1` with `w_r = tid & 63, w_h = tid >> 6` in `quant.cu` Reg-Y kernels (`q_f16_regy`, `q_dense_regy_all`, `q_mmid_regy64_sm60`) and replaced `q_regy_sw_row_eo_sm60` (`__shfl_xor_sync` + `__byte_perm` + 4-way bank conflict) with direct `q_regy_sw_row_lin_sm60` (`STS.16`, `-7` net LOC).
+  - True `LD_LIBRARY_PATH` A/B vs `219_8a8154c`: `Qwen4 Q5_K_XL pp2048 2270.4 -> 2276.2 (+0.25%)`, `3.8-FN IQ1_M pp1024 1087.5 -> 1089.5 (+0.18%)`. Gates: `STACK:0` (`903` fns), `test-backend-ops MUL_MAT_ID 1838/1838 PASS`, `3.8-FN` long-prompt greedy bit-exact (`2513 B`).
+
 
 
 
