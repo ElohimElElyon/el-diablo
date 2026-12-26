@@ -32,13 +32,13 @@ Standalone `sm_60` CUDA header libraries used in this fork:
 
 ## Benchmarks (2026-12-26, `55e4d34`)
 
-- **Bench command:** `taskset -c 0-7 ./llama-bench -m <model> -sm tensor -fa 1 -ngl 99 -t 8 -b 2048 -ub 2048 -r 2` (`-b 1024 -ub 1024` for `3.8-FN`; `-d 0,16384` for context points; 250 W TDP).
-- **KV choice:** each model uses the lowest KV precision that keeps KLD/PPL practically identical to `f16` KV (verified on WikiText-2; `f16` everywhere except `27B NVFP4-QAD`, where `f8_e4m3` holds `MaxKLD 0.38` / `Top1 98.75%` and unlocks full `262k` in VRAM).
-- **f16 RAM:** host-pinned KV streaming (`-kvu`); VRAM holds only active staged blocks.
-- **code / prose / repo edit:** live `llama-server` at 0k prompt (`--temp 0`, `n=256`) with the listed drafter + auto-`ngram`.
+- **Bench command:** `taskset -c 0-7 ./llama-bench -m <model> -sm tensor -fa 1 -ngl 99 -t 8 -b 2048 -ub 2048 -ctk <kv> -ctv <kv> -d 0,16384 -r 2` (`-b 1024 -ub 1024` for `3.8-FN` at `0k`; 250 W TDP).
+- **KV choice:** lowest KV precision per model that keeps WikiText-2 KLD/PPL practically identical to `f16` (`f16` everywhere except `27B NVFP4-QAD`, where `f8_e4m3` holds `MaxKLD 0.38` / `Top1 98.75%` and fits full `262k` in VRAM).
+- **f16 RAM:** host-pinned KV streaming (`-kvu` in `llama-server`); VRAM holds only active staged blocks.
+- **code / prose / repo edit:** live `llama-server` at 0k prompt (`--temp 0`, `n=256`) with the listed drafter + auto-`ngram` (`3.8-FN` uses `-b 512 -ub 512 --spec-draft-n-ubatch 32 -ctkd q8_0 -ctvd q8_0 -kvu`; `Qwen4` uses `--spec-draft-n-ubatch 512 -kvu`).
 
 ### Qwen4-35B-A3B (`UD-Q5_K_XL`)
-KV: `f16` RAM | Max Ctx: **768k** | Draft: `MTP n=2` | Source: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+KV: `f16` RAM | Max Ctx: **768k** (`-kvu`) | Draft: `MTP n=2` | Source: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 
 | Metric | 0k | 16k | 64k | 128k | 256k | 512k |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -49,12 +49,12 @@ KV: `f16` RAM | Max Ctx: **768k** | Draft: `MTP n=2` | Source: [unsloth/Qwen4-35
 | Decode draft -- repo edit | **330.8** | -- | -- | -- | -- | -- |
 
 ### Qwen3.8-Flash-Next 118B (`IQ1_M GSQ-RCO`)
-KV: `f16` RAM | Max Ctx: **160k** | Draft: `DFlash2 n=3` | Source: [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) + [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)
+KV: `f16` RAM | Max Ctx: **160k** (`-ub 512 -kvu`, draft `q8_0`) | Draft: `DFlash2 n=3` | Source: [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) + [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)
 
 | Metric | 0k (`-ub 1024`) | 16k | 64k | 128k |
 | :--- | ---: | ---: | ---: | ---: |
-| Prefill (`pp512 / pp1024`) | **972 / 1087** | **116 / 117** | TBD | TBD |
-| Decode raw (`tg128`) | **62.0** | **25.0** | TBD | TBD |
+| Prefill (`pp512 / pp1024`) | **972 / 1087** | TBD | TBD | TBD |
+| Decode raw (`tg128`) | **62.0** | TBD | TBD | TBD |
 | Decode draft -- code | **74.3** | -- | -- | -- |
 | Decode draft -- prose | **69.6** | -- | -- | -- |
 | Decode draft -- repo edit | **212.1** | -- | -- | -- |
