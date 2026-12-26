@@ -4468,7 +4468,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 (cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16) &&
                 cgraph->nodes[i]->src[0]->ne[0] >= 4096 && cgraph->nodes[i]->src[0]->ne[1] <= 512 &&
                 ((cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) ||
-                 (cgraph->nodes[i]->src[1]->ne[1] >= 16 && cgraph->nodes[i]->src[1]->ne[1] <= 65535)) &&
+                 (cgraph->nodes[i]->src[1]->ne[1] >= 256 && cgraph->nodes[i]->src[1]->ne[1] <= 65535)) &&
                 i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
                 cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
             const int max_walk = std::min(i + 5, cgraph->n_nodes);
@@ -4507,7 +4507,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 && cgraph->nodes[i]->src[0]->ne[0] == 256) ||
                  (cgraph->nodes[i]->src[0]->type == GGML_TYPE_F16  && cgraph->nodes[i]->src[0]->ne[0] == 320)) &&
                 ((cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 4) ||
-                 (cgraph->nodes[i]->src[1]->ne[1] >= 16 && cgraph->nodes[i]->src[1]->ne[1] <= 65535))) {
+                 (cgraph->nodes[i]->src[1]->ne[1] >= 256 && cgraph->nodes[i]->src[1]->ne[1] <= 65535))) {
             const int max_look = std::min(i + 5, cgraph->n_nodes - 1);
             for (int k = i + 1; k <= max_look; ++k) {
                 const ggml_op op = cgraph->nodes[k]->op;

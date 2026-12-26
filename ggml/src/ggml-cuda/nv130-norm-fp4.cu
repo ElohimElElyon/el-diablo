@@ -5730,7 +5730,7 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
     const int64_t K  = w->ne[0];
     const int64_t M  = w->ne[1];
     const int64_t nt = y->ne[1];
-    const bool is_prefill_nt = (nt >= 16 && nt <= 65535);
+    const bool is_prefill_nt = (nt >= 256 && nt <= 65535);
     if (M <= 0 || M > 512 || K < 4096 || (K % 128) != 0 || (!is_prefill_nt && (nt < 1 || nt > 4)) ||
             w->ne[2] != 1 || w->ne[3] != 1 || y->ne[2] != 1 || y->ne[3] != 1 ||
             !ggml_is_contiguous(w) || !ggml_is_contiguous(y) || !ggml_is_contiguous(mm)) {
@@ -8015,7 +8015,7 @@ int ggml_cuda_try_hc_up_pre_q8_1(ggml_backend_cuda_context & ctx,
     const ggml_tensor * lo   = mm->src[1];
     const int64_t nt = lo->ne[1];
     const int64_t max_nt = nv_is_130(cc) ? 4 : 5;
-    const bool is_prefill_nt = nv_is_130(cc) && (nt >= 16 && nt <= 65535);
+    const bool is_prefill_nt = nv_is_130(cc) && (nt >= 256 && nt <= 65535);
     const int64_t want_k = is_f16 ? 320 : 256;
     if (w_up->ne[0] != want_k || w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
             lo->ne[0] != want_k || (!is_prefill_nt && (nt < 1 || nt > max_nt)) || lo->ne[2] != 1 || lo->ne[3] != 1 ||

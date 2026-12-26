@@ -43,7 +43,7 @@ struct common_speculative_output_limits {
 };
 
 // return the output limits needed for speculative decoding
-// Auto-prepend ngram-simple (size_m capped to NV_OPT_AUTO_NGRAM_M, default 12) before draft-mtp
+// Auto-prepend ngram-simple (size_m capped to NV_OPT_AUTO_NGRAM_M, default 48) before draft-mtp
 // when no ngram speculator is explicitly configured. Called before output/rs_seq sizing.
 void common_speculative_apply_auto_ngram(common_params_speculative & spec);
 
