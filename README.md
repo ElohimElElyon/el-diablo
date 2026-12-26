@@ -44,11 +44,9 @@ KV: `f16` RAM | Max Ctx: **768k** | Draft: `MTP n=2` | Source: [unsloth/Qwen4-35
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Prefill (`pp512 / pp2048`) | **1834 / 2271** | **1494 / 1956** | TBD | TBD | TBD | TBD |
 | Decode raw (`tg128`) | **131.1** | **84.7** | TBD | TBD | TBD | TBD |
-| Decode draft -- code | **164.2*** | -- | -- | -- | -- | -- |
-| Decode draft -- prose | TBD | -- | -- | -- | -- | -- |
-| Decode draft -- repo edit | TBD | -- | -- | -- | -- | -- |
-
-*\*Measured at 768k context.*
+| Decode draft -- code | **165.7** | -- | -- | -- | -- | -- |
+| Decode draft -- prose | **148.4** | -- | -- | -- | -- | -- |
+| Decode draft -- repo edit | **330.8** | -- | -- | -- | -- | -- |
 
 ### Qwen3.8-Flash-Next 118B (`IQ1_M GSQ-RCO`)
 KV: `f16` RAM | Max Ctx: **160k** | Draft: `DFlash2 n=3` | Source: [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) + [incoai/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2-GGUF)
@@ -68,9 +66,9 @@ KV: `f16` VRAM | Max Ctx: **96k** | Draft: `MTP n=2` | Source: [unsloth/Qwen3.8-
 | :--- | ---: | ---: | ---: | ---: |
 | Prefill (`pp512 / pp2048`) | **440 / 503** | **383 / 432** | TBD | TBD |
 | Decode raw (`tg128`) | **35.9** | **33.9** | TBD | TBD |
-| Decode draft -- code | **63.1** | -- | -- | -- |
-| Decode draft -- prose | TBD | -- | -- | -- |
-| Decode draft -- repo edit | TBD | -- | -- | -- |
+| Decode draft -- code | **56.8** | -- | -- | -- |
+| Decode draft -- prose | **56.4** | -- | -- | -- |
+| Decode draft -- repo edit | **122.8** | -- | -- | -- |
 
 ### Qwen3.8-27B (`NVFP4-QAD`)
 KV: `f8_e4m3` VRAM | Max Ctx: **262k** | Draft: `MTP n=2` | Source: [waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF](https://huggingface.co/waseigo/Qwen3.8-27B-NVFP4-QAD-MTP-GGUF)
@@ -79,9 +77,9 @@ KV: `f8_e4m3` VRAM | Max Ctx: **262k** | Draft: `MTP n=2` | Source: [waseigo/Qwe
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Prefill (`pp512 / pp2048`) | **459 / 512** | **396 / 418** | TBD | TBD | TBD |
 | Decode raw (`tg128`) | **53.4** | **50.7** | TBD | TBD | TBD |
-| Decode draft -- code | **89.1** | -- | -- | -- | -- |
-| Decode draft -- prose | TBD | -- | -- | -- | -- |
-| Decode draft -- repo edit | TBD | -- | -- | -- | -- |
+| Decode draft -- code | **85.0** | -- | -- | -- | -- |
+| Decode draft -- prose | **80.4** | -- | -- | -- | -- |
+| Decode draft -- repo edit | **156.2** | -- | -- | -- | -- |
 
 ### Muse-Glimmer-1.5-30B (`INT4 FQ4_256`)
 KV: `f16` VRAM | Max Ctx: **832k** | Draft: `DFlash2 n=4` | Converted from [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) + [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant)
