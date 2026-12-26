@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common.cuh"
 #include "ssm-conv.cuh"
 #include "ggml.h"
@@ -27,15 +29,34 @@ struct ggml_cuda_gdn_gate_fusion {
     int64_t       sb_s      = 0;
 };
 
-inline bool nv_opt_gdn() {
-    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_GDN");
-    return v;
-}
+inline bool nv_opt_gdn()           { return nv_opt_global(); }
+inline bool nv_opt_gdn_conv_fuse() { return nv_opt_global(); }
 
-inline bool nv_opt_gdn_conv_fuse() {
-    static const bool v = nv_opt_gdn() && nv_env_enabled("NV_OPT_GDN_CONV_FUSE");
-    return v;
-}
+// replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
+struct gdn_replay_args {
+    const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
+    const float *   pv;    // [S_v, H, n_pend, n_seqs]
+    const float *   pgb;   // [g0, H, 2*n_pend, n_seqs], gates then betas
+    const int32_t * n_rep; // [n_seqs]
+    int64_t         sk1, sk2, sk3; // head, token and seq strides in floats
+    int64_t         sv1, sv2, sv3;
+    int64_t         sg1, sg2, sg3;
+    int             n_pend;
+    bool            keep;  // write the state after the replay, not the final one
+
+    // optional: store the k, v, g, beta inputs of the new tokens (fused cpys)
+    float *         st[4];
+    int64_t         st2[4]; // token stride in floats
+    int64_t         st3[4]; // seq stride in floats
+    unsigned *      pend_cnt; // non-null when st[0..3] alias pk/pv/pgb: retiring-CTA counters
+    int             k_group;  // H / H_k for retiring-CTA k-store count
+
+    // prologue: see ggml_cuda_gated_delta_net_prologue
+    float           eps;
+    float           qk_scale;
+    const float *   dt;
+    const float *   a;
+};
 
 bool ggml_cuda_gdn_can_fuse_gates_n1_sm60(const ggml_backend_cuda_context & ctx,
                                           const ggml_tensor *               gdn,
