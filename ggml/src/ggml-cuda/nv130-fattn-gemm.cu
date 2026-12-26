@@ -917,17 +917,14 @@ bool ggml_cuda_try_fattn_vec_f16_gqa_sm60(ggml_backend_cuda_context & ctx, ggml_
 
     const bool is_cmask = ggml_flash_attn_ext_has_cmask(dst);
     const bool i32_sel  = mask != nullptr && mask->type == GGML_TYPE_I32 && !is_cmask;
-    static const int max_q_sel = []() {
-        const char * e = std::getenv("NV_OPT_FA_F16_GQA_MAX_Q");
-        return e ? std::atoi(e) : 1;
-    }();
-    if (Q->ne[1] > (i32_sel ? max_q_sel : 1)) {
+    const bool dense_small_q = !i32_sel && Q->ne[1] >= 2 && Q->ne[1] <= 4 && K->ne[1] <= 2048;
+    if (Q->ne[1] > 1 && !dense_small_q) {
         return false;
     }
     if (i32_sel && (mask->ne[0] <= 1 || mask->ne[1] < Q->ne[1] || Q->ne[3] % mask->ne[3] != 0 || !ggml_is_contiguous(mask))) {
         return false;
     }
-    if (!i32_sel && K->ne[1] < 512) {
+    if (!i32_sel && Q->ne[1] == 1 && K->ne[1] < 512) {
         return false;
     }
 
