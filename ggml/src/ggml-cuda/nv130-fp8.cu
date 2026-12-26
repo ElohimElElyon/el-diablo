@@ -137,14 +137,15 @@ static __global__ void fp8_pack_y_eo_sm60(
 
 // High-BW NV130 FP8 GEMM for 2 <= N <= 6: R1 x K8 coalesced 256B row loads, pre-packed half2 Y,
 // per-superblock FP32 flush (overflow-safe), zero SMEM, zero barriers.
-template <int BN, bool SPLIT_K = false>
+template <int BN, bool SPLIT_K = false, bool PUSH_PEER = false>
 __launch_bounds__(128, 4)
 static __global__ void fp8_gemm_r1k8_sm60(
         const uint8_t * __restrict__ W_ptr, const half2 * __restrict__ Yh_ptr, float * __restrict__ D_ptr,
         const float * __restrict__ d_scale,
         int M, int N, int K, int nb01, int ldc,
         int64_t stride_w, int64_t stride_d,
-        int split_k) {
+        int split_k,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     const int wid  = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -203,6 +204,7 @@ static __global__ void fp8_gemm_r1k8_sm60(
     }
 
     const float scale_full = (d_scale ? __ldg(d_scale) : 1.0f) * 256.0f;
+    float out_v[PUSH_PEER ? BN : 1];
     #pragma unroll
     for (int j = 0; j < BN; ++j) {
         float v = facc[j];
@@ -217,11 +219,35 @@ static __global__ void fp8_gemm_r1k8_sm60(
                 }
             } else {
                 D[(int64_t) j * ldc + row] = val;
+                if constexpr (PUSH_PEER) {
+                    out_v[j] = val;
+                }
             }
         }
     }
+    if constexpr (!SPLIT_K && PUSH_PEER) {
+        // Host guard enforces M % 16 == 0, n_batch == 1, ldc == M when PUSH_PEER is true.
+        __shared__ float s_peer[BN][16];
+        if (lk == 0) {
+            #pragma unroll
+            for (int j = 0; j < BN; ++j) {
+                if (j < N) {
+                    s_peer[j][wid * 4 + lm] = out_v[j];
+                }
+            }
+        }
+        __syncthreads();
+        const int total_q = N * 4;
+        if (threadIdx.x < total_q) {
+            const int j = threadIdx.x >> 2;
+            const int q = threadIdx.x & 3;
+            const float * sp = s_peer[j] + (q << 2);
+            reinterpret_cast<uint2 *>(peer_out + (int64_t) j * ldc + (int64_t) blockIdx.x * 16)[q] =
+                nv130_ar_pack_f16_u2(sp[0], sp[1], sp[2], sp[3]);
+        }
+    }
 #else
-    GGML_UNUSED_VARS(W_ptr, Yh_ptr, D_ptr, d_scale, M, N, K, nb01, ldc, stride_w, stride_d, split_k);
+    GGML_UNUSED_VARS(W_ptr, Yh_ptr, D_ptr, d_scale, M, N, K, nb01, ldc, stride_w, stride_d, split_k, peer_out);
 #endif
 }
 
@@ -1299,15 +1325,28 @@ bool ggml_cuda_mul_mat_fp8_nv(
             if (split_k_r > 1) {
                 CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
             }
+            half * r1k8_ar_peer = nullptr;
+            if (split_k_r == 1 && n_batch == 1 && ne11 <= 3 && (ne01 % 16) == 0 && ldc == ne01 &&
+                    ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                    ctx.ar_push.node == dst && ctx.ar_push.ne == int64_t(ne01) * ne11 &&
+                    (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+                r1k8_ar_peer = ctx.ar_push.peer;
+                ctx.ar_push.pushed = true;
+            }
             auto launch_r1k8 = [&](auto bn_tag) {
                 constexpr int BN_R = decltype(bn_tag)::value;
                 if (split_k_r > 1) {
-                    fp8_gemm_r1k8_sm60<BN_R, true><<<grid_r, 128, 0, stream>>>(
+                    fp8_gemm_r1k8_sm60<BN_R, true, false><<<grid_r, 128, 0, stream>>>(
                         (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
                         d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
                         stride_w, stride_d, split_k_r);
+                } else if (r1k8_ar_peer != nullptr) {
+                    fp8_gemm_r1k8_sm60<BN_R, false, true><<<grid_r, 128, 0, stream>>>(
+                        (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
+                        d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
+                        stride_w, stride_d, 1, r1k8_ar_peer);
                 } else {
-                    fp8_gemm_r1k8_sm60<BN_R, false><<<grid_r, 128, 0, stream>>>(
+                    fp8_gemm_r1k8_sm60<BN_R, false, false><<<grid_r, 128, 0, stream>>>(
                         (const uint8_t *) src0->data, yh_buf.ptr, (float *) dst->data,
                         d_scale, (int) ne01, (int) ne11, (int) ne00, (int) nb01, (int) ldc,
                         stride_w, stride_d, 1);

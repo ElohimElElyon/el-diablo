@@ -837,7 +837,8 @@ static __global__ void fp4_gemm_pair_h2_sm60(
         const float   * __restrict__ w_scale_ptr,
         const float   * __restrict__ g_scale_ptr,
         int M, int N, int K, int nb01, int ldc,
-        ggml_glu_op glu_op, float glu_limit, int split_k = 1) {
+        ggml_glu_op glu_op, float glu_limit, int split_k = 1,
+        half * __restrict__ peer_out = nullptr) {
 #if NV130
     static_assert(!PACK_GLU || (8 * RPW == 16 && BN <= 8 && !SPLIT_K), "PACK_GLU requires 16 rows/CTA, BN <= 8, !SPLIT_K");
     constexpr bool SINGLE_SB    = (BN > 8);
@@ -1148,7 +1149,15 @@ static __global__ void fp4_gemm_pair_h2_sm60(
     const float gs_rem    = HAS_GATE ? ((gs_ep / fp4_safe_ws_f16_sm(gs_ep)) * 4.0f) : 1.0f;
 
     auto hsum = [](half2 h) { return __low2float(h) + __high2float(h); };
+    constexpr bool CAN_PEER = (!HAS_GATE && !PACK_GLU && !SPLIT_K);
+    constexpr int  CTA_ROWS = 8 * RPW;
+    if constexpr (CAN_PEER && DB_Y) {
+        if (peer_out != nullptr) {
+            __syncthreads();
+        }
+    }
     float (*s_glu_out)[16] = reinterpret_cast<float (*)[16]>(sY);
+    float * s_peer = reinterpret_cast<float *>(sY);
     #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if constexpr (BN == 2) {
@@ -1164,6 +1173,10 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                     D_ptr[int64_t(lane_id) * ldc + row0 + r] = val;
                     if constexpr (PACK_GLU) {
                         s_glu_out[lane_id][warp_id * RPW + r] = val;
+                    } else if constexpr (CAN_PEER) {
+                        if (peer_out != nullptr) {
+                            s_peer[lane_id * CTA_ROWS + warp_id * RPW + r] = val;
+                        }
                     }
                 }
             }
@@ -1191,6 +1204,10 @@ static __global__ void fp4_gemm_pair_h2_sm60(
                         D_ptr[int64_t(j) * ldc + row0 + r] = val;
                         if constexpr (PACK_GLU) {
                             s_glu_out[j][warp_id * RPW + r] = val;
+                        } else if constexpr (CAN_PEER) {
+                            if (peer_out != nullptr) {
+                                s_peer[j * CTA_ROWS + warp_id * RPW + r] = val;
+                            }
                         }
                     }
                 }
@@ -1203,9 +1220,23 @@ static __global__ void fp4_gemm_pair_h2_sm60(
             const int64_t out_idx = int64_t(warp_id) * (M >> 4) + blockIdx.x;
             fp4_pack_glu16_warp_sm60(s_glu_out[warp_id], lane_id, out_yq, out_yd, out_idx);
         }
+    } else if constexpr (CAN_PEER) {
+        // Host guard enforces M % CTA_ROWS == 0 and ldc == M when peer_out != nullptr.
+        if (peer_out != nullptr) {
+            __syncthreads();
+            constexpr int Q_PER_ROW = CTA_ROWS >> 2;
+            const int total_q = N * Q_PER_ROW;
+            for (int idx = threadIdx.x; idx < total_q; idx += 256) {
+                const int j = idx / Q_PER_ROW;
+                const int q = idx & (Q_PER_ROW - 1);
+                const float * sp = s_peer + j * CTA_ROWS + (q << 2);
+                reinterpret_cast<uint2 *>(peer_out + int64_t(j) * ldc + int64_t(blockIdx.x) * CTA_ROWS)[q] =
+                    nv130_ar_pack_f16_u2(sp[0], sp[1], sp[2], sp[3]);
+            }
+        }
     }
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, out_yq, out_yd, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit, split_k);
+    GGML_UNUSED_VARS(W_ptr, G_ptr, y_q, y_d, D_ptr, out_yq, out_yd, w_scale_ptr, g_scale_ptr, M, N, K, nb01, ldc, glu_op, glu_limit, split_k, peer_out);
 #endif
 }
 
@@ -3354,6 +3385,15 @@ bool ggml_cuda_mul_mat_fp4(
                 gc.node = dst;
                 gc.data = dst->data;
             }
+            half * h2_ar_peer = nullptr;
+            if (!has_gate && !pack_glu && h2_split_k == 1 && (ne01 % h2_rows_per_cta) == 0 &&
+                    (int64_t) (nb1 / sizeof(float)) == ne01 &&
+                    ctx.ar_push.peer != nullptr && !ctx.ar_push.pushed &&
+                    ctx.ar_push.node == dst && ctx.ar_push.ne == int64_t(ne01) * ne11 &&
+                    (((uintptr_t) ctx.ar_push.peer) & 7) == 0) {
+                h2_ar_peer = ctx.ar_push.peer;
+                ctx.ar_push.pushed = true;
+            }
             auto launch_h2 = [&](auto bn_tag, auto rpw_tag, auto gate_tag, auto pf_tag, auto pack_tag, auto sk_tag) {
                 constexpr int  BN_H = decltype(bn_tag)::value;
                 constexpr int  RPW  = decltype(rpw_tag)::value;
@@ -3378,7 +3418,7 @@ bool ggml_cuda_mul_mat_fp4(
                             (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                             y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                             w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
-                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
+                            (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k, h2_ar_peer);
                         return;
                     }
                 }
@@ -3396,7 +3436,7 @@ bool ggml_cuda_mul_mat_fp4(
                     (const uint8_t *) w_ptr, GT ? (const uint8_t *) g_ptr : nullptr,
                     y_q_ptr, y_d_ptr, (float *) dst->data, out_yq, out_yd,
                     w_scale_ptr, g_scale_ptr, (int) ne01, (int) ne11, (int) ne00,
-                    (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k);
+                    (int) nb01, (int) (nb1 / sizeof(float)), glu_op, glu_limit, h2_split_k, SK ? nullptr : h2_ar_peer);
             };
             if (has_gate) {
                 if (use_gate_r1) {
