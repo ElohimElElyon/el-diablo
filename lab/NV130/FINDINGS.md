@@ -1528,6 +1528,12 @@
 - **Reg-Y `quant.cu` SMEM `store_w` bank-conflict cleanup (`220_*`, `2x P100`)**:
   - Replaced `w_r = tid >> 1, w_h = tid & 1` with `w_r = tid & 63, w_h = tid >> 6` in `quant.cu` Reg-Y kernels (`q_f16_regy`, `q_dense_regy_all`, `q_mmid_regy64_sm60`) and replaced `q_regy_sw_row_eo_sm60` (`__shfl_xor_sync` + `__byte_perm` + 4-way bank conflict) with direct `q_regy_sw_row_lin_sm60` (`STS.16`, `-7` net LOC).
   - True `LD_LIBRARY_PATH` A/B vs `219_8a8154c`: `Qwen4 Q5_K_XL pp2048 2270.4 -> 2276.2 (+0.25%)`, `3.8-FN IQ1_M pp1024 1087.5 -> 1089.5 (+0.18%)`. Gates: `STACK:0` (`903` fns), `test-backend-ops MUL_MAT_ID 1838/1838 PASS`, `3.8-FN` long-prompt greedy bit-exact (`2513 B`).
+- **Auto-`ngram-simple` + `strong_only` for `DFlash2` (`221_*`, `common/speculative.cpp`)**:
+  - Extended `common_speculative_apply_defaults`, `common_speculative_init`, and `strong_only` (`NV_OPT_NGRAM_MTP`) from `DRAFT_MTP`-only to `DRAFT_MTP | DRAFT_DFLASH2` (`+12/-4` LOC). `DFlash2::process()` already chunks accepted batches cleanly into `ctx_dft` up to `n_ubatch`.
+  - Live `llama-server` A/B vs `220_01779aa` (`--temp 0`, `n=256`, `2x P100 250W -sm tensor`):
+    - **`Muse-Glimmer-1.5` (`DFlash2 n=4`)**: `code` **`73.23 -> 74.94 (+2.34%)`**, `prose` **`67.28 -> 69.05 (+2.63%)`**, `repo_edit` **`134.81 -> 247.58 t/s (+83.64%, 248/248 accepted, bit-exact)`**.
+    - **`3.8-FN` (`DFlash2 n=3`)**: `code` **`70.02 -> 74.31 (+6.12%)`**, `prose` `69.93 -> 69.64 (-0.43%)`, `repo_edit` **`100.19 -> 212.12 t/s (+111.72%, 247/247 accepted, bit-exact)`**.
+
 
 
 

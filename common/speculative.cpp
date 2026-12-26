@@ -2915,8 +2915,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
             const char * e = getenv("NV_OPT_NGRAM_MTP");
             return !(e && e[0] == '0');
         }();
-        strong_only = enable_ngram_mtp &&
-                std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.types.end();
+        const bool has_neural_draft =
+                std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.types.end() ||
+                std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.types.end();
+        strong_only = enable_ngram_mtp && has_neural_draft;
         use_fast_idx = opt_global;
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
@@ -3884,7 +3886,10 @@ void common_speculative_apply_auto_ngram(common_params_speculative & spec) {
             (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)|
             (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD)    |
             (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
-    if ((enabled & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) && (enabled & ngram_mask) == 0) {
+    constexpr uint32_t neural_mask =
+            (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP) |
+            (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
+    if ((enabled & neural_mask) && (enabled & ngram_mask) == 0) {
         spec.types.insert(spec.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         spec.ngram_simple.size_m = std::min<uint16_t>(spec.ngram_simple.size_m, auto_ngram_m);
     }
@@ -3923,8 +3928,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)|
                 (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD)    |
                 (1u << COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        constexpr uint32_t neural_mask =
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP) |
+                (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2);
         if (opt_auto_ngram && params.draft.ctx_dft != nullptr &&
-                (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP)) &&
+                (enabled_configs & neural_mask) &&
                 (enabled_configs & ngram_mask) == 0) {
             enabled_configs |= (1u << COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
         }
