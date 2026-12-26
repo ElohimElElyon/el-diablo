@@ -3839,49 +3839,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
-    // Sibling NVFP4 GDN pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1.
-    if (nv_opt_fp4() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
-            node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_NVFP4 && node->src[1]->type == GGML_TYPE_F32) {
-        auto scale_ok = [](const ggml_tensor * s) {
-            return s == nullptr || (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == 1);
-        };
-        const ggml_tensor * scale_a = ggml_get_src_scale(node, 0);
-        if (scale_ok(scale_a)) {
-            if (i + 2 < cgraph->n_nodes) {
-                const ggml_op ops3[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
-                const int out3[] = { i + 1, i + 2 };
-                if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, out3, 2) &&
-                        cgraph->nodes[i + 1]->src[0] == node &&
-                        cgraph->nodes[i + 1]->data == node->data &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, out3, 2)) {
-                    ggml_tensor * mm_b = cgraph->nodes[i + 2];
-                    const ggml_tensor * scale_b = ggml_get_src_scale(mm_b, 0);
-                    if (mm_b->src[0]->type == GGML_TYPE_NVFP4 && mm_b->src[1] == node->src[1] &&
-                            scale_ok(scale_b) &&
-                            ggml_cuda_mul_mat_fp4_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1],
-                                                       node, mm_b, scale_a, scale_b)) {
-                        return 2;
-                    }
-                }
-            }
-            if (i + 1 < cgraph->n_nodes) {
-                const ggml_op ops2[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
-                const int out2[] = { i, i + 1 };
-                if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, out2, 2) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out2, 2)) {
-                    ggml_tensor * mm_b = cgraph->nodes[i + 1];
-                    const ggml_tensor * scale_b = ggml_get_src_scale(mm_b, 0);
-                    if (mm_b->src[0]->type == GGML_TYPE_NVFP4 && mm_b->src[1] == node->src[1] &&
-                            scale_ok(scale_b) &&
-                            ggml_cuda_mul_mat_fp4_pair(*cuda_ctx, node->src[0], mm_b->src[0], node->src[1],
-                                                       node, mm_b, scale_a, scale_b)) {
-                        return 1;
-                    }
-                }
-            }
-        }
-    }
-
     // Sibling small-M F16/BF16 pair fusion on NV130: MUL_MAT(a), [RESHAPE], MUL_MAT(b) sharing src1 (e.g. GDN ssm_beta + ssm_alpha).
     if (nv_opt_q() && nv_is_130(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
             !scaled_mm && node->op == GGML_OP_MUL_MAT &&

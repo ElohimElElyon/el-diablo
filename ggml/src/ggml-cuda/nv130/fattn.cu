@@ -11,8 +11,7 @@
 #include <cstdlib>
 
 static inline bool nv_opt_fa_gemm() {
-    static const bool v = nv_opt_fa() && nv_env_enabled("NV_OPT_FA_GEMM");
-    return v;
+    return nv_opt_fa();
 }
 
 bool ggml_cuda_fattn_gemm_can_use(int device, const ggml_tensor * dst) {
@@ -879,8 +878,7 @@ bool ggml_cuda_try_fattn_vec_f16_gqa_sm60(ggml_backend_cuda_context & ctx, ggml_
     GGML_UNUSED_VARS(ctx, dst);
     return false;
 #else
-    static const bool opt_en = nv_opt_fa() && nv_env_enabled("NV_OPT_FA_F16_GQA");
-    if (!opt_en) {
+    if (!nv_opt_fa()) {
         return false;
     }
     const int id = ggml_cuda_get_device();
@@ -1125,8 +1123,7 @@ bool ggml_cuda_try_fattn_staged_pinned_sm60(
     GGML_UNUSED_VARS(ctx, dst, dispatch);
     return false;
 #else
-    static const bool opt_en = nv_opt_fa() && nv_env_enabled("NV_OPT_KV_PINNED_STAGE");
-    if (!opt_en) {
+    if (!nv_opt_fa()) {
         return false;
     }
     const int id = ggml_cuda_get_device();

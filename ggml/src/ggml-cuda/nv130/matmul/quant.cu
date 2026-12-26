@@ -2597,11 +2597,7 @@ static bool q6k_try_gemv_n1_sm60(
     const int64_t s2     = dst->nb[2] / sizeof(float);
     const int64_t ids_s1 = ids ? (ids->nb[1] / sizeof(int32_t)) : 0;
 
-    static const bool enable_sb_small = []() {
-        const char * e = getenv("GGML_Q_HFMA2_SB_SMALL");
-        return !(e && e[0] == '0');
-    }();
-    const bool can_sb_small = (n_sb == 1) || (enable_sb_small && (n_sb == 2 || n_sb == 4));
+    const bool can_sb_small = (n_sb == 1 || n_sb == 2 || n_sb == 4);
     auto run_q6_ch = [&](int ch, float * out_ptr) -> bool {
         if (ch == 0) {
             if (!can_sb_small) return false;
@@ -3445,11 +3441,7 @@ static bool qk_try_gemv_n1_sm60(
     const int n_sb         = (int) (ne00 >> 8);
     const int64_t n_slots  = ids ? ids->ne[0] : ne11;
     const int64_t n_tok    = ids ? dst->ne[2] : ne12;
-    static const bool enable_sb_small = []() {
-        const char * e = getenv("GGML_Q_HFMA2_SB_SMALL");
-        return !(e && e[0] == '0');
-    }();
-    const bool can_sb_small = (n_sb == 1) || (enable_sb_small && (n_sb == 2 || n_sb == 4));
+    const bool can_sb_small = (n_sb == 1 || n_sb == 2 || n_sb == 4);
     const int n_b16      = n_sb << 4;
     const int n_y_rows   = (int) (n_tok * ne11);
     const int stride_blk = (int) (nb01 / blk_sz);
@@ -3466,8 +3458,7 @@ static bool qk_try_gemv_n1_sm60(
     auto run_choice = [&](int ch, float * out_ptr) -> bool {
         if (ch == 0) {
             if (!can_sb_small) return false;
-            static const bool opt_sb1_r4 = nv_opt_global() && nv_env_enabled("NV_OPT_Q5K_SB1_R4");
-            if (opt_sb1_r4 && n_sb == 1 && !has_gate && !is_q4k && ne01 >= 64) {
+            if (n_sb == 1 && !has_gate && !is_q4k && ne01 >= 64) {
                 const int64_t m_blocks_r4 = (ne01 + 63) / 64;
                 if (m_blocks_r4 > 0 && m_blocks_r4 <= 65535 && m_blocks_r4 * n_slots * n_tok >= 56) {
                     const dim3 grid_r4((unsigned int) m_blocks_r4, (unsigned int) n_slots, (unsigned int) n_tok);
@@ -4440,110 +4431,6 @@ static __device__ const __align__(16) uint2 iq3s_p_sm60[512] = {
 
 #endif
 
-struct mmid_small_bucket_sm60 {
-    int32_t  expert_id;
-    uint8_t  n_toks;
-    uint8_t  tok[2];
-    uint16_t dst[2];
-};
-
-// O(n_slots) per-lane parallel coalescer for small-N MUL_MAT_ID (n_slots <= 64, MAX_BN=2).
-// Even-rank occurrences open a bucket and write directly in one coalesced pass.
-__launch_bounds__(32, 1)
-static __global__ void mmid_small_coalesce_sm60(
-        const int32_t * __restrict__ ids_ptr,
-        mmid_small_bucket_sm60 * __restrict__ buckets,
-        int32_t * __restrict__ n_buckets_out,
-        int n_experts, int n_used, int n_tok, int64_t ids_s1) {
-#if NV130
-    __shared__ int32_t s_id[64];
-    __shared__ uint8_t s_tok[64];
-    const int lane = threadIdx.x;
-    const int n_slots = n_used * n_tok;
-
-    int32_t my_id[2] = { -2, -2 };
-    uint8_t my_tok[2] = { 0, 0 };
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int i = lane + p * 32;
-        if (i < n_slots) {
-            int t = 0, r = i;
-            while (r >= n_used) { r -= n_used; ++t; }
-            const int32_t id = ids_ptr[r + int64_t(t) * ids_s1];
-            my_id[p] = (id >= 0 && id < n_experts) ? id : -1;
-            my_tok[p] = (uint8_t) t;
-        }
-        s_id[i] = my_id[p];
-        s_tok[i] = my_tok[p];
-    }
-    __syncwarp();
-
-    bool is_lead[2] = { false, false };
-    int  partner[2] = { -1, -1 };
-    #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int i = lane + p * 32;
-        const int32_t id = my_id[p];
-        if (id >= -1) {
-            int rank = 0;
-            for (int j = 0; j < i; ++j) {
-                rank += (s_id[j] == id);
-            }
-            if ((rank & 1) == 0) {
-                is_lead[p] = true;
-                for (int j = i + 1; j < n_slots; ++j) {
-                    if (s_id[j] == id) { partner[p] = j; break; }
-                }
-            }
-        }
-    }
-
-    const uint32_t lm0 = __ballot_sync(0xffffffffu, is_lead[0]);
-    const uint32_t lm1 = __ballot_sync(0xffffffffu, is_lead[1]);
-    const int n0 = __popc(lm0);
-    const int n1 = __popc(lm1);
-    const uint32_t pre = (lane == 0) ? 0u : ((1u << lane) - 1u);
-
-    if (is_lead[0]) {
-        const int bk = __popc(lm0 & pre);
-        mmid_small_bucket_sm60 out;
-        out.expert_id = my_id[0];
-        out.tok[0] = my_tok[0];
-        out.dst[0] = (uint16_t) lane;
-        if (partner[0] >= 0) {
-            out.tok[1] = s_tok[partner[0]];
-            out.dst[1] = (uint16_t) partner[0];
-            out.n_toks = 2;
-        } else {
-            out.tok[1] = 0;
-            out.dst[1] = 0;
-            out.n_toks = 1;
-        }
-        buckets[bk] = out;
-    }
-    if (is_lead[1]) {
-        const int bk = n0 + __popc(lm1 & pre);
-        mmid_small_bucket_sm60 out;
-        out.expert_id = my_id[1];
-        out.tok[0] = my_tok[1];
-        out.dst[0] = (uint16_t) (lane + 32);
-        if (partner[1] >= 0) {
-            out.tok[1] = s_tok[partner[1]];
-            out.dst[1] = (uint16_t) partner[1];
-            out.n_toks = 2;
-        } else {
-            out.tok[1] = 0;
-            out.dst[1] = 0;
-            out.n_toks = 1;
-        }
-        buckets[bk] = out;
-    }
-    if (lane == 0) *n_buckets_out = n0 + n1;
-#else
-    GGML_UNUSED_VARS(ids_ptr, buckets, n_buckets_out, n_experts, n_used, n_tok, ids_s1);
-#endif
-}
-
 // Pure-ALU sign application for 4-bit nibble packed via u = w16 | (w16 << 14):
 //   j=0: shifts (15,14); j=1: (11,10); j=2: (7,6); j=3: (3,2).
 // Replaces s_sgn[16] (128 B SMEM + 32 bank-conflicted LDS.U.64/iter).
@@ -4553,16 +4440,14 @@ static __device__ __forceinline__ uint32_t iq_apply_sign_lop3_sm60(uint32_t g, u
     return out;
 }
 
-template <ggml_type TYPE, bool USE_DEDUP, bool FAST_SWIGLU = false>
-__launch_bounds__(128, (TYPE == GGML_TYPE_IQ2_S) ? 4 : (USE_DEDUP ? 4 : 6))
+template <ggml_type TYPE, bool FAST_SWIGLU = false>
+__launch_bounds__(128, (TYPE == GGML_TYPE_IQ2_S) ? 4 : 6)
 static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         const uint8_t * __restrict__ W_ptr,
         const uint8_t * __restrict__ G_ptr,
         const uint4   * __restrict__ Yh_ptr,
         const float2  * __restrict__ Yds_ptr,
         const int32_t * __restrict__ ids_ptr,
-        const mmid_small_bucket_sm60 * __restrict__ buckets,
-        const int32_t * __restrict__ n_buckets_ptr,
         float         * __restrict__ D_ptr,
         int M, int n_sb, int n_experts, int n_used, int ne11,
         int64_t nb01, int64_t nb02, int n_b16,
@@ -4574,24 +4459,15 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
                             : ((TYPE == GGML_TYPE_IQ3_XXS) ? sizeof(block_iq3_xxs) : sizeof(block_iq3_s));
     const int bid = blockIdx.y;
     int32_t exp_id;
-    uint8_t n_toks;
-    uint8_t toks[2];
-    uint16_t dsts[2];
-    if constexpr (USE_DEDUP) {
-        if (bid >= *n_buckets_ptr) return;
-        const mmid_small_bucket_sm60 bk = buckets[bid];
-        exp_id = bk.expert_id;
-        n_toks = bk.n_toks;
-        toks[0] = bk.tok[0]; toks[1] = bk.tok[1];
-        dsts[0] = bk.dst[0]; dsts[1] = bk.dst[1];
-    } else {
+    uint8_t toks[1];
+    uint16_t dsts[1];
+    {
         const int tok = bid / n_used;
         const int slot = bid - tok * n_used;
         const int32_t id = ids_ptr[slot + int64_t(tok) * ids_s1];
         exp_id = (id >= 0 && id < n_experts) ? id : -1;
-        n_toks = 1;
-        toks[0] = (uint8_t) tok; toks[1] = 0;
-        dsts[0] = (uint16_t) bid; dsts[1] = 0;
+        toks[0] = (uint8_t) tok;
+        dsts[0] = (uint16_t) bid;
     }
 
     const uint32_t tid_u = threadIdx.x;
@@ -4605,19 +4481,9 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
             const int tok0 = toks[0];
             const int slot0 = dsts[0] - tok0 * n_used;
             float * D0 = D_ptr + int64_t(slot0) * s1 + int64_t(tok0) * s2;
-            float * D1 = nullptr;
-            if (n_toks > 1) {
-                const int tok1 = toks[1];
-                const int slot1 = dsts[1] - tok1 * n_used;
-                D1 = D_ptr + int64_t(slot1) * s1 + int64_t(tok1) * s2;
-            }
             for (int row_base = (blockIdx.x * 8 + hw) * 2; row_base < M; row_base += row_step) {
                 if (row_base + 0 < M) D0[row_base + 0] = 0.0f;
                 if (row_base + 1 < M) D0[row_base + 1] = 0.0f;
-                if (D1 != nullptr) {
-                    if (row_base + 0 < M) D1[row_base + 0] = 0.0f;
-                    if (row_base + 1 < M) D1[row_base + 1] = 0.0f;
-                }
             }
         }
         return;
@@ -4911,14 +4777,9 @@ static __global__ void iq_gemv_glu_sp2_hfma2_sm60(
         }
     };
 
-    if constexpr (USE_DEDUP) {
-        if (n_toks == 1) run_bn(std::integral_constant<int, 1>{});
-        else             run_bn(std::integral_constant<int, 2>{});
-    } else {
-        run_bn(std::integral_constant<int, 1>{});
-    }
+    run_bn(std::integral_constant<int, 1>{});
 #else
-    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, ids_ptr, buckets, n_buckets_ptr,
+    GGML_UNUSED_VARS(W_ptr, G_ptr, Yh_ptr, Yds_ptr, ids_ptr,
                      D_ptr, M, n_sb, n_experts, n_used, ne11, nb01, nb02, n_b16,
                      s1, s2, ids_s1, glu_op, glu_limit);
 #endif
@@ -4928,12 +4789,7 @@ static bool iq_try_gemv_glu_sp2_sm60(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_tensor * gate, ggml_glu_op glu_op, float glu_limit) {
-    static const bool opt_sp2   = nv_env_enabled("NV_OPT_IQ_GLU_SP2");
-    static const bool opt_dedup = []() {
-        const char * e = std::getenv("NV_OPT_MMID_DEDUP");
-        return e != nullptr && std::strcmp(e, "1") == 0;
-    }();
-    if (!opt_sp2 || gate == nullptr || ids == nullptr) return false;
+    if (gate == nullptr || ids == nullptr) return false;
     const ggml_type type = src0->type;
     if (type != GGML_TYPE_IQ2_S && type != GGML_TYPE_IQ3_XXS && type != GGML_TYPE_IQ3_S) return false;
 
@@ -4975,41 +4831,24 @@ static bool iq_try_gemv_glu_sp2_sm60(
     const float2 * yds_ptr = nullptr;
     q_get_or_pack_y16_sm60(ctx, src1, (int) (ne11 * n_tok), n_b16, (int) ne11, nb11, nb12, yh_alloc, yds_alloc, yh_ptr, yds_ptr);
 
-    const bool use_dedup = opt_dedup && n_tok >= 2 && n_tok <= 5 && n_slots <= 64;
-    ggml_cuda_pool_alloc<mmid_small_bucket_sm60> bk_alloc(ctx.pool());
-    ggml_cuda_pool_alloc<int32_t>                nb_alloc(ctx.pool());
-    if (use_dedup) {
-        bk_alloc.alloc(64);
-        nb_alloc.alloc(1);
-        mmid_small_coalesce_sm60<<<1, 32, 0, stream>>>(
-            (const int32_t *) ids->data, bk_alloc.get(), nb_alloc.get(),
-            (int) ne02, (int) n_used, (int) n_tok, ids_s1);
-    }
-
     // Keep gx=20 for small n_slots (<40) so pp2/pp3 stay full-wave; clamp to 4 for n_slots>=40
     // (160 CTAs at n_slots=40 fits 1 wave at 3 CTA/SM, cutting 16 KB IQ2_S LUT copies 5x).
-    const int64_t gx_base = (!use_dedup && n_slots >= 40 && m_blocks >= 4)
+    const int64_t gx_base = (n_slots >= 40 && m_blocks >= 4)
         ? std::min<int64_t>(m_blocks, 4)
         : m_blocks;
     const dim3 grid((unsigned int) gx_base, (unsigned int) n_slots, 1);
     auto launch = [&](auto type_tag) {
         constexpr ggml_type T = decltype(type_tag)::value;
-        if (use_dedup) {
+        if (glu_op == GGML_GLU_OP_SWIGLU) {
             iq_gemv_glu_sp2_hfma2_sm60<T, true><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-                yh_ptr, yds_ptr, (const int32_t *) ids->data, bk_alloc.get(), nb_alloc.get(),
-                (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
-                (int64_t) nb01, (int64_t) nb02, n_b16, s1, s2, ids_s1, glu_op, glu_limit);
-        } else if (glu_op == GGML_GLU_OP_SWIGLU) {
-            iq_gemv_glu_sp2_hfma2_sm60<T, false, true><<<grid, 128, 0, stream>>>(
-                (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-                yh_ptr, yds_ptr, (const int32_t *) ids->data, nullptr, nullptr,
+                yh_ptr, yds_ptr, (const int32_t *) ids->data,
                 (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
                 (int64_t) nb01, (int64_t) nb02, n_b16, s1, s2, ids_s1, glu_op, glu_limit);
         } else {
-            iq_gemv_glu_sp2_hfma2_sm60<T, false, false><<<grid, 128, 0, stream>>>(
+            iq_gemv_glu_sp2_hfma2_sm60<T, false><<<grid, 128, 0, stream>>>(
                 (const uint8_t *) src0->data, (const uint8_t *) gate->data,
-                yh_ptr, yds_ptr, (const int32_t *) ids->data, nullptr, nullptr,
+                yh_ptr, yds_ptr, (const int32_t *) ids->data,
                 (float *) dst->data, (int) ne01, n_sb, (int) ne02, (int) n_used, (int) ne11,
                 (int64_t) nb01, (int64_t) nb02, n_b16, s1, s2, ids_s1, glu_op, glu_limit);
         }
@@ -5822,10 +5661,7 @@ static __global__ void q8_0_gemm_hfma2_small_n_sm60(
 #endif
 }
 
-static inline bool nv_opt_q8_shflx() {
-    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_Q8_SHFLX");
-    return v;
-}
+static inline bool nv_opt_q8_shflx() { return nv_opt_q(); }
 
 // Warp-SHFL X Q8_0 GEMV/small-N (N=4..8, K%256==0, zero SMEM, zero __syncthreads).
 // Uses existing q8_0_pack_y_h2_sm60 layout (ev/od half2 + per-16 float2 yds).
@@ -6927,31 +6763,10 @@ static __global__ void q4k_gemm_regy_sm60(
 #endif
 }
 
-static inline int nv_opt_regy_max_n() {
-    static const int v = []() {
-        const char * e = getenv("NV_OPT_REGY_MAX_N");
-        return (e && e[0]) ? std::max<int>(0, atoi(e)) : 256;
-    }();
-    return v;
-}
-static inline int nv_opt_regy_min_n() {
-    static const int v = []() {
-        const char * e = getenv("NV_OPT_REGY_MIN_N");
-        return (e && e[0]) ? std::max<int>(1, atoi(e)) : 16;
-    }();
-    return v;
-}
-static inline int nv_opt_regy_sk_min_tiles() {
-    static const int v = []() {
-        const char * e = getenv("NV_OPT_REGY_SK_MIN_TILES");
-        return (e && e[0]) ? std::max<int>(0, atoi(e)) : 224;
-    }();
-    return v;
-}
-static inline bool nv_opt_regy_ypackc() {
-    static const bool v = nv_env_enabled("NV_OPT_YPACKC") && nv_env_enabled("NV_OPT_REGY_YPACKC");
-    return v;
-}
+static inline int  nv_opt_regy_max_n()        { return 256; }
+static inline int  nv_opt_regy_min_n()        { return 16; }
+static inline int  nv_opt_regy_sk_min_tiles() { return 224; }
+static inline bool nv_opt_regy_ypackc()       { return true; }
 
 static inline void q_regy_get_or_pack_y(
         ggml_backend_cuda_context & ctx,
@@ -7462,14 +7277,6 @@ bool ggml_cuda_mul_mat_q_hfma2(
         }
     }
 
-    static const int64_t env_min_n = []() {
-        const char * e = getenv("GGML_Q_HFMA2_MIN_N");
-        return (e && e[0]) ? std::max<int64_t>(1, atol(e)) : -1;
-    }();
-    static const int64_t env_max_n = []() {
-        const char * e = getenv("GGML_Q_HFMA2_TILED_MAX_N");
-        return (e && e[0]) ? std::max<int64_t>(0, atol(e)) : -1;
-    }();
     const bool q4_small_n = (src0->type == GGML_TYPE_Q4_0 && (ne11 >= 2 || gate != nullptr) && ne11 <= 8);
     const int64_t default_min_n = q4_small_n ? 1 : nv_thresh::q_hfma2_min_batch;
     const bool q8_thin_m = (src0->type == GGML_TYPE_Q8_0 && gate == nullptr && ne01 <= 320 && ne00 >= 2048 && (ne00 % 256) == 0);
@@ -7483,10 +7290,8 @@ bool ggml_cuda_mul_mat_q_hfma2(
                              src0->type == GGML_TYPE_IQ2_S   || src0->type == GGML_TYPE_IQ3_XXS ||
                              src0->type == GGML_TYPE_IQ3_S   || src0->type == GGML_TYPE_IQ1_S ||
                              src0->type == GGML_TYPE_IQ1_M   || src0->type == GGML_TYPE_Q2_0);
-    const int64_t min_n = tiled_only
-        ? std::max<int64_t>(9, (env_min_n >= 0) ? env_min_n : default_min_n)
-        : ((env_min_n >= 0) ? env_min_n : default_min_n);
-    const int64_t max_tiled_n = (env_max_n >= 0) ? env_max_n : default_max_n;
+    const int64_t min_n = tiled_only ? std::max<int64_t>(9, default_min_n) : default_min_n;
+    const int64_t max_tiled_n = default_max_n;
     if (ne11 < min_n || ne11 > max_tiled_n) {
         return false;
     }
@@ -7918,11 +7723,6 @@ static __global__ void f16_gemm_regy_sm60(
 #endif
 }
 
-static inline int f16_regy_env_int(const char * name, int def) {
-    const char * s = std::getenv(name);
-    return (s && s[0]) ? std::atoi(s) : def;
-}
-
 template <bool IS_BF16>
 static __device__ __forceinline__ void wh_sm_load_w4(
         const uint16_t * __restrict__ W, int m, int k, int stride_w, float2 & f0, float2 & f1) {
@@ -8111,8 +7911,7 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) return false;
     if (!ggml_cuda_is_aligned(src0, 16) || (src0->nb[1] % 16) != 0) return false;
 
-    static const bool opt_small_m = nv_env_enabled("NV_OPT_SMALL_M");
-    if (opt_small_m && M >= 1 && M <= 64 && N >= 9 && K >= 256 && (K % 4) == 0 &&
+    if (M >= 1 && M <= 64 && N >= 9 && K >= 256 && (K % 4) == 0 &&
             ggml_cuda_is_aligned(src1, 16) && (src1->nb[1] % 16) == 0) {
         cudaStream_t stream = ctx.stream();
         const int stride_w = (int) (src0->nb[1] / sizeof(uint16_t));
@@ -8159,8 +7958,6 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
 
     if (is_bf16) return false;
     if (ggml_prec_get_acc(dst) == GGML_PREC_F32) return false;
-    static const bool opt_f16_regy = nv_env_enabled("NV_OPT_F16_REGY");
-    if (!opt_f16_regy) return false;
 
     // Keep existing thin-M BK=16 Stream-K fast path intact (hc_down / router).
     if (M >= 128 && M <= 384 && N >= 256 && N <= 512 && K >= 4096 && (K % 512) == 0) {
@@ -8181,20 +7978,17 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
         return true;
     }
 
-    static const int min_m        = f16_regy_env_int("NV_OPT_F16_REGY_MIN_M", 65);
-    static const int min_n        = f16_regy_env_int("NV_OPT_F16_REGY_MIN_N", 9);
-    static const int max_n_env    = f16_regy_env_int("NV_OPT_F16_REGY_MAX_N", 0);
-    static const int sk_min_tiles = f16_regy_env_int("NV_OPT_F16_REGY_SK_MIN_TILES", 224);
-    static const int force_sk     = f16_regy_env_int("NV_OPT_F16_REGY_FORCE_SK", -1);
-    static const int force_kc     = f16_regy_env_int("NV_OPT_F16_REGY_KC", 0);
+    constexpr int min_m        = 65;
+    constexpr int min_n        = 9;
+    constexpr int sk_min_tiles = 224;
 
-    const int max_n = (max_n_env > 0) ? max_n_env : ((M < 1024 || K < 512) ? 255 : 128);
+    const int max_n = (M < 1024 || K < 512) ? 255 : 128;
     if (M < min_m || N < min_n || N > max_n || (K % 16) != 0) return false;
     // Guard against FP16 accumulator overflow on extreme K/values is handled by K_CHUNK flush;
     // skip unsupported very small K.
     if (K < 64) return false;
 
-    const bool kc512 = (force_kc == 512) ? true : ((force_kc == 256) ? false : ((K % 512) == 0 || (K % 256) != 0));
+    const bool kc512 = ((K % 512) == 0 || (K % 256) != 0);
 
     cudaStream_t stream = ctx.stream();
     const int stride_w_h = (int) (src0->nb[1] / sizeof(half));
@@ -8239,21 +8033,16 @@ bool ggml_cuda_mul_mat_f16_regy_sm60(
     };
 
     if (N <= 32) {
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168 && K >= 512));
+        const bool use_sk = (tiles_m < 168 && K >= 512);
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,32>{},
                    std::integral_constant<int,64>{}, std::integral_constant<int,6>{}, 336, use_sk);
     } else if (N <= 64) {
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_m < 168 && K >= 512));
+        const bool use_sk = (tiles_m < 168 && K >= 512);
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,64>{},
                    std::integral_constant<int,64>{}, std::integral_constant<int,6>{}, 336, use_sk);
-    } else if (N <= 256) {
-        const int tiles_128 = tiles_m * ((N + 127) / 128);
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_128 < sk_min_tiles && K >= 512));
-        launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,128>{},
-                   std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, 168, use_sk);
     } else {
         const int tiles_128 = tiles_m * ((N + 127) / 128);
-        const bool use_sk = (force_sk == 1) ? true : ((force_sk == 0) ? false : (tiles_128 < sk_min_tiles && K >= 512));
+        const bool use_sk = (tiles_128 < sk_min_tiles && K >= 512);
         launch_cfg(std::integral_constant<int,64>{}, std::integral_constant<int,128>{},
                    std::integral_constant<int,128>{}, std::integral_constant<int,3>{}, 168, use_sk);
     }
@@ -9623,15 +9412,6 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         return false;
     }
 
-    static const int64_t env_min_neff = []() {
-        const char * e = getenv("GGML_Q_HFMA2_MMID_MIN_NEFF");
-        return (e && e[0]) ? std::max<int64_t>(1, atol(e)) : -1;
-    }();
-    static const int64_t env_max_n = []() {
-        const char * e = getenv("GGML_Q_HFMA2_MMID_MAX_N");
-        return (e && e[0]) ? std::max<int64_t>(0, atol(e)) : -1;
-    }();
-
     const int64_t n_expert_used = ids->ne[0];
     const int64_t n_tokens      = dst->ne[2];
     if (n_expert_used <= 0 || n_tokens <= 0 || ne02 <= 0) return false;
@@ -9670,11 +9450,9 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
     }
 
     if (n_tokens <= 8) return false;
-    if (env_max_n >= 0 && n_tokens > env_max_n) return false;
 
-    const int64_t n_eff    = (n_tokens * n_expert_used + ne02 - 1) / ne02;
-    const int64_t min_neff = (env_min_neff >= 0) ? env_min_neff : 1;
-    if (n_eff < min_neff) return false;
+    const int64_t n_eff = (n_tokens * n_expert_used + ne02 - 1) / ne02;
+    if (n_eff < 1) return false;
 
     const bool has_gate = gate != nullptr;
     if (has_gate) {
@@ -9691,8 +9469,7 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
         }
     }
 
-    static const bool env_cap4 = (getenv("GGML_Q_HFMA2_MMID_CAP4") != nullptr);
-    const int     def_ch      = (n_eff >= 32 && ne00 > 256) ? 3 : ((n_eff < 16) ? (env_cap4 ? 2 : 0) : 1);
+    const int     def_ch      = (n_eff >= 32 && ne00 > 256) ? 3 : ((n_eff < 16) ? 0 : 1);
     const int     bm_out      = has_gate ? 32 : 64;
     const int64_t ne_get_rows = n_tokens * n_expert_used;
     const int64_t max_ntj     = (ne_get_rows + 15) / 16 + ne02;
@@ -9737,15 +9514,13 @@ bool ggml_cuda_mul_mat_id_q_hfma2(
 
     auto run_mmid_ch = [&](int ch, float * out_ptr) -> bool {
         const int  bn_c   = (ch == 3) ? 64 : ((ch == 1) ? 32 : 16);
-        const bool cap4_c = (ch == 2);
         const int64_t ntj_c = (ne_get_rows + bn_c - 1) / bn_c + ne02;
         CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, (size_t) ntj_c * sizeof(ggml_cuda_mm_id_tile_spec), stream));
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             (int) ne02, (int) n_tokens, (int) n_expert_used, (int) ne11, bn_c, si1, /*sis1=*/1, /*write_inverse=*/false,
             out_ptr, (int) ne0, (int) (nb1 / sizeof(float)), (int) (nb2 / sizeof(float)), stream);
         const dim3 grid_c((unsigned int) m_tiles, (unsigned int) ntj_c, 1);
-        const size_t base_smem = (bn_c == 16) ? 11456u : 14208u;
-        const size_t dyn_smem  = cap4_c ? std::max(lut_smem, 16384u - base_smem) : lut_smem;
+        const size_t dyn_smem = lut_smem;
 
         auto launch_type = [&](auto type_tag, bool can_pad) {
             constexpr ggml_type T = decltype(type_tag)::value;
@@ -9955,8 +9730,7 @@ bool ggml_cuda_try_iq4_q8_smem_sm60(
         const ggml_tensor * src0, const void * vy_q8_1, float * dst,
         int64_t ne00, int64_t ne01, int64_t ncols_dst,
         int64_t nb01_bytes, int64_t y_stride_b32, int64_t d_stride_col) {
-    static const bool enabled = nv_env_enabled("NV_OPT_IQ4_SMALL_N");
-    if (!enabled) {
+    if (!nv_opt_q()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;

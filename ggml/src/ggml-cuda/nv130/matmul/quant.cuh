@@ -13,21 +13,8 @@ static constexpr __host__ __device__ bool ggml_cuda_is_q_hfma2_type(ggml_type ty
            type == GGML_TYPE_IQ1_M   || type == GGML_TYPE_Q2_0;
 }
 
-static inline bool nv_opt_iq1_regy() {
-    static const bool enabled = []() {
-        const char * e = getenv("NV_OPT_IQ1_REGY");
-        return !(e && e[0] == '0');
-    }();
-    return enabled;
-}
-
-static inline bool nv_opt_iq2x_regy() {
-    static const bool enabled = []() {
-        const char * e = getenv("NV_OPT_IQ2X_REGY");
-        return !(e && e[0] == '0');
-    }();
-    return enabled;
-}
+static inline bool nv_opt_iq1_regy()  { return nv_opt_q(); }
+static inline bool nv_opt_iq2x_regy() { return nv_opt_q(); }
 
 bool ggml_cuda_mul_mat_q_hfma2(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,

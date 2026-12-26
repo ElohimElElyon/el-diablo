@@ -101,8 +101,7 @@ static bool ggml_cuda_op_rms_norm_fused_fp4_pack(ggml_backend_cuda_context & ctx
 
     const int ncols = (int) rms_norm_src->ne[0];
     const int nrows = (int) rms_norm_src->ne[1];
-    static const bool opt_no_yd = nv_env_enabled("NV_OPT_FP4_NO_YD");
-    const bool col_scale = opt_no_yd && nrows >= 2 && nrows <= 8;
+    const bool col_scale = nrows >= 2 && nrows <= 8;
     const dim3 grid(nrows, 1, 1);
     const int block_size = (ncols >= 2048) ? 1024 : 256;
     const size_t shmem = (block_size / WARP_SIZE) * sizeof(float);
@@ -452,8 +451,7 @@ static __global__ void act_fp4_pack_f32(
 bool ggml_cuda_try_unary_mul_fused_fp4_pack(ggml_backend_cuda_context & ctx,
                                             const ggml_cgraph *         cgraph,
                                             int                         i) {
-    static const bool opt_act_fp4 = nv_env_enabled("NV_OPT_ACT_FP4");
-    if (!nv_opt_fp4() || !opt_act_fp4) {
+    if (!nv_opt_fp4()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -625,8 +623,7 @@ static __global__ void rms_norm_mul_q8_1_f32(
 bool ggml_cuda_try_rms_norm_fused_q8_1(ggml_backend_cuda_context & ctx,
                                        const ggml_cgraph *         cgraph,
                                        int                         i) {
-    static const bool opt_norm_q8 = nv_env_enabled("NV_OPT_NORM_Q8");
-    if (!nv_opt_norm() || !nv_opt_q() || !opt_norm_q8) {
+    if (!nv_opt_norm() || !nv_opt_q()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -907,8 +904,7 @@ static bool nv_try_act_q8_1_common(ggml_backend_cuda_context & ctx,
                                    int64_t                     o1,
                                    bool                        inputs_contig,
                                    int                         mode) {
-    static const bool opt_act_q8 = nv_env_enabled("NV_OPT_ACT_Q8");
-    if (!nv_opt_q() || !opt_act_q8) {
+    if (!nv_opt_q()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -1312,8 +1308,7 @@ static __global__ void dsv4_hc_pre_q8_1_f32(
 bool ggml_cuda_try_dsv4_hc_pre_fused_q8_1(ggml_backend_cuda_context & ctx,
                                           const ggml_cgraph *         cgraph,
                                           int                         i) {
-    static const bool opt_act_q8 = nv_env_enabled("NV_OPT_ACT_Q8");
-    if (!nv_opt_q() || !opt_act_q8) {
+    if (!nv_opt_q()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -1499,8 +1494,7 @@ static __global__ void scale_silu_q8_1_f32(
 int ggml_cuda_try_scale_silu_fused_q8_1(ggml_backend_cuda_context & ctx,
                                         const ggml_cgraph *         cgraph,
                                         int                         i) {
-    static const bool opt_act_q8 = nv_env_enabled("NV_OPT_ACT_Q8");
-    if (!nv_opt_q() || !opt_act_q8) {
+    if (!nv_opt_q()) {
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -1970,8 +1964,7 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
                                            const ggml_cgraph *         cgraph,
                                            int                         i,
                                            bool                        require_ar) {
-    static const bool opt_add_norm = nv_env_enabled("NV_OPT_ADD_NORM");
-    if (!nv_opt_norm() || !opt_add_norm || ctx.curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
+    if (!nv_opt_norm() || ctx.curr_stream_no != 0 || i + 2 >= cgraph->n_nodes) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -2050,9 +2043,8 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
     }
 
     // Multi-CTA G=8, BS=256 on NV130 (disjoint columns per CTA -> safe even with in-place add_dst/mul_dst).
-    static const bool opt_norm_mcta = nv_env_enabled("NV_OPT_NORM_MCTA");
     int mcta_g = 0;
-    if (opt_norm_mcta && nv_is_130(cc) && ctx.mcta_cnt != nullptr && ctx.mcta_part != nullptr &&
+    if (nv_is_130(cc) && ctx.mcta_cnt != nullptr && ctx.mcta_part != nullptr &&
             (ncols & 3) == 0 && nrows <= 4) {
         const int ncols4 = (int) (ncols >> 2);
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
@@ -2104,8 +2096,7 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
         ctx.q8_1_cache_invalidate_tensor(add_node);
         ctx.q8_1_cache_invalidate_tensor(rms_node);
         ctx.q8_1_cache_invalidate_tensor(mul_node);
-        static const bool opt_no_yd = nv_env_enabled("NV_OPT_FP4_NO_YD");
-        const bool col_scale = opt_no_yd && nrows >= 2 && nrows <= 8;
+        const bool col_scale = nrows >= 2 && nrows <= 8;
         if (!col_scale && mcta_g > 0) {
             const dim3 mgrid((unsigned int) mcta_g, (unsigned int) nrows, 1);
             add_rms_norm_mul_mcta_f32<true, false><<<mgrid, 256, 0, ctx.stream()>>>(
@@ -2148,9 +2139,8 @@ bool ggml_cuda_try_add_rms_norm_fused_pack(ggml_backend_cuda_context & ctx,
     }
 
     // 2. Otherwise try Q8_1 cache consumer (universal NV130/NV134/NV168).
-    static const bool opt_norm_q8 = nv_env_enabled("NV_OPT_NORM_Q8");
     const ggml_tensor * q8_consumer = nullptr;
-    if (nv_opt_q() && opt_norm_q8 && ctx.q8_1_cache_buf != nullptr && (ncols % MATRIX_ROW_PADDING) == 0 &&
+    if (nv_opt_q() && ctx.q8_1_cache_buf != nullptr && (ncols % MATRIX_ROW_PADDING) == 0 &&
             (size_t) total_elems * sizeof(block_q8_1) / QK8_1 <= ctx.Q8_1_CACHE_SLOT_BYTES) {
         const int scan_end = (i + 15 < cgraph->n_nodes) ? (i + 15) : cgraph->n_nodes;
         for (int k = i + 3; k < scan_end; ++k) {
@@ -2470,9 +2460,8 @@ bool ggml_cuda_try_ar_rms_norm_mul_add(ggml_backend_cuda_context & ctx,
     const bool   single_use = ar_tensor_is_single_use(cgraph, x);
     float      * ar_wb      = (!single_use && x->data != add_node->data) ? (float *) x->data : nullptr;
 
-    static const bool opt_norm_mcta = nv_env_enabled("NV_OPT_NORM_MCTA");
     const int ncols4 = (int) (ncols >> 2);
-    if (opt_norm_mcta && ctx.mcta_cnt != nullptr && ctx.mcta_part != nullptr &&
+    if (ctx.mcta_cnt != nullptr && ctx.mcta_part != nullptr &&
             nrows <= 8 && (ncols4 % 64) == 0 && (ncols4 / 8) <= 256 &&
             nrows * 8 <= ggml_backend_cuda_context::MCTA_PART_FLOATS) {
         const dim3 mgrid(8, (unsigned int) nrows);
@@ -2577,8 +2566,7 @@ bool ggml_cuda_try_q8_0_row_mmvq_sm60(ggml_backend_cuda_context & ctx,
                                       int64_t                     ne00,
                                       int64_t                     ne01,
                                       int64_t                     s01_blocks) {
-    static const bool opt_q8_row = nv_env_enabled("NV_OPT_Q8_ROW");
-    if (!nv_opt_q() || !opt_q8_row) {
+    if (!nv_opt_q()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -3422,8 +3410,7 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
                                                const ggml_tensor *         scale,
                                                const ggml_cgraph *         cgraph,
                                                int                         after_idx) {
-    static const bool opt_router = nv_opt_global() && nv_env_enabled("NV_OPT_ROUTER_TOPK");
-    if (!opt_router) {
+    if (!nv_opt_norm()) {
         return false;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -3464,8 +3451,7 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
     float * ws     = ctx.mmvf_splitk_ws + (size_t) ctx.curr_stream_no * ggml_backend_cuda_context::MMVF_SPLITK_WS_FLOATS;
     int   * retire = ctx.mmvf_splitk_retire + ctx.curr_stream_no;
-    static const bool opt_router_f16 = nv_opt_global() && nv_env_enabled("NV_OPT_ROUTER_F16");
-    const void * w_f16 = (opt_router_f16 && (w_gate->ne[0] & 7) == 0)
+    const void * w_f16 = ((w_gate->ne[0] & 7) == 0)
         ? ggml_cuda_get_router_f16_weight(w_gate, ctx.stream())
         : nullptr;
 
@@ -3499,10 +3485,7 @@ bool ggml_cuda_launch_f32_router_topk_moe_sm60(ggml_backend_cuda_context & ctx,
 
     // Look ahead for upcoming Q8_0 shared-expert (up+gate+SwiGLU + scalar gate) sharing x_in.
     // Fuses 65 shared-expert CTAs alongside 64 router CTAs into 1 launch (zero extra VRAM via ws[256..547]).
-    static const bool opt_router_shexp = nv_opt_global() && nv_opt_q() &&
-                                         nv_env_enabled("NV_OPT_SHEXP_TAIL") &&
-                                         nv_env_enabled("NV_OPT_SHEXP_MOE") &&
-                                         nv_env_enabled("NV_OPT_ROUTER_SHEXP");
+    const bool opt_router_shexp = nv_opt_norm() && nv_opt_q();
     const int64_t K = w_gate->ne[0];
     if (opt_router_shexp && cgraph != nullptr && after_idx >= 0 && ctx.curr_stream_no == 0 &&
             (K & 127) == 0 && K >= 256) {
@@ -3626,8 +3609,7 @@ static bool shexp_tail_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
 int ggml_cuda_try_shexp_tail_fused(ggml_backend_cuda_context & ctx,
                                    const ggml_cgraph *         cgraph,
                                    int                         i) {
-    static const bool opt_shexp_tail = nv_opt_global() && nv_env_enabled("NV_OPT_SHEXP_TAIL");
-    if (!opt_shexp_tail) {
+    if (!nv_opt_norm()) {
         return 0;
     }
 
@@ -4294,10 +4276,7 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         expert_scale,
                                        const ggml_tensor *         weights,
                                        const ggml_tensor *         moe_dst) {
-    static const bool opt_shexp_moe = nv_opt_global() && nv_opt_q() &&
-                                      nv_env_enabled("NV_OPT_SHEXP_TAIL") &&
-                                      nv_env_enabled("NV_OPT_SHEXP_MOE");
-    if (!opt_shexp_moe || ctx.curr_stream_no != 0) {
+    if (!nv_opt_norm() || !nv_opt_q() || ctx.curr_stream_no != 0) {
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -4353,8 +4332,7 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
     const int64_t M_out    = w_down->ne[1];
     const int64_t n_exp    = experts->ne[1];
 
-    static const bool opt_shexp_moe_nc = nv_opt_global() && nv_env_enabled("NV_OPT_SHEXP_MOE_NC");
-    const int64_t max_nt = opt_shexp_moe_nc ? 4 : 1;
+    constexpr int64_t max_nt = 4;
     if (n_tokens < 1 || n_tokens > max_nt || cur->ne[2] != 1 || cur->ne[3] != 1 || cur->type != GGML_TYPE_F32 ||
             mm_gate->src[1] != cur || mm_g->src[1] != cur ||
             w_up->type != GGML_TYPE_Q8_0 || w_gate->type != GGML_TYPE_Q8_0 || w_down->type != GGML_TYPE_Q8_0 ||
@@ -4540,8 +4518,7 @@ int ggml_cuda_try_shexp_moe_fused_sm60(ggml_backend_cuda_context & ctx,
 // keeping res_hc in registers when ncols4 <= block_size.
 // ---------------------------------------------------------------------------
 static bool hc_fuse_enabled() {
-    static const bool opt = nv_opt_global() && nv_env_enabled("NV_OPT_HC_FUSE");
-    return opt;
+    return nv_opt_norm();
 }
 
 static bool hc_span_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
@@ -5016,9 +4993,7 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
     bool use_inplace_xn_f16 = false;
     ggml_cuda_pool_alloc<half> y_f16_pool(ctx.pool());
     if (q8_out == nullptr && nv_opt_norm() && nv_is_130(cc) && ctx.curr_stream_no == 0 && n_tokens >= 16) {
-        static const bool opt_q8_row    = nv_env_enabled("NV_OPT_Q8_ROW");
-        static const bool opt_hc_xn_f16 = nv_env_enabled("NV_OPT_HC_XN_F16");
-        if (nv_opt_q() && opt_q8_row && hc_fuse_enabled()) {
+        if (nv_opt_q() && hc_fuse_enabled()) {
             const int scan_end = (mul_idx + 6 < cgraph->n_nodes) ? (mul_idx + 6) : cgraph->n_nodes;
             for (int k = mul_idx + 1; k < scan_end; ++k) {
                 const ggml_tensor * cand = cgraph->nodes[k];
@@ -5033,7 +5008,7 @@ int ggml_cuda_try_hc_post_rms_norm_mul_q8_1(ggml_backend_cuda_context & ctx,
                             s1->type == GGML_TYPE_F32 && s1->data == mul_node->data && ggml_is_contiguous(s1) &&
                             ggml_nelements(s1) == total_elems && s1->ne[1] == n_tokens && s1->ne[2] == 1 && s1->ne[3] == 1) {
                         chain_mm_idx = k;
-                        if (opt_hc_xn_f16 && hc == 4 && !hc_span_overlaps(mul_node, residual)) {
+                        if (hc == 4 && !hc_span_overlaps(mul_node, residual)) {
                             const int d_skip = ggml_cuda_try_hc_down_scale_silu_sm60(ctx, cgraph, chain_mm_idx, nullptr, /*dry_run=*/ true);
                             if (d_skip > 0) {
                                 const int down_end = chain_mm_idx + d_skip;
@@ -5968,8 +5943,7 @@ int ggml_cuda_try_hc_down_scale_silu_sm60(ggml_backend_cuda_context & ctx,
                                           int                         i,
                                           const half *                pre_y_f16,
                                           bool                        dry_run) {
-    static const bool opt_q8_row = nv_env_enabled("NV_OPT_Q8_ROW");
-    if (!nv_opt_q() || !opt_q8_row || !hc_fuse_enabled()) {
+    if (!nv_opt_q() || !hc_fuse_enabled()) {
         return 0;
     }
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
@@ -8043,8 +8017,7 @@ static __global__ void kpool_repool_rope_set_rows_f32(
 }
 
 static bool nv_opt_kpool_fuse() {
-    static const bool v = nv_opt_global() && nv_env_enabled("NV_OPT_KPOOL_FUSE");
-    return v;
+    return nv_opt_norm();
 }
 
 int ggml_cuda_try_kpool_repool_fused(ggml_backend_cuda_context & ctx,
@@ -8882,8 +8855,7 @@ static __global__ void __launch_bounds__(128) ple_conv1d_trans_small_f32(
 int ggml_cuda_try_ple_conv1d_trans_silu(ggml_backend_cuda_context & ctx,
                                         const ggml_cgraph *         cgraph,
                                         int                         i) {
-    static const bool opt_ple_conv = nv_opt_global() && nv_env_enabled("NV_OPT_PLE_CONV");
-    if (!opt_ple_conv || i + 4 >= cgraph->n_nodes) {
+    if (!nv_opt_norm() || i + 4 >= cgraph->n_nodes) {
         return 0;
     }
 

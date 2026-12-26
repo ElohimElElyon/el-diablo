@@ -18,12 +18,6 @@ bool ggml_cuda_mul_mat_id_fp4(
     const ggml_tensor * gate = nullptr, const ggml_tensor * gate_scale = nullptr,
     ggml_glu_op glu_op = GGML_GLU_OP_SWIGLU, float glu_limit = 0.0f);
 
-bool ggml_cuda_mul_mat_fp4_pair(
-    ggml_backend_cuda_context & ctx,
-    const ggml_tensor * src0_a, const ggml_tensor * src0_b, const ggml_tensor * src1,
-    ggml_tensor * dst_a, ggml_tensor * dst_b,
-    const ggml_tensor * scale_a = nullptr, const ggml_tensor * scale_b = nullptr);
-
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static inline cublasGemmAlgo_t nv130_select_hgemm_algo(int M, int N, int K) {
     if ((M & 63) != 0 || (K & 63) != 0 || N < 32) {

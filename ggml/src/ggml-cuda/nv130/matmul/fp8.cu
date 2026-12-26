@@ -609,42 +609,12 @@ static __global__ void fp8_gemm_hfma2_sm60(
 // and applies (w_scale * Yd * 256.0f) in FP32 at each K_CHUNK flush.
 // ============================================================================
 
-static inline bool nv_opt_fp8_regy() {
-    static const bool v = nv_opt_fp8() && nv_env_enabled("NV_OPT_FP8_REGY");
-    return v;
-}
-static inline int nv_opt_fp8_regy_min_n() {
-    static const int v = []() {
-        const char * e = std::getenv("NV_OPT_FP8_REGY_MIN_N");
-        return (e && e[0]) ? std::max<int>(2, std::atoi(e)) : 33;
-    }();
-    return v;
-}
-static inline int nv_opt_fp8_regy_max_n() {
-    static const int v = []() {
-        const char * e = std::getenv("NV_OPT_FP8_REGY_MAX_N");
-        return (e && e[0]) ? std::max<int>(0, std::atoi(e)) : 1024;
-    }();
-    return v;
-}
-static inline int nv_opt_fp8_regy_sk_min_tiles() {
-    static const int v = []() {
-        const char * e = std::getenv("NV_OPT_FP8_REGY_SK_MIN_TILES");
-        return (e && e[0]) ? std::max<int>(0, std::atoi(e)) : 224;
-    }();
-    return v;
-}
-static inline bool nv_opt_fp8_regy_ypackc() {
-    static const bool v = nv_env_enabled("NV_OPT_YPACKC") && nv_env_enabled("NV_OPT_FP8_REGY_YPACKC");
-    return v;
-}
-static inline int nv_opt_fp8_regy_kc_mode() {
-    static const int v = []() {
-        const char * e = std::getenv("NV_OPT_FP8_REGY_KC");
-        return (e && e[0]) ? std::atoi(e) : 0; // 0=auto(512/256/128), 128/256/512 forced
-    }();
-    return v;
-}
+static inline bool nv_opt_fp8_regy()              { return nv_opt_fp8(); }
+static inline int  nv_opt_fp8_regy_min_n()        { return 33; }
+static inline int  nv_opt_fp8_regy_max_n()        { return 1024; }
+static inline int  nv_opt_fp8_regy_sk_min_tiles() { return 224; }
+static inline bool nv_opt_fp8_regy_ypackc()       { return true; }
+static inline int  nv_opt_fp8_regy_kc_mode()      { return 0; }
 
 #if NV130
 static __device__ __forceinline__ void fp8_hfma2_h0h1(
@@ -1290,12 +1260,7 @@ bool ggml_cuda_mul_mat_fp8_nv(
         const int64_t stride_d = (ne12 == 1) ? (nb3  / sizeof(float)) : (nb2  / sizeof(float));
         const int64_t n_batch  = ne12 * ne13;
 
-        static const bool opt_fp8_r1k8 = nv_env_enabled("NV_OPT_FP8_R1K8");
-        static const int opt_fp8_r1k8_max_n = []() {
-            const char * s = std::getenv("NV_OPT_FP8_R1K8_MAX_N");
-            return s ? std::atoi(s) : 8;
-        }();
-        if (opt_fp8_r1k8 && ne11 >= 2 && ne11 <= opt_fp8_r1k8_max_n && ne11 <= 8 && (ne00 % 256 == 0)) {
+        if (ne11 >= 2 && ne11 <= 8 && (ne00 % 256 == 0)) {
             const int64_t total_y16 = n_batch * ne11 * (ne00 >> 4);
             ggml_cuda_pool_alloc<half2> yh_buf(ctx.pool(), (size_t) total_y16 * 8);
             fp8_pack_y_eo_sm60<<<(unsigned int) ((total_y16 + 127) / 128), 128, 0, stream>>>(
